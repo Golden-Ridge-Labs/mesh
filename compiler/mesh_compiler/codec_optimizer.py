@@ -1730,11 +1730,9 @@ def measure_nax_contraction_moments(
             data = data[written:]
 
     def fetch(key, shape, offset=0):
-        # All consumers treat the panel as immutable. Tensor storage owns
-        # the view through eviction, including asynchronous device copies.
         pos = offsets[key] + offset*4
         panel = region(pos, math.prod(shape)*4)
-        return torch.frombuffer(panel, dtype=torch.float32).view(shape)
+        return torch.frombuffer(panel, dtype=torch.float32).view(shape).clone()
 
     def channel_energy(x):
         cols = max(1, workspace // (4*len(x)))
