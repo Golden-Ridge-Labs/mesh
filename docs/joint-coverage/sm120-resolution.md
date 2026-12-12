@@ -36,6 +36,29 @@ The current domain is `2be15f8b3d0103a28225eeaa`. The archived domain prefix is 
 | [OBS351](observations.tsv#L352) | ws-2 | 2048 | heavy | residual | 81920 | 4 | 3 | 31.9564 | unbudgeted | 4.8338 |
 | [OBS352](observations.tsv#L353) | ws-2 | 2048 | heavy | auto | 65536 | 4 | 2 | 55.5645 | pass | 3.5962 |
 
-## Remaining scope
+## Follow-up on the execution type and K depth
 
-The residual plans specify FP8 execution but their emitted per-stratum MMA uses BF16. Their input is quantized to FP8. Both this cost mismatch and the measured residual SNR remain visible. The automatic plans use a 128×128×64 two-stage tile. The residual plans use a 256×64 two-stage tile with 64-element BF16 loads per stratum. The wider schedule's block K is 128. There is no claim of full hardware utilization, equivalence for arbitrary dynamic range, full-output error bounds, or coverage of every cross-product of activation and weight representations. A fleet comparison still needs matched domains, current launch paths and measured resource accounting.
+At the revision above, the residual plans specify FP8 execution but their emitted per-stratum MMA uses BF16. Their input is quantized to FP8. The estimated operation type and depth therefore disagree with the generated kernel. The automatic plans use a 128×128×64 two-stage tile. The residual plans use a 256×64 two-stage tile with 64-element BF16 loads per stratum. The wider schedule's block K is 128. There is no claim of full hardware utilization, equivalence for arbitrary dynamic range, full-output error bounds, or coverage of every cross-product of activation and weight representations. A fleet comparison still needs matched domains, current launch paths and measured resource accounting.
+
+At `21057b5ae`, [tile selection](../../compiler/mesh_compiler/tile_monoid_ir.py) uses the same stratum instruction classification as emission. When every stratum stages BF16, the physical kernel processes one 64-value group per stage. This corrects the instruction and depth used for pricing while preserving the separate input encoding choices. Repeating the same two-trial invocation with the wrapper also logging plan execution type, BK and the emitted MMA feature gave the following rows. All contraction plans now specify BF16 and BK 64 and emit `mma_bf16_m16n8k16`. Planned and emitted bytes agree.
+
+| Record | Host | M | Distribution | Weights | Shared bytes | Split K | Dispatches | SNR dB | Budget | µs per row |
+|---|---|---:|---|---|---:|---:|---:|---:|---|---:|
+| [OBS268](observations.tsv#L269) | ws-1 | 512 | flat | residual | 49152 | 8 | 3 | 31.6454 | unbudgeted | 4.9172 |
+| [OBS269](observations.tsv#L270) | ws-1 | 512 | flat | auto | 65536 | 8 | 2 | 55.5527 | pass | 3.7999 |
+| [OBS272](observations.tsv#L273) | ws-1 | 512 | heavy | residual | 49152 | 8 | 3 | 31.9702 | unbudgeted | 4.8365 |
+| [OBS273](observations.tsv#L274) | ws-1 | 512 | heavy | auto | 65536 | 8 | 2 | 55.5796 | pass | 3.8032 |
+| [OBS275](observations.tsv#L276) | ws-1 | 2048 | flat | residual | 81920 | 4 | 3 | 31.6788 | unbudgeted | 9.6660 |
+| [OBS276](observations.tsv#L277) | ws-1 | 2048 | flat | auto | 65536 | 4 | 2 | 55.6185 | pass | 3.5631 |
+| [OBS279](observations.tsv#L280) | ws-1 | 2048 | heavy | residual | 81920 | 4 | 3 | 31.9564 | unbudgeted | 9.5657 |
+| [OBS280](observations.tsv#L281) | ws-1 | 2048 | heavy | auto | 65536 | 4 | 2 | 55.5645 | pass | 3.5593 |
+| [OBS340](observations.tsv#L341) | ws-2 | 512 | flat | residual | 49152 | 8 | 3 | 31.6454 | unbudgeted | 4.9744 |
+| [OBS341](observations.tsv#L342) | ws-2 | 512 | flat | auto | 65536 | 8 | 2 | 55.5527 | pass | 3.8357 |
+| [OBS344](observations.tsv#L345) | ws-2 | 512 | heavy | residual | 49152 | 8 | 3 | 31.9702 | unbudgeted | 4.9322 |
+| [OBS345](observations.tsv#L346) | ws-2 | 512 | heavy | auto | 65536 | 8 | 2 | 55.5796 | pass | 3.8431 |
+| [OBS347](observations.tsv#L348) | ws-2 | 2048 | flat | residual | 81920 | 4 | 3 | 31.6788 | unbudgeted | 9.8132 |
+| [OBS348](observations.tsv#L349) | ws-2 | 2048 | flat | auto | 65536 | 4 | 2 | 55.6185 | pass | 3.5946 |
+| [OBS351](observations.tsv#L352) | ws-2 | 2048 | heavy | residual | 81920 | 4 | 3 | 31.9564 | unbudgeted | 9.7134 |
+| [OBS352](observations.tsv#L353) | ws-2 | 2048 | heavy | auto | 65536 | 4 | 2 | 55.5645 | pass | 3.5959 |
+
+The 512-row residual cases became faster with eight K splits and a smaller tile. The 2048-row residual cases became about twice as slow on both hosts. The same reported M/N tile dimensions, split count and shared bytes do not establish the same warp grid or machine code. The regression remains open for scheduling and instruction analysis. No observed runtime entered the solver.
