@@ -228,10 +228,6 @@ class ProgramSpec:
     dead_n: int = 0
     dead_energy: float = 0.0
 
-    def error_budget(self):
-        from mesh_compiler.basis_gauge_types import ErrorBudget
-        return None if self.max_rel_rmse is None else ErrorBudget(max_rel_rmse=self.max_rel_rmse)
-
     def __post_init__(self) -> None:
         object.__setattr__(self, "topology", TopologyKind(self.topology))
 
@@ -511,10 +507,43 @@ def generate_ood_shard_domain(
     return all_specs[offset : offset + count], domain_hash
 
 
-def _ew_code_for_act(act: str) -> int:
-    import mesh_compiler.abi_schema as abi
+def _resolve_codec_expr(name: str) -> Any:
+    import mesh_compiler.codec_algebra as ca
 
-    return next(code for code, kind in abi.EW_SUB_TO_OP.items() if kind.value == act.lower())
+    k = name.strip().lower()
+    if k == "bf16":
+        return ca.ATOM_WIRE_BF16
+    if k in ("had_bf16", "fwht64_bf16"):
+        return ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.ATOM_WIRE_BF16)
+    if k == "fp8_e4m3":
+        return ca.ATOM_FP8_E4M3
+    if k in ("nvfp4", "fp4_e2m1"):
+        return ca.ATOM_FP4_E2M1
+    if k == "int4_asym":
+        return ca.ATOM_INT4_ASYM
+    if k in ("lut4_16_had", "fwht64_lut4_16"):
+        return ca.OrthoWrap(ca.RAD_FWHT64_BASIS, ca.ATOM_LUT4_16)
+    if k == "mr1x2_i8":
+        return ca.parse_codec_expr("mr1x2_i8")
+    if k == "mr2x2_i8":
+        return ca.parse_codec_expr("mr2x2_i8")
+    return ca.parse_codec_expr(name)
+
+
+def _codec_bpe(cexpr: Any) -> float:
+    from mesh_compiler.codec_algebra import effective_bpe
+
+    return float(effective_bpe(cexpr))
+
+
+def _ew_code_for_act(act: str) -> int:
+    import mesh_compiler.numerics_ir as nir
+
+    return {
+        "silu": nir.MG_EW_SILU,
+        "gelu": nir.MG_EW_GELU,
+        "relu": nir.MG_EW_RELU,
+    }[act.lower()]
 
 
 def _build_ir(
@@ -528,9 +557,6 @@ def _build_ir(
     import mesh_compiler.abi_schema as abi
     import mesh_compiler.algebra as alg
     import mesh_compiler.numerics_ir as nir
-    from mesh_compiler.codec_algebra import DataDomain, effective_bpe, parse_codec_expr
-    from mesh_compiler.node_annotations import NodeAnnotations
-    from mesh_compiler.contract_ir import mg_dtype_nbytes
     from mesh_compiler.eager_guard import allow_compiler_frontend
 
     dt = abi.MG_DTYPE_BF16
@@ -545,8 +571,8 @@ def _build_ir(
     weight_bytes = 0.0
 
     def _add_val(nm: str, sh: tuple[int, ...], *, is_weight: bool = False) -> None:
-        nb = math.prod(sh) * mg_dtype_nbytes(dt)
-        domain = DataDomain.WEIGHT if is_weight else DataDomain.RESIDUAL_ACT
+        nb = math.prod(sh) * 2
+        domain = nir.DataDomain.WEIGHT if is_weight else nir.DataDomain.RESIDUAL_ACT
         values[nm] = nir.IRValue(nm, sh, dt, nb, domain=domain)
 
     def _add_lin(nid: str, x_nm: str, w_nm: str, y_nm: str, m: int, n: int, k: int, cname: str, w_t: Any) -> None:
@@ -557,33 +583,33 @@ def _build_ir(
         if cname.strip().lower() == "auto":
             nodes.append(
                 nir.IRNode(
-                    kind=abi.MG_OP_LINEAR,
+                    kind=nir.MG_OP_LINEAR,
                     mg_dtype=dt,
                     inputs=[x_nm, w_nm],
                     outputs=[y_nm],
                     u=[m, n, k, 0, 0, 0, 0, 0],
-                    attrs=NodeAnnotations(node_id=nid),
+                    attrs=nir.NodeAnnotations(node_id=nid),
                     op=alg.ContractOp(),
                 )
             )
             total_flops += 2.0 * float(m) * float(n) * float(k)
             weight_bytes += float(n) * float(k) * 2.0
             return
-        cexpr = parse_codec_expr(cname)
+        cexpr = _resolve_codec_expr(cname)
         wcodecs[w_nm] = cexpr
         nodes.append(
             nir.IRNode(
-                kind=abi.MG_OP_WCODEC_LINEAR,
+                kind=nir.MG_OP_WCODEC_LINEAR,
                 mg_dtype=dt,
                 inputs=[x_nm, w_nm],
                 outputs=[y_nm],
                 u=[m, n, k, 0, 0, 0, 0, 0],
-                attrs=NodeAnnotations(node_id=nid, weight_codec=cexpr),
+                attrs=nir.NodeAnnotations(node_id=nid, weight_codec=cexpr),
                 op=alg.ContractOp(),
             )
         )
         total_flops += 2.0 * float(m) * float(n) * float(k)
-        weight_bytes += float(n) * float(k) * (effective_bpe(cexpr) / 8.0)
+        weight_bytes += float(n) * float(k) * (_codec_bpe(cexpr) / 8.0)
 
     def _add_rms(nid: str, x_nm: str, g_nm: str, y_nm: str, m: int, k: int, g_t: Any) -> None:
         nonlocal total_flops, weight_bytes
@@ -592,13 +618,13 @@ def _build_ir(
         params[g_nm] = g_t
         nodes.append(
             nir.IRNode(
-                kind=abi.MG_OP_RMS_NORM,
+                kind=nir.MG_OP_RMS_NORM,
                 mg_dtype=dt,
                 inputs=[x_nm, None, g_nm],
                 outputs=[y_nm],
                 u=[m, k, 0, 0, 0, 0, 0, 0],
                 f=[1e-6, 0.0, 0.0, 0.0],
-                attrs=NodeAnnotations(node_id=nid),
+                attrs=nir.NodeAnnotations(node_id=nid),
                 op=alg.RowFoldOp(combine=alg.RMS_SQ_SUM_COMBINE_IR, has_affine_weight=True),
             )
         )
@@ -609,15 +635,21 @@ def _build_ir(
         nonlocal total_flops
         _add_val(out_nm, sh)
         numel = math.prod(sh)
-        ew_op = alg.PointwiseOp.from_kind(abi.EW_SUB_TO_OP[sub_op])
+        ew_op = {
+            nir.MG_EW_ADD: alg.PointwiseOp(expr=alg.scalar_expr_from_op("add")),
+            nir.MG_EW_MUL: alg.PointwiseOp(expr=alg.scalar_expr_from_op("mul")),
+            nir.MG_EW_SILU: alg.PointwiseOp(expr=alg.scalar_expr_from_op("silu")),
+            nir.MG_EW_GELU: alg.PointwiseOp(expr=alg.scalar_expr_from_op("gelu")),
+            nir.MG_EW_RELU: alg.PointwiseOp(expr=alg.scalar_expr_from_op("relu")),
+        }[sub_op]
         nodes.append(
             nir.IRNode(
-                kind=abi.MG_OP_ELEMENTWISE,
+                kind=nir.MG_OP_ELEMENTWISE,
                 mg_dtype=dt,
                 inputs=list(ins),
                 outputs=[out_nm],
                 u=[numel, sub_op, 0, 0, 0, 0, 0, 0],
-                attrs=NodeAnnotations(node_id=nid),
+                attrs=nir.NodeAnnotations(node_id=nid),
                 op=ew_op,
             )
         )
@@ -710,7 +742,7 @@ def _build_ir(
             _add_lin("gate_proj", "x", "wg", "hg", M, D_hid, D_in, spec.codecs[0], wg)
             _add_lin("up_proj", "x", "wu", "hu", M, D_hid, D_in, spec.codecs[1 % len(spec.codecs)], wu)
             _add_ew("act0", _ew_code_for_act(spec.activation), ["hg"], "ha", (M, D_hid))
-            _add_ew("mul0", abi.MG_EW_MUL, ["ha", "hu"], "hm", (M, D_hid))
+            _add_ew("mul0", nir.MG_EW_MUL, ["ha", "hu"], "hm", (M, D_hid))
             _add_lin("down_proj", "hm", "wd", "y", M, D_out, D_hid, spec.codecs[2 % len(spec.codecs)], wd)
             if spec.pin_interior_bf16:
                 pin_edges.extend(("hg", "hu", "ha", "hm"))
@@ -723,7 +755,7 @@ def _build_ir(
             _add_lin("lin0", "x", "w0", "h0", M, D_hid, D_in, spec.codecs[0], w0)
             _add_ew("act0", _ew_code_for_act(spec.activation), ["h0"], "ha", (M, D_hid))
             _add_lin("lin1", "ha", "w1", "h1", M, D_in, D_hid, spec.codecs[1 % len(spec.codecs)], w1)
-            _add_ew("add0", abi.MG_EW_ADD, ["x", "h1"], "y", (M, D_in))
+            _add_ew("add0", nir.MG_EW_ADD, ["x", "h1"], "y", (M, D_in))
             if spec.pin_interior_bf16:
                 pin_edges.extend(("h0", "ha", "h1"))
 
@@ -748,12 +780,12 @@ def _build_ir(
             _add_val("xs", (M, k_sub))
             nodes.append(
                 nir.IRNode(
-                    kind=abi.MG_OP_ELEMENTWISE,
+                    kind=nir.MG_OP_ELEMENTWISE,
                     mg_dtype=dt,
                     inputs=["x"],
                     outputs=["xs"],
                     u=[M * k_sub, 0, 0, 0, 0, 0, 0, 0],
-                    attrs=NodeAnnotations(node_id="slice0", slice_dim=1, slice_offset=64),
+                    attrs=nir.NodeAnnotations(node_id="slice0", slice_dim=1, slice_offset=64),
                     op=alg.IndexMapOp(kind="slice", concat_dim=1),
                 )
             )
@@ -766,12 +798,12 @@ def _build_ir(
             _add_val("xt", (M, D_in))
             nodes.append(
                 nir.IRNode(
-                    kind=abi.MG_OP_TRANSPOSE,
+                    kind=nir.MG_OP_TRANSPOSE,
                     mg_dtype=dt,
                     inputs=["x"],
                     outputs=["xt"],
                     u=[M * D_in, 0, 0, 0, 0, 0, 0, 0],
-                    attrs=NodeAnnotations(node_id="tr0", perm=(1, 0)),
+                    attrs=nir.NodeAnnotations(node_id="tr0", perm=(1, 0)),
                     op=alg.IndexMapOp(kind="transpose", perm=(1, 0)),
                 )
             )
@@ -785,33 +817,33 @@ def _build_ir(
             _add_val("y_id", (M, D_out))
             _add_val("y_had", (M, D_out))
             params["w0"] = w0
-            c_id = parse_codec_expr(spec.codecs[0])
-            c_had = parse_codec_expr(spec.codecs[1 % len(spec.codecs)])
+            c_id = _resolve_codec_expr(spec.codecs[0])
+            c_had = _resolve_codec_expr(spec.codecs[1 % len(spec.codecs)])
             nodes.append(
                 nir.IRNode(
-                    kind=abi.MG_OP_LINEAR,
+                    kind=nir.MG_OP_LINEAR,
                     mg_dtype=dt,
                     inputs=["x", "w0"],
                     outputs=["y_id"],
                     u=[M, D_out, D_in, 0, 0, 0, 0, 0],
-                    attrs=NodeAnnotations(node_id="lin_id", weight_codec=c_id),
+                    attrs=nir.NodeAnnotations(node_id="lin_id", weight_codec=c_id),
                     op=alg.ContractOp(),
                 )
             )
             nodes.append(
                 nir.IRNode(
-                    kind=abi.MG_OP_WCODEC_LINEAR,
+                    kind=nir.MG_OP_WCODEC_LINEAR,
                     mg_dtype=dt,
                     inputs=["x", "w0"],
                     outputs=["y_had"],
                     u=[M, D_out, D_in, 0, 0, 0, 0, 0],
-                    attrs=NodeAnnotations(node_id="lin_had", weight_codec=c_had),
+                    attrs=nir.NodeAnnotations(node_id="lin_had", weight_codec=c_had),
                     op=alg.ContractOp(),
                 )
             )
-            _add_ew("add0", abi.MG_EW_ADD, ["y_id", "y_had"], "y", (M, D_out))
+            _add_ew("add0", nir.MG_EW_ADD, ["y_id", "y_had"], "y", (M, D_out))
             total_flops += 4.0 * float(M) * float(D_out) * float(D_in)
-            weight_bytes += float(D_out) * float(D_in) * ((effective_bpe(c_id) + effective_bpe(c_had)) / 8.0)
+            weight_bytes += float(D_out) * float(D_in) * ((_codec_bpe(c_id) + _codec_bpe(c_had)) / 8.0)
 
         elif spec.topology == TopologyKind.EGRAPH_ORTHO_BYPASS:
             x = _mk_x(M, D_in)
@@ -823,23 +855,23 @@ def _build_ir(
             _add_val("h2", (M, D_hid))
             nodes.append(
                 nir.IRNode(
-                    kind=abi.MG_OP_QUANT_MATERIALIZE,
+                    kind=nir.MG_OP_QUANT_MATERIALIZE,
                     mg_dtype=dt,
                     inputs=["h0"],
                     outputs=["h1"],
                     u=[M, D_hid, 0, 0, 0, 0, 0, 0],
-                    attrs=NodeAnnotations(node_id="ortho_fwd"),
+                    attrs=nir.NodeAnnotations(node_id="ortho_fwd"),
                     op=alg.FrameCastOp(src_basis="id", dst_basis="fwht64", src_codomain="bf16", dst_codomain="bf16", src_gauge="unit", dst_gauge="unit"),
                 )
             )
             nodes.append(
                 nir.IRNode(
-                    kind=abi.MG_OP_QUANT_MATERIALIZE,
+                    kind=nir.MG_OP_QUANT_MATERIALIZE,
                     mg_dtype=dt,
                     inputs=["h1"],
                     outputs=["h2"],
                     u=[M, D_hid, 0, 0, 0, 0, 0, 0],
-                    attrs=NodeAnnotations(node_id="ortho_inv"),
+                    attrs=nir.NodeAnnotations(node_id="ortho_inv"),
                     op=alg.FrameCastOp(src_basis="fwht64", dst_basis="id", src_codomain="bf16", dst_codomain="bf16", src_gauge="unit", dst_gauge="unit"),
                 )
             )
@@ -851,21 +883,21 @@ def _build_ir(
             x = _mk_x(M, D_in)
             if spec.topology == TopologyKind.AD_LINEAR_BWD:
                 w0 = _mk_w(D_out, D_in)
-                c0 = parse_codec_expr(spec.codecs[0])
+                c0 = _resolve_codec_expr(spec.codecs[0])
                 use_had = c0.has_hadamard_basis
                 params["w0"] = w0
-                lin_attrs = NodeAnnotations(node_id="ad_lin0", weight_codec=c0)
+                lin_attrs = nir.NodeAnnotations(node_id="ad_lin0", weight_codec=c0)
                 if use_had:
                     lin_attrs = lin_attrs.updated(in_hadamard_basis=True, walsh_row=5)
                 g_fwd = nir.MeshIRGraph(
                     values={
                         "x": nir.IRValue("x", (M, D_in), dt, M * D_in * 2, buf_kind=1),
-                        "w0": nir.IRValue("w0", (D_out, D_in), dt, D_out * D_in * 2, buf_kind=abi.MG_BUF_WEIGHT, domain=DataDomain.WEIGHT),
+                        "w0": nir.IRValue("w0", (D_out, D_in), dt, D_out * D_in * 2, buf_kind=nir.MG_BUF_WEIGHT, domain=nir.DataDomain.WEIGHT),
                         "y_fwd": nir.IRValue("y_fwd", (M, D_out), dt, M * D_out * 2, buf_kind=1),
                     },
                     nodes=[
                         nir.IRNode(
-                            kind=abi.MG_OP_LINEAR, mg_dtype=dt, inputs=["x", "w0"], outputs=["y_fwd"],
+                            kind=nir.MG_OP_LINEAR, mg_dtype=dt, inputs=["x", "w0"], outputs=["y_fwd"],
                             u=[M, D_out, D_in, 0, 0, 0, 0, 0], op=alg.ContractOp(trans_a=False, trans_b=True),
                             attrs=lin_attrs,
                         )
@@ -883,19 +915,19 @@ def _build_ir(
                 # Keep coded dW natively in its RAD_FWHT64 weight frame (zero inverse-FWHT64 seam; verified independently against RAD_FWHT64(dW))
                 pin_edges = [gx_nm] if use_had else [gx_nm, gw_nm]
                 total_flops += 6.0 * float(M) * float(D_out) * float(D_in)
-                weight_bytes += float(D_out) * float(D_in) * (effective_bpe(c0) / 8.0)
+                weight_bytes += float(D_out) * float(D_in) * (_codec_bpe(c0) / 8.0)
                 build_meta["remat_checkpoint_count"] = int(ad_res.remat_node_count)
                 build_meta["ad_grad_names"] = [gx_nm, gw_nm]
                 build_meta["ad_dw_native_hadamard"] = bool(use_had)
             else:
                 wg = _mk_w(D_out, D_in)
                 wu = _mk_w(D_out, D_in)
-                cg = parse_codec_expr(spec.codecs[0])
-                cu = parse_codec_expr(spec.codecs[1 % len(spec.codecs)])
+                cg = _resolve_codec_expr(spec.codecs[0])
+                cu = _resolve_codec_expr(spec.codecs[1 % len(spec.codecs)])
                 use_had = cg.has_hadamard_basis
                 params["wg"] = wg
                 params["wu"] = wu
-                glu_attrs = NodeAnnotations(
+                glu_attrs = nir.NodeAnnotations(
                     node_id="ad_glu0", dual_contract_act=True, act_kind=spec.activation,
                     gate_weight_codec=cg, up_weight_codec=cu,
                 )
@@ -904,13 +936,13 @@ def _build_ir(
                 g_fwd = nir.MeshIRGraph(
                     values={
                         "x": nir.IRValue("x", (M, D_in), dt, M * D_in * 2, buf_kind=1),
-                        "wg": nir.IRValue("wg", (D_out, D_in), dt, D_out * D_in * 2, buf_kind=abi.MG_BUF_WEIGHT, domain=DataDomain.WEIGHT),
-                        "wu": nir.IRValue("wu", (D_out, D_in), dt, D_out * D_in * 2, buf_kind=abi.MG_BUF_WEIGHT, domain=DataDomain.WEIGHT),
+                        "wg": nir.IRValue("wg", (D_out, D_in), dt, D_out * D_in * 2, buf_kind=nir.MG_BUF_WEIGHT, domain=nir.DataDomain.WEIGHT),
+                        "wu": nir.IRValue("wu", (D_out, D_in), dt, D_out * D_in * 2, buf_kind=nir.MG_BUF_WEIGHT, domain=nir.DataDomain.WEIGHT),
                         "y_fwd": nir.IRValue("y_fwd", (M, D_out), dt, M * D_out * 2, buf_kind=1),
                     },
                     nodes=[
                         nir.IRNode(
-                            kind=abi.MG_OP_GATE_UP_ACT, mg_dtype=dt, inputs=["x", "wg", "wu"], outputs=["y_fwd"],
+                            kind=nir.MG_OP_GATE_UP_ACT, mg_dtype=dt, inputs=["x", "wg", "wu"], outputs=["y_fwd"],
                             u=[M, D_out, D_in, 1, 0, 0, 0, 0], op=alg.ContractOp(trans_a=False, trans_b=True, is_dual=True),
                             attrs=glu_attrs,
                         )
@@ -928,7 +960,7 @@ def _build_ir(
                 output_names = [gx_nm, gwg_nm, gwu_nm]
                 pin_edges = [gx_nm] if use_had else [gx_nm, gwg_nm, gwu_nm]
                 total_flops += 12.0 * float(M) * float(D_out) * float(D_in)
-                weight_bytes += float(D_out) * float(D_in) * ((effective_bpe(cg) + effective_bpe(cu)) / 8.0)
+                weight_bytes += float(D_out) * float(D_in) * ((_codec_bpe(cg) + _codec_bpe(cu)) / 8.0)
                 build_meta["remat_checkpoint_count"] = int(ad_res.remat_node_count)
                 build_meta["ad_grad_names"] = [gx_nm, gwg_nm, gwu_nm]
                 build_meta["ad_dw_native_hadamard"] = bool(use_had)
@@ -945,17 +977,18 @@ def _build_ir(
 def _build_metal_tp_shard(
     spec: ProgramSpec, node: Any, start_k: int, local_k: int,
 ) -> tuple[Any, ...]:
-    from mesh_compiler.physical_codec import STD_BF16_STATE
-    from mesh_compiler.graph_lowering_dp import compile_to_solved_tile_graph
+    from mesh_compiler.basis_gauge_types import IdentityBasis, UnitGauge
+    from mesh_compiler.codec_algebra import ATOM_WIRE_BF16
+    from mesh_compiler.graph_lowering_dp import PhysicalEdgeRepr, compile_to_solved_tile_graph
 
     ir, codecs, params, x, outputs, pins, _, _, meta = _build_ir(
         spec, seed_offset=13, tp_shard=(start_k, local_k),
     )
+    bf16 = PhysicalEdgeRepr(basis=IdentityBasis(), gauge=UnitGauge(), codec=ATOM_WIRE_BF16)
     ports = ProgramPorts((ir.nodes[0].inputs[0],), tuple(params), tuple(outputs))
     solved = compile_to_solved_tile_graph(
         ir, node, input_names=ports.input_ports, output_names=ports.output_ports,
-        pinned_edge_states=dict.fromkeys(pins, STD_BF16_STATE), weight_codecs=codecs,
-        error_budget=spec.error_budget(),
+        pinned_edge_states=dict.fromkeys(pins, bf16), weight_codecs=codecs,
     )
     return solved, params, x, meta["global_operands"], ports
 
@@ -1502,9 +1535,14 @@ def _certify_single_program(
 ) -> ProgramCertEntry:
     """Compile and execute one ProgramSpec on real Metal or SM120 silicon, returning full (mu, Sigma)."""
     import torch
-    from mesh_compiler.graph_lowering_dp import compile_to_solved_tile_graph
-    from mesh_compiler.physical_codec import STD_BF16_STATE
+    import mesh_compiler.codec_algebra as ca
+    import mesh_compiler.graph_lowering_dp as _dp
+    from mesh_compiler.basis_gauge_types import IdentityBasis, UnitGauge
     from mesh_compiler.eager_guard import allow_compiler_frontend
+    from mesh_compiler.tile_monoid_ir import LoweringISA
+
+    EdgeStateCls = getattr(_dp, "PhysicalEdgeRepr", None) or getattr(_dp, "EdgeReprState")
+    compile_to_solved_tile_graph = _dp.compile_to_solved_tile_graph
 
     is_sm120 = _is_cuda_node(node)
     peak_dram_bw_gbs = node.total_dram_bw_gbs
@@ -1520,9 +1558,49 @@ def _certify_single_program(
         ir_graph, wcodecs, params_cpu, x_cpu, output_names, pin_edges, local_flops, local_wbytes, build_meta = _build_ir(
             spec, seed_offset=13 if spec.topology == TopologyKind.TP_LINEAR else seed_offset
         )
-        pinned = dict.fromkeys(pin_edges, STD_BF16_STATE)
-        error_budget = spec.error_budget()
+        state_bf16 = EdgeStateCls(basis=IdentityBasis(), gauge=UnitGauge(), codec=ca.ATOM_WIRE_BF16)
+        pinned = {nm: state_bf16 for nm in pin_edges if nm in ir_graph.values}
+
+        from mesh_compiler.basis_gauge_types import ErrorBudget
+
+        has_auto_codec = any(str(c).strip().lower() == "auto" for c in spec.codecs)
+        # Fixed anchors must execute even when their measured error misses the target.
+        error_budget = None
+        if has_auto_codec:
+            rmse_limit = spec.max_rel_rmse if spec.max_rel_rmse is not None else 0.05
+            error_budget = ErrorBudget(max_total_kl=0.05, max_rel_rmse=rmse_limit)
+        deferred_ms = []
         t_compile_0 = time.perf_counter()
+        if has_auto_codec and spec.max_rel_rmse is not None and node.supports_isa(LoweringISA.APPLE_NAX):
+            from mesh_compiler.algebra import ContractOp
+            from mesh_compiler.codec_optimizer import measure_nax_contraction_moments
+
+            operands = {"x": x_cpu, **params_cpu}
+            moments_by_node = {}
+            refined_edges = None
+            with allow_compiler_frontend("mesh_pareto_measure_contraction"):
+                for contraction in ir_graph.nodes:
+                    if not isinstance(contraction.op, ContractOp):
+                        continue
+                    a_edge, w_edge = contraction.inputs[:2]
+                    if a_edge not in operands or w_edge not in operands:
+                        from mesh_compiler.dyadic_refinement import execute_dyadic, U
+                        if refined_edges is None:
+                            refined_edges = execute_dyadic(ir_graph, operands)
+                        for edge in (a_edge, w_edge):
+                            if edge not in operands:
+                                operands[edge] = refined_edges[edge].q.float() / U
+                    a, w = operands[a_edge], operands[w_edge]
+                    if contraction.op.trans_a:
+                        a = a.T.contiguous()
+                    if not contraction.op.trans_b:
+                        w = w.T.contiguous()
+                    moments_by_node[contraction.attrs.node_id] = measure_nax_contraction_moments(a, w, node, record_deferred_ms=deferred_ms.append)
+            ir_graph = ir_graph.derive(metadata={**ir_graph.metadata, "contraction_moments": moments_by_node})
+
+            calibration_ms = (time.perf_counter() - t_compile_0) * 1e3
+        else:
+            calibration_ms = 0.0
 
         def solve(graph):
             return compile_to_solved_tile_graph(
@@ -1538,6 +1616,7 @@ def _certify_single_program(
         solve_start = time.perf_counter()
         solved = solve(ir_graph)
         solve_ms = (time.perf_counter() - solve_start) * 1e3
+        total_calibration_ms = calibration_ms + math.fsum(deferred_ms)
         solved_codec_labels = {
             choice.node_id: choice.weight_codec.label()
             for choice in solved.dp_plan.choices.values() if choice.weight_codec is not None
@@ -1833,10 +1912,10 @@ def _certify_single_program(
             "active_transport": active_transport,
             "compile_ms": compile_ms,
             "warm_compile_ms": warm_compile_ms,
-            "calibration_ms": 0.0,
-            "calibration_setup_ms": 0.0,
-            "deferred_calibration_ms": 0.0,
-            "total_calibration_ms": 0.0,
+            "calibration_ms": total_calibration_ms,
+            "calibration_setup_ms": calibration_ms,
+            "deferred_calibration_ms": total_calibration_ms - calibration_ms,
+            "total_calibration_ms": total_calibration_ms,
             "weight_bpe": weight_bpe,
             **work,
             "host_io_bpe": 8 * compute_x.element_size(),
@@ -2577,11 +2656,10 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                     (e.extra.get("median_gpu_us") for e in anchor.entries if e.program_id == "ref_tp_w1" and e.status == "OK"),
                     None,
                 )
-                from mesh_compiler.codec_algebra import parse_codec_expr
                 tp_entries = run_live_metal_tp_suite(
                     [s for s in tp_specs if s.topology == TopologyKind.TP_LINEAR and s.world_size > 1],
                     fabric_data=live_fabric_by_pool.get(p, {}), local_stage=local_stage, trials=args.trials,
-                    available_cluster_ranks=avail_r, resolve_codec=parse_codec_expr, standalone_gpu_us=baseline_gpu_us,
+                    available_cluster_ranks=avail_r, resolve_codec=_resolve_codec_expr, standalone_gpu_us=baseline_gpu_us,
                     on_result=observe, remote_checkout=f"{checkout_stage}/repo" if checkout_stage else "",
                 )
             other_dist_entries = run_live_distributed_suite(
