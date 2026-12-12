@@ -435,10 +435,11 @@ def emit_activation_seam(
                     if lane_columns:
                         values = {i: x(i) for i in lane_columns}
                         x = values.__getitem__
-                        peak = zero
-                        for value in values.values():
-                            peak = em.air_fmax(peak, em.air_f32("fast_fabs", value))
-                        maximum = _emit_wg_max_f32(em, peak, 1, "", "max")
+                        peaks = [em.air_f32("fast_fabs", v) for v in values.values()]
+                        while len(peaks) > 1:
+                            peaks = [em.air_fmax(a, b) for a, b in zip(peaks[::2], peaks[1::2])] + (
+                                peaks[-1:] if len(peaks) % 2 else [])
+                        maximum = _emit_wg_max_f32(em, peaks[0], 1, "", "max")
                     else:
                         (maximum,) = reduce(
                             length, (("max", zero, lambda i: em.air_f32("fast_fabs", x(i))),),

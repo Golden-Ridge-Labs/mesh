@@ -2383,7 +2383,11 @@ def _weight_codec_candidates_for_node(
 
 def _select_allocation(dp_state, backptrs, topo, ir_graph, domains):
     """Select a terminal witness once, then bind the priced tiles along its path."""
-    cur_k = min(dp_state, key=lambda k: dp_state[k][:2])
+    def objective(key):
+        elapsed, work = dp_state[key][:2]
+        return (elapsed, key[-2], work) if len(topo) == 1 else (elapsed, work, key[-2])
+
+    cur_k = min(dp_state, key=objective)
     allocated_error = cur_k[-1]
     policies = []
     seam_savings = 0.0
@@ -2415,8 +2419,9 @@ def solve_graph_lowering_plan(
     dma_caps: DmaDriverCaps | None = None, fabric: Any = None, transport_profile: TransportProfile | None = None,
     error_budget: ErrorBudget | None = None,
     edge_codec_constraints: Mapping[str, Sequence[CodecExpr]] | None = None,
+    memory_budget_bytes: int | None = None, max_weight_bpe: float | None = None,
 ) -> GraphLoweringPlan:
-    """Optimize schedule makespan and work under the shared error budget."""
+    """Minimize makespan under error and storage bounds, breaking single-op ties by rate."""
     if not ir_graph.nodes: return GraphLoweringPlan(node.sku_id, {}, (), 0.0, 0, 0.0)
     cands = list(dict.fromkeys(candidate_states)) if candidate_states is not None else list(default_candidate_states_for_node(node))
     if candidate_states is None and STD_F32_STATE not in cands and (any(int(v.mg_dtype) == 2 for v in ir_graph.values.values()) or any(int(nd.mg_dtype) == 2 for nd in ir_graph.nodes)): cands.append(STD_F32_STATE)
@@ -2805,14 +2810,18 @@ def solve_graph_lowering_plan(
                         if uses.get(name, 0) > 1:
                             shared_sources.update(err.sources)
     timed_producers = set(fuseable) | {e.src_idx for e in edges if isinstance(specs[e.dst_idx].op, TransferOp)}
+    weight_caps = []
+    if max_weight_bpe is not None:
+        weight_caps.append(max_weight_bpe * sum(sp.n * sp.k for sp in specs if isinstance(sp.op, ContractOp)))
+    if memory_budget_bytes is not None and len(topo) == 1 and isinstance(specs[0].op, ContractOp):
+        weight_caps.append(8 * memory_budget_bytes)
     dp_state: dict[FrontierKey, FrontierCost] = {((), frozenset(), (), (), 0.0, identity): (0.0, 0.0, {}, {})}
     backptrs: list[dict[FrontierKey, Backpointer]] = []
     max_row_strips = max(1, int((edma or DmaDriverCaps()).max_row_strips))
     dram_bw_dp = _eff_dram_bytes_per_us(node)
     for step, u in enumerate(topo):
         sp_u, inc, ein, eout = specs[u], in_by_dst[u], ext_in_map.get(u), ext_out_map.get(u)
-        compression_first = (len(topo) == 1 and error_budget is not None
-                             and _nax_contraction_moments(sp_u, ir_graph, node) is not None)
+        track_rate = isinstance(sp_u.op, ContractOp) and (len(topo) == 1 or bool(weight_caps))
         nstate: dict[FrontierKey, FrontierCost] = {}
         sbp: dict[FrontierKey, Backpointer] = {}
         for fkey, (cur_ms, cur_work, eng_avail, pred_times) in dp_state.items():
@@ -2840,7 +2849,7 @@ def solve_graph_lowering_plan(
                 if error_budget is not None and total is not spent and not total.is_within_budget(error_budget):
                     continue
                 bits = weight_bits
-                if chu.weight_codec is not None and (compression_first or (
+                if chu.weight_codec is not None and (track_rate or (
                         chu.bilinear_pair and chu.bilinear_pair.measured_contraction)):
                     rows = chu.output_row_support.n_active if chu.output_row_support else sp_u.n
                     bits += rows * sp_u.k * effective_bpe(chu.weight_codec, k_dim=sp_u.k, rows=rows)
@@ -2960,10 +2969,14 @@ def solve_graph_lowering_plan(
                 for i, key in enumerate(keys):
                     if i not in keep:
                         del nstate[key], sbp[key]
-        if compression_first:
-            best_bits = min(key[-2] for key in nstate)
-            nstate = {key: value for key, value in nstate.items() if key[-2] == best_bits}
         dp_state = nstate; backptrs.append(sbp)
+    if weight_caps:
+        limit = min(weight_caps)
+        minimum = min(key[-2] for key in dp_state)
+        if minimum > limit:
+            from .codec_algebra import NoFeasiblePlanError
+            raise NoFeasiblePlanError(f"Minimum certified weight size {minimum} bits exceeds {limit} bits under {error_budget}")
+        dp_state = {key: cost for key, cost in dp_state.items() if key[-2] <= limit}
     ch_idx, ep_idx, policies, allocated_error, seam_savings = _select_allocation(
         dp_state, backptrs, topo, ir_graph, domains,
     )
@@ -5318,6 +5331,7 @@ def compile_to_solved_tile_graph(
     ir_graph: MeshIRGraph, node: NodeArch, *,
     candidate_states: Sequence[PhysicalEdgeRepr] | None = None, input_names: Sequence[str] | None = None,
     output_names: Sequence[str] | None = None, memory_budget_bytes: int | None = None,
+    max_weight_bpe: float | None = None,
     state_pairs: Sequence[tuple[str, str]] = (), persistent_ports: Sequence[PersistentStatePort] = (),
     pinned_edge_states: Mapping[str, PhysicalEdgeRepr] | None = None, extensive_digest: str | None = None,
     timing_duals_summary: Mapping[str, Mapping[str, Any]] | None = None, cluster: ClusterGraph | None = None,
@@ -5345,7 +5359,7 @@ def compile_to_solved_tile_graph(
     if unresolved:
         raise NotImplementedError("Missing physical lowering for captured expressions " + ", ".join(unresolved))
     options: dict[str, Any] = dict(candidate_states=candidate_states, input_names=input_names, output_names=output_names,
-                   memory_budget_bytes=memory_budget_bytes, state_pairs=state_pairs, persistent_ports=persistent_ports,
+                   memory_budget_bytes=memory_budget_bytes, max_weight_bpe=max_weight_bpe, state_pairs=state_pairs, persistent_ports=persistent_ports,
                    pinned_edge_states=pinned_edge_states, extensive_digest=extensive_digest, timing_duals_summary=timing_duals_summary,
                    cluster=cluster, dma_caps=dma_caps, fabric=fabric, transport_profile=transport_profile, error_budget=error_budget,
                    edge_codec_constraints=edge_codec_constraints, world_size=world_size, rank=rank, participants=participants)
@@ -5380,6 +5394,7 @@ def _compile_physical_graph(
     ir_graph: MeshIRGraph, node: NodeArch, *,
     candidate_states: Sequence[PhysicalEdgeRepr] | None = None, input_names: Sequence[str] | None = None,
     output_names: Sequence[str] | None = None, memory_budget_bytes: int | None = None,
+    max_weight_bpe: float | None = None,
     state_pairs: Sequence[tuple[str, str]] = (), persistent_ports: Sequence[PersistentStatePort] = (),
     pinned_edge_states: Mapping[str, PhysicalEdgeRepr] | None = None, extensive_digest: str | None = None,
     timing_duals_summary: Mapping[str, Mapping[str, Any]] | None = None, cluster: ClusterGraph | None = None,
@@ -5412,7 +5427,8 @@ def _compile_physical_graph(
     retained_edges = set(input_names or ()) | set(output_names or ()) | set(eff_pinned or ())
     retained_edges.update(e for pair in state_pairs for e in pair)
     retained_edges.update(e for port in persistent_ports for e in (port.in_edge, port.out_edge))
-    dp_plan = solve_graph_lowering_plan(mg, node, candidate_states=candidate_states, output_names=output_names, retained_edge_names=tuple(retained_edges), pinned_edge_states=eff_pinned, cluster=eff_cluster, dma_caps=eff_dma_caps, fabric=eff_fabric, transport_profile=transport_profile, error_budget=error_budget, edge_codec_constraints=eff_edge_constraints)
+    dp_plan = solve_graph_lowering_plan(mg, node, candidate_states=candidate_states, output_names=output_names, retained_edge_names=tuple(retained_edges), pinned_edge_states=eff_pinned, cluster=eff_cluster, dma_caps=eff_dma_caps, fabric=eff_fabric, transport_profile=transport_profile, error_budget=error_budget, edge_codec_constraints=eff_edge_constraints,
+                                        memory_budget_bytes=memory_budget_bytes, max_weight_bpe=max_weight_bpe)
     eff_budget = error_budget if error_budget is not None else ErrorBudget()
 
     if not mg.nodes:

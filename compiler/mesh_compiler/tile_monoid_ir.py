@@ -1319,6 +1319,7 @@ def _evaluate_candidate_plan(
     split_override: int | None = None, exec_mode: ExecutionMode = ExecutionMode.MMA, lowering_isa: LoweringISA,
     transducer: CodecTransducerSpec | None = None, exec_codomain_override: ExecCodomain | None = None,
     use_tg_cache: bool = False, extra_regs: int = 0, max_occ_per_cu: int | None = None,
+    stage_budget: int | None = None,
 ) -> ParetoTilePlan | None:
     cu = node.primary_cu
     mon, cnodes = prog.monoid, prog.contracts
@@ -1407,8 +1408,9 @@ def _evaluate_candidate_plan(
         from .scheduled_tile_ir import residual_product_basis, schedule_stratum_contraction
         schedule = schedule_stratum_contraction(
             transducer, node=node, m=prog.m, n=prog.n, bm=bm, bn=bn,
-            sram_bytes=cu.usable_sram_bytes, mma_k=bk)
-        sram_b = max((p.stage.minimum_bytes for p in schedule.products), default=0)
+            sram_bytes=stage_budget or cu.usable_sram_bytes, mma_k=bk)
+        sram_b = (schedule.sram_bytes if stage_budget is not None else
+                  max((p.stage.minimum_bytes for p in schedule.products), default=0))
         products = _nax_products_work(transducer, node, prog.m, prog.n, math.ceil(prog.m / bm),
                                       math.ceil(prog.n / bn))
         product_regs = max((
@@ -1443,7 +1445,7 @@ def _evaluate_candidate_plan(
     active_tgs = max(1, min(cu.max_resident_tgs_per_cu, cu.usable_sram_bytes // max(1, sram_b), cu.reg_file_words // max(1, threads * math.ceil(est_regs / rg) * rg), cu.max_warps_per_cu // max(1, num_subgroups)))
     if max_occ_per_cu is not None:
         active_tgs = max(1, min(active_tgs, int(max_occ_per_cu)))
-    if per_stratum:
+    if per_stratum and stage_budget is None:
         # Grow scale batches within the SRAM share left by register, warp,
         # and minimum-workspace residency for this tile.
         schedule = schedule_stratum_contraction(
@@ -2332,8 +2334,17 @@ def _price_tile_candidates(prog, node, max_frontier, engine_id, exec_codomain):
     cands: list[ParetoTilePlan] = []
     def add(bm: int, bn: int, bk: int, st: int, nsg: int, qr: bool, sp: int | None, mode: ExecutionMode, isa: LoweringISA, tgc: bool = False, cd: ExecCodomain | None = None) -> None:
         if req_eng is not None and isa_engine_id(isa) != req_eng: return
-        p = _evaluate_candidate_plan(prog, node, bm, bn, bk, st, nsg, qr, split_override=sp, exec_mode=mode, lowering_isa=isa, transducer=tspec, exec_codomain_override=cd, use_tg_cache=tgc)
-        if p is not None: cands.append(p)
+        from .scheduled_tile_ir import staging_budgets
+        budgets = staging_budgets(tspec, node.primary_cu, nsg) if mode == ExecutionMode.PER_STRATUM_NAX else (None,)
+        seen = set()
+        for budget in budgets:
+            p = _evaluate_candidate_plan(
+                prog, node, bm, bn, bk, st, nsg, qr, split_override=sp, exec_mode=mode,
+                lowering_isa=isa, transducer=tspec, exec_codomain_override=cd, use_tg_cache=tgc,
+                stage_budget=budget)
+            if p is not None and p.sram_bytes not in seen:
+                seen.add(p.sram_bytes)
+                cands.append(p)
     for isa_name in node.supported_isas:
         isa = LoweringISA(isa_name)
         if req_eng is not None and isa_engine_id(isa) != req_eng:

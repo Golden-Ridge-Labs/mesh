@@ -9,6 +9,7 @@ from .physical_types import OperandSide, StreamBinding
 
 from .codec_types import ExecCodomain, StratumKind
 
+from dataclasses import replace
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +21,7 @@ from .air_emitter import (
     _NAX_TG_RUN_I8,
     AirKernelSpec,
     _ct_run,
+    _ct_desc_copy,
     _ct_setup,
     _CtCfg,
     _emit_coord_ptrs,
@@ -161,21 +163,47 @@ def _emit_unpack(b, stream, st, bits, data, buf, k, offset, width, origin, exten
         return b.load("i8", 1, b.ptr("i8", 1, data, idx))
 
     first_byte = b.value(f"lshr i32 {offset}, {shift}")
-    if isinstance(width, int) and width >= lanes and width & (width - 1) == 0:
-        stride = width // lanes
-        vec = f"<{lanes} x i8>"
-        dst = b.value(f"bitcast i8 addrspace(3)* {buf} to {vec} addrspace(3)*")
-        def expand(i):
-            row = b.value(f"lshr i32 {i}, {stride.bit_length()-1}")
-            col = b.value(f"and i32 {i}, {stride-1}")
-            packed = load_byte(row, b.value(f"add nuw i32 {first_byte}, {col}"))
-            value = "undef"
-            for lane in range(lanes):
-                value = b.value(f"insertelement {vec} {value}, i8 {decode(packed, lane)}, i32 {lane}")
-            dest = b.ptr(vec, 3, dst, i)
-            b.emit(f"  store {vec} {value}, {vec} addrspace(3)* {dest}, align {lanes}")
-        count = b.value(f"mul nuw i32 {extent}, {stride}")
-        b.loop(label, "%tid", count, wg, expand)
+    if isinstance(width, int) and width % (4 * lanes) == 0:
+        stride = width // (4 * lanes)
+        dst = b.value(f"bitcast i8 addrspace(3)* {buf} to i32 addrspace(3)*")
+
+        def expand(row, col, i):
+            row = b.value(f"add nuw i32 {origin}, {row}")
+            start = b.value(f"mul nuw i32 {row}, {(k+lanes-1)//lanes}")
+            idx = b.value(f"add nuw i32 {start}, {first_byte}")
+            byte_offset = b.value(f"shl i32 {col}, 2")
+            idx = b.value(f"add nuw i32 {idx}, {byte_offset}")
+            src = b.ptr("i8", 1, data, idx)
+            ptr = b.value(f"bitcast i8 addrspace(1)* {src} to i32 addrspace(1)*")
+            word = b.value(f"load i32, i32 addrspace(1)* {ptr}, align 1")
+            base = b.value(f"mul nuw i32 {i}, {lanes}")
+            for group in range(lanes):
+                value = "undef"
+                for lane in range(4):
+                    digit = group * 4 + lane
+                    if digit % lanes == 0:
+                        byte = b.value(f"lshr i32 {word}, {8 * (digit // lanes)}")
+                        packed = b.value(f"trunc i32 {byte} to i8")
+                    val = decode(packed, digit % lanes)
+                    value = b.value(f"insertelement <4 x i8> {value}, i8 {val}, i32 {lane}")
+                result = b.value(f"bitcast <4 x i8> {value} to i32")
+                dest = b.ptr("i32", 3, dst, b.value(f"add nuw i32 {base}, {group}"))
+                b.emit(f"  store i32 {result}, i32 addrspace(3)* {dest}, align 4")
+
+        if stride & (stride - 1):
+            def expand_row(row):
+                start = b.value(f"mul nuw i32 {row}, {stride}")
+                def expand_word(col):
+                    expand(row, col, b.value(f"add nuw i32 {start}, {col}"))
+                b.loop(label + "_word", "%tid", stride, wg, expand_word)
+            b.loop(label, 0, extent, 1, expand_row)
+        else:
+            def expand_word(i):
+                row = b.value(f"lshr i32 {i}, {stride.bit_length()-1}")
+                col = b.value(f"and i32 {i}, {stride-1}")
+                expand(row, col, i)
+            count = b.value(f"mul nuw i32 {extent}, {stride}")
+            b.loop(label, "%tid", count, wg, expand_word)
     else:
         # Partial packed bytes at either end of a ragged window.
         end = b.value(f"add nuw i32 {offset}, {width}")
@@ -466,6 +494,33 @@ def emit_stratum_gemm(
             b.emit(ct.ptr(cbase, craw, -1))
             tiles.append((craw, cbase))
 
+        if chunked:
+            overwrite = f"%{tag}_overwrite"
+            first_desc = f"@{name}_{tag}_overwrite"
+            defs.append(replace(ct, mode=0).desc_const(first_desc))
+            allocas.append(f"  {overwrite} = alloca {_DESC_TY}, align 4")
+            b.emit(_ct_desc_copy(overwrite, first_desc, tag + "_overwrite"))
+
+        def coordinates(i):
+            b.emit(ct.coord(raw, i, "%coord_i8", dc["i32"], "%nt"))
+            return b.value("load i32, i32* %coord_0"), b.value("load i32, i32* %coord_1")
+
+        # A balanced full tile has one statically indexed fragment per lane.
+        # Specialize that layout but retain the checked walk for padded fragments.
+        coords = {}
+        if (not native_accumulate and same_owner and blocks > 1 and not (rad or oz or wst.sparse_count)
+                and bm * bn % wg == 0 and m % bm == n % bn == 0):
+            count = bm * bn // wg
+            dense = b.value(f"icmp eq i16 %{tag}_nel, {count}")
+            b.emit(f"  br i1 {dense}, label %{tag}_indices, label %{tag}_ready")
+            pred = b.block
+            b.label(tag + "_indices")
+            indices = [coordinates(i) for i in range(count)]
+            b.jump(tag + "_ready")
+            b.label(tag + "_ready")
+            for i, pair in enumerate(indices):
+                coords[i] = tuple(b.value(f"phi i32 [ {v}, %{tag}_indices ], [ undef, %{pred} ]") for v in pair)
+
         def window(offset):
             remaining = b.value(f"sub nuw i32 {k}, {offset}")
             tail = b.value(f"icmp ult i32 {remaining}, {step}")
@@ -529,7 +584,8 @@ def emit_stratum_gemm(
                     preload_count = b.value(f"select i1 {short}, i32 {left}, i32 {batch}")
                 for key in operands:
                     preload_side(key)
-                b.barrier()
+                if not scheduled.stage.stages_unpack:
+                    b.barrier()
                 if grouped:
                     b.jump(tag + "_sc_ready")
                     b.label(tag + "_sc_ready")
@@ -538,7 +594,7 @@ def emit_stratum_gemm(
             unpacked = {}
             block_offset, block_width = offset, width
 
-            def accumulate(sub_off):
+            def accumulate(sub_off, first_chunk=False):
                 offset, width = block_offset, block_width
                 if chunked:
                     offset = b.value(f"add nuw i32 {block_offset}, {sub_off}")
@@ -559,7 +615,7 @@ def emit_stratum_gemm(
                     buf = b.value(f"bitcast float addrspace(3)* {buf} to i8 addrspace(3)*")
                     unpacked[key] = buf
                     _emit_unpack(b, stream, st, bits, data, buf, k, offset, width, origin, extent,
-                                 wg, f"{tag}_{key[0]}{key[1]}_expand")
+                                 wg, f"{tag}_{key[0]}{key[1]}_expand{int(first_chunk)}")
                 if unpacked:
                     b.barrier()
 
@@ -595,20 +651,13 @@ def emit_stratum_gemm(
                         if ty != "i8":
                             ptr = b.value(f"bitcast {ty} addrspace(1)* {ptr} to i8 addrspace(1)*")
                         b.emit(_emit_tensor_init_2d(tag_ab, ptr, width, extent, 1, stride, tc[atom.value]))
-                    b.emit(_ct_run(run, desc, "%tA_raw", "%tB_raw", cbase, "%nt"))
+                    b.emit(_ct_run(run, overwrite if first_chunk else desc, "%tA_raw", "%tB_raw", cbase, "%nt"))
                 if chunked:
                     b.barrier()
 
             if chunked:
-                def clear_chunk(i):
-                    ix = b.value(f"trunc i32 {i} to i16")
-                    for mi, (craw, _) in enumerate(tiles):
-                        ptr = f"%{tag}_clear{mi}"
-                        b.emit(ct.ptr(ptr, craw, ix))
-                        dest = b.value(f"bitcast i8* {ptr} to i32*")
-                        b.emit(f"  store i32 0, i32* {dest}, align 4")
-                b.loop(tag + "_clear", 0, acc_count if native_accumulate else f"%{tag}_nel32", 1, clear_chunk)
-                b.loop(tag + "_chunk", 0, width, chunk, accumulate)
+                accumulate(0, True)
+                b.loop(tag + "_chunk", chunk, width, chunk, accumulate)
             else:
                 accumulate(0)
             if native_accumulate:
@@ -617,12 +666,11 @@ def emit_stratum_gemm(
                 return width
 
             def fold(i):
-                b.emit(ct.coord(raw, i, "%coord_i8", dc["i32"], "%nt"))
-                col = b.value("load i32, i32* %coord_0")
-                row = b.value("load i32, i32* %coord_1")
+                col, row = coords[i] if i in coords else coordinates(i)
+                suffix = f"_{i}" if i in coords else ""
                 vals = []
                 for mi, (craw, _) in enumerate(tiles):
-                    ptr = f"%{tag}_cp{mi}"
+                    ptr = f"%{tag}_cp{mi}{suffix}"
                     b.emit(ct.ptr(ptr, craw, i))
                     p = b.value(f"bitcast i8* {ptr} to {result}*")
                     vals.append(b.value(f"load {result}, {result}* {p}"))
@@ -698,7 +746,7 @@ def emit_stratum_gemm(
                         if gain is not None:
                             val = b.value(f"fmul float {val}, {gain}")
                         if same_owner:
-                            ptr = acc_ptr(tag + "_gain", i)
+                            ptr = acc_ptr(tag + "_gain" + suffix, i)
                             prev = b.value(f"load float, float* {ptr}, align 4")
                             total = b.value(f"fadd float {prev}, {val}")
                             b.emit(f"  store float {total}, float* {ptr}, align 4")
@@ -720,7 +768,17 @@ def emit_stratum_gemm(
                 b.jump(tag + "_skip")
                 b.label(tag + "_skip")
 
+            if coords:
+                b.emit(f"  br i1 {dense}, label %{tag}_dense, label %{tag}_ragged")
+                b.label(tag + "_dense")
+                for i in coords:
+                    fold(i)
+                b.jump(tag + "_folded")
+                b.label(tag + "_ragged")
             b.loop(tag + "_el", 0, f"%{tag}_nel32", 1, lambda i: valid_fold(b.value(f"trunc i32 {i} to i16")))
+            if coords:
+                b.jump(tag + "_folded")
+                b.label(tag + "_folded")
             if not same_owner:
                 b.barrier()
 

@@ -25,6 +25,10 @@ class KChunkStage:
     sram_bytes: int
 
     @property
+    def stages_unpack(self) -> bool:
+        return bool(self.unpack_a_bytes or self.unpack_w_bytes)
+
+    @property
     def minimum_bytes(self) -> int:
         fixed = self.unpack_a_bytes + self.unpack_w_bytes + self.exchange_bytes
         return fixed + (self.sram_bytes - fixed) // self.scale_batch
@@ -160,17 +164,32 @@ def _stage(block, atom, budget, exchange, scales, blocks, rows_a, rows_w):
     def allocation(rows, width):
         return 4 * ceil(rows * width / 4)
 
-    chunk = block
-    if allocation(rows_a, block) + allocation(rows_w, block) + scales + exchange > budget and (rows_a or rows_w):
-        chunk = atom
-        while (block % (2 * chunk) == 0 and
-               allocation(rows_a, 2 * chunk) + allocation(rows_w, 2 * chunk) + scales + exchange <= budget):
-            chunk *= 2
-        chunk = min(chunk, block)
-    ua, uw = allocation(rows_a, chunk), allocation(rows_w, chunk)
-    fixed = exchange + ua + uw
-    batch = min(blocks, max(1, (budget - fixed) // scales)) if scales else 1
-    return KChunkStage(chunk, ua, uw, batch, exchange, fixed + batch * scales)
+    def stage(chunk):
+        ua, uw = allocation(rows_a, chunk), allocation(rows_w, chunk)
+        fixed = exchange + ua + uw
+        batch = min(blocks, max(1, (budget - fixed) // scales)) if scales else 1
+        return KChunkStage(chunk, ua, uw, batch, exchange, fixed + batch * scales)
+
+    if not (rows_a or rows_w):
+        return stage(block)
+    widths = {block, min(atom, block)}
+    widths.update(k for k in range(atom, block, atom) if block % k == 0)
+
+    def cost(s):
+        chunks = blocks * ceil(block / s.chunk_k)
+        batches = ceil(blocks / s.scale_batch) if scales else 0
+        releases = batches if not exchange and s.chunk_k < block else 0
+        return max(0, s.sram_bytes - budget), 2 * chunks + releases, s.sram_bytes
+
+    return min(map(stage, widths), key=cost)
+
+
+def staging_budgets(ts, cu, nsg):
+    """Within one residency interval the largest budget admits every smaller stage."""
+    if any(st.weight_bits < 8 or st.residual_bits < 8 for st in ts.strata):
+        limit = min(cu.max_resident_tgs_per_cu, cu.max_warps_per_cu // nsg)
+        return tuple(cu.usable_sram_bytes // t for t in range(1, limit + 1))
+    return (None,)
 
 
 @lru_cache(maxsize=4096)
@@ -194,10 +213,11 @@ def unpack_operations(bits, rows, k, residual, lut):
     if bits >= 8:
         return 0
     lanes = 8 // bits
-    # Two index splits and four address operations per byte. The last
-    # lane's left shift is the identity. Count both shifts and insertion
-    # per lane, plus the LUT index extension or odd-level reconstruction.
-    return rows * ceil(k / lanes) * (2 + 4 - 1 + lanes * (3 + int(lut) + 2 * (bits == 2 and residual)))
+    # Split the word index, address source and destination, extract three
+    # high bytes, then decode each field and insert it into its output word.
+    decode = lanes * (3 + int(lut) + 2 * (bits == 2 and residual)) - 1
+    words, tail = divmod(ceil(k / lanes), 4)
+    return rows * (words * (2 + 5 + 1 + lanes - 1 + 3 + 4 * decode) + tail * (6 + decode))
 
 
 def schedule_stratum_contraction(
@@ -266,7 +286,11 @@ def schedule_stratum_contraction(
             atoms = ceil(bm / (rp * am)) * ceil(bn / (cp * an))
         batches = ceil(blocks / stage.scale_batch) if scales else 0
         unpack = ua or uw
-        barriers = batches + 2 * windows * exchange + 2 * chunks * unpack
+        # Unpack and scales occupy disjoint ranges. Their first publication
+        # shares one barrier, before the first consumer of either range.
+        barriers = 2 * windows * exchange + 2 * chunks * unpack
+        if not stage.stages_unpack:
+            barriers += batches
         if batches and not exchange and (not unpack or chunk < block):
             barriers += batches - int(fused or i == len(ts.products) - 1)
         publish_scale = direct and (len(ts.products) == 1 or (i == 0 and operand == HwOperand.F16))
