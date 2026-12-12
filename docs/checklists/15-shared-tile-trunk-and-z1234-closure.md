@@ -35,7 +35,7 @@
 
 - [\] **T6 (Independent Review #11, session `01a26c2d` on `03746077d`)** Unify mixed SM120 staging (B1), admit cancelling K runs (B2), preserve compact N supports (B3) and size row activation against register residency (B4).
 
-- [ ] **T7 (Review #12)** Skip ZERO staging and CUDA pipelines (R12-1) and discover arbitrary cancelling K-block sets for joint codec assignment (R12-2).
+- [\] **T7 (Review #12)** Skip ZERO staging and CUDA pipelines (R12-1) and discover arbitrary cancelling K-block sets for joint codec assignment (R12-2).
 
 Independent Review #12 signed off T5 (Codex gpt-6.3-astra session 01a26c3e, b5a7ea29a, 2026-12-12, register accounting, native I4 lowering and row activation).
 
@@ -167,3 +167,57 @@ The M2048 N4096 K4096 runs used the B2 change during development. The elapsed co
 Review #10 reproduced 10/10 telemetry errors, unresolved K64 cancellation with zero certified points, 29 radix witnesses covering 90 pairs across 4,547 configurations, INT8 row versus capped INT4 BK128 and the two-op INT8 BK128 then INT8 row choice. The window of five issued 29,360,128 versus 4,194,304 MACs (7×). The 4×2 warp grid replicated 512 rows in both solver and JIT. All 26 BufferRole offsets were disjoint. Alpha-renaming preserved 15/15 observations each for C, D, E and A. Both Metal hashes and dyadic results matched the prior record for all 12 requested standalone cases plus the INT8 + INT8 residual. Running the 8 KiB activation layout on the real M5 Max also matched both standard INT8 row hashes at 44.68584 dB.
 
 Used the vLLM environment with `PYTHONPATH=compiler:bin:/tmp` and `python -Bu` on external drivers `/tmp/t6sm.py`, `/tmp/t6modes.py`, `/tmp/t6cases.py`, `/tmp/t6rows.py`, `/tmp/t6air.py`, `/tmp/t5bfinaltime.py flat ht dead`, `/tmp/t6final.py int8_row`, `/tmp/t6warm.py int8_row`, `/tmp/t6stream.py int8_row`, `/tmp/t2b_checks.py`, `/tmp/t2b_couple.py`, `/tmp/t5struct.py`, `/tmp/t5parity.py` and `/tmp/t6alpha.py` for C, D, E and A. Ran `diff -u /tmp/t5bparity /tmp/t6parity2`, `python -m py_compile compiler/mesh_compiler/*.py bin/*.py`, `ruff check --no-cache --select F821,F811 compiler/mesh_compiler bin/*.py`, `git diff --check` and an added-Python-line scan for forbidden patterns. All passed. No fleet or ledger write was performed.
+
+## T7 verification on M5 Max, 2026-12-12
+
+Implementation `b07adb2612e8e6062b5a12a5b5f07c267936c748`. Independent review of T7 is pending.
+
+### R12-1 and B1
+
+At M64 N128 K192 with `sm120_tc_bf16_64x128x128_s2_sg4_sk1`, the schedule, `mesh_pareto_stats.scheduled_work` and CUDA pipeline depths agreed on work. Plan, schedule, certificate and launch agreed on SRAM with zero discrepancy. SM120 checks inspected emitted source and launch metadata on the Mac. They did not execute CUDA.
+
+| K strata | CUDA depths in source K order | Physical MACs | SRAM bytes |
+|---|---|---:|---:|
+| 64 ZERO + 128 NVFP4 | 128 at offset 64 | 1,048,576 | 27,648 |
+| 64 BF16 + 128 NVFP4 | 64 and 128 | 1,572,864 | 49,152 |
+| 64 ZERO + 128 ZERO | none | 0 | 0 |
+| 192 ZERO | none | 0 | 0 |
+
+ZERO contributes no weight parameters, decoder, loads or MMA. Both all-zero bodies initialize accumulators to zero and store them. The carry window of five still costs seven fragments per 32 lanes, or 29,360,128 versus 4,194,304 MACs. The 128×64 SG8 solver and JIT grids are both 4×2, giving 512/512 replicated rows.
+
+### R12-2 and B2
+
+The search starts from negative edges of the ordered signal Gram. It grows clusters by minimum incremental energy and combines budget-feasible sets, including disjoint pairs. The row lower bound includes every negative covariance even outside the proposed subset. Uniform codecs and all three waterfilling axes operate on the complement. Adjacent equal assignments coalesce in K order before joint Gram certification. This is greedy discovery as requested, without a claim of exhaustive subset enumeration.
+
+M64 N128, 64 columns per block, FP32 ones for A, 0.02 RMSE budget. W starts at +1. Block 2 is −1 and even rows of block 1 are −1. When present, block 3 is −1 on rows congruent to 1 or 2 modulo 4. Block 4 is the negative of block 1. Every live block uses `int2_bk64`.
+
+| K | Zero blocks | Live blocks | Weight bpe | Certified RMSE | Products | Physical MACs |
+|---:|---|---|---:|---:|---:|---:|
+| 192 | 0, 2 | 1 | 0.75 | 0.010451313318681772 | 1 | 524,288 |
+| 256 | 0, 2 | 1, 3 | 1.125 | 0.0073901218201640395 | 2 | 1,048,576 |
+| 320 | 0, 1, 2, 4 | 3 | 0.45 | 0.017745374890272364 | 1 | 524,288 |
+
+K256 reduced rate by 45.45% from 2.0625 bpe. K320 discovered {0,2}, {1,4} and their union, emitting ZERO(192), INT2(64), ZERO(64). The original joint bound alone gave 0.020905917479424087. The additional bound computes each disconnected negative-covariance component's outward norm at the zero factor width and sums those norms with live-run norms by the triangle inequality. The certificate retains the minimum of valid upper bounds.
+
+### Regression checks
+
+B3 produced 1,026 interfaces, selected 3,072 then 4,096 rows and certified 0.008855385077520551 RMSE at 7.0068359375 bpe. B4 compiled 256/8/4 KiB register configurations with 4/4/2 groups and 32/0/0 retained values per lane. The 8 KiB case modeled one resident group.
+
+Review #10 passed 5/5. Ten invalid telemetry cases failed loudly, unresolved K64 cancellation certified zero points, 29 radix witnesses covered 90 pairs across 4,547 configurations, the 5 bpe cap changed INT8 row to INT4 BK128, and the chain chose INT8 BK128 then INT8 row. Buffer offsets were disjoint for 26/26 roles. Alpha-renaming preserved 15/15 observations each for C, D, E and A. Both output hashes and dyadic results matched the standalone table above for 12/12 Metal cases plus the INT8 + INT8 residual.
+
+Used the vLLM environment with `PYTHONPATH=compiler:bin:/tmp` and `python -Bu` on external drivers `/tmp/t7sm.py`, `/tmp/t7sets.py`, `/tmp/t6sm.py`, `/tmp/t6modes.py`, `/tmp/t6rows.py`, `/tmp/t6air.py`, `/tmp/t2b_checks.py`, `/tmp/t2b_couple.py`, `/tmp/t5struct.py`, `/tmp/t6alpha.py` for C/D/E/A and `/tmp/t5parity.py`. Ran `diff -u /tmp/t5bparity /tmp/t7parity`, `python -m py_compile compiler/mesh_compiler/*.py bin/*.py`, `ruff check --no-cache --select F821,F811 compiler/mesh_compiler bin/*.py`, `git diff --check` and an added-line forbidden-pattern scan. All passed.
+
+An additional discovery probe (`/tmp/t7triple.py`) used K320 and three contiguous interior blocks with cyclic row patterns (+1, −1, 0) over 126 rows and zeros in the last two rows. The only returned set was {1,2,3}. No individual pair met the budget.
+
+### Calibration and Metal refinement
+
+`python -Bu /tmp/t6time.py flat ht dead` and `python -Bu /tmp/t6time.py flat` used M2048 N4096 K4096. Reported calibration is `total_calibration_ms` converted to seconds. Elapsed includes solver work through frontier return. Peak is live MPS allocation sampled every millisecond. All four runs passed dyadic refinement. The first flat run overlapped regression work and exceeded the calibration limit by 0.4912 s. The isolated repeat passed. These measurements do not establish a worst-case latency guarantee.
+
+| Input | Reported calibration s | Elapsed s | Peak MiB | dB | Weight bpe |
+|---|---:|---:|---:|---:|---:|
+| auto54_flat, overlapping | 65.4912 | 70.8619 | 15.3838 | 55.5139 | 16.0078125 |
+| auto54_flat, isolated | 61.2306 | 65.9446 | 15.3838 | 55.5139 | 16.0078125 |
+| auto54_ht | 64.0449 | 67.0001 | 15.8291 | 55.5555 | 8.58984375 |
+| dead50k | 57.0085 | 59.4646 | 17.5322 | 54.6028 | 4.33984375 |
+
+An earlier timing driver used an obsolete allocation callback and failed before refinement. Its partial timings are excluded. No fleet or ledger write was performed.
