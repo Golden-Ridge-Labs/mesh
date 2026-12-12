@@ -23,7 +23,7 @@
   2. Fix `codec_micro_ir.py`, `nax_activation.py`, `air_stratum_gemm.py`, `metal_solved_exec.py`, and `codec_optimizer.py` so `ATOM_ZERO` strata emit **0 contraction products**, **0 packed weight bytes**, and **0 activation encode work**, preserving exact K support maps through `BlockSplit`!
   3. Implement structural **dead N-row elimination** (explicit N-row support map: dead/negligible output rows store `0` weight bytes, execute `0` MMA work, and scatter/zero-fill output rows cleanly in the epilogue)!
   4. Verify on Metal: `50% dead K + 5% outliers`, `30% dead K`, `70% dead K`, `50% dead N rows`, and `50% 1e-5 energy K` assign `ATOM_ZERO` (`0 bpe`, `0 FLOPs`) to dead/negligible support with exact numerical verification!
-- [ ] **Z3 (Unify Sub-Byte Bulk & Outlier Codecs in Measured Search & Lowering: `int4`/`int2`, `StreamLutCode`, `RVQ`, `SparseOutlier`, Proven `MixedRadixPack` — `gpt-6.3-astra`):**
+- [\] **Z3 (Unify Sub-Byte Bulk & Outlier Codecs in Measured Search & Lowering: `int4`/`int2`, `StreamLutCode`, `RVQ`, `SparseOutlier`, Proven `MixedRadixPack` — `gpt-6.3-astra`):**
   1. Admit standalone sub-byte block codecs (`int4_bk64`/`int4_bk128`/`int4_bk512` at `4.03–4.25 bpe`, `int2_bk64`/`int2_bk128`/`int2_bk512` at `2.03–2.25 bpe`), `StreamLutCode` (`lut2`/`lut4_16`/`rvq2_2b`/`rvq2_4b`), `SparseOutlier` (`topk` outlier separation + low-bit bulk), and proven carry-free `MixedRadixPack` (`1×2`, `2×2`, `2×3`) into `native_nax_codec_pool`, `contraction_strata`, pure K-space calibration (`codec_optimizer.py`), and executable AIR lowering (`air_stratum_gemm.py` / `nax_activation.py` / `metal_solved_exec.py`)!
   2. Remove the structural split preventing `BlockSplit` from composing `ATOM_ZERO` + sub-byte bulk (`int2`/`int4`/`StreamLutCode`/`MR`) + high-precision outlier strata (`int8`/`Residual`/`fp16`) under one unified rate-distortion objective!
   3. Verify on Metal across `ref_ridge_auto54_ht_m2048_4096` (`0.0185%` bulk energy), `50% dead + 5% outlier` matrices, and real checkpoint weights (`~/models/gemma-4-E2B-it` / DeepSeek-V4.1-Flash-1017): weights compress genuinely into **`2–5.5` weight bpe** where supported by the tensor spectrum while satisfying the `54 dB` budget!
@@ -57,3 +57,74 @@ Ran `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu -` with in-memory 
 Used the same interpreter with external drivers `/tmp/s1ref.py` (five and twelve ranks, 61/61 and 62/62 FP32 reference builds), `/tmp/mega_checks.py` (correlated INT8 relative MSE 9.476607659087932e-9), `/tmp/s1g.py` restricted to m = 5 (Garner FP32 relative error 8.282308527896021e-8), and `/tmp/s3proof.py C` (15/15 alpha-renaming comparisons on Metal 256³). Inline overlapping same-name allocation gave 26/26 distinct BufferRole offsets matching GraphMemoryLayout. Temporary-output py_compile covered 58 files. `ruff check --no-cache --select F821,F811 compiler/mesh_compiler bin/*.py` and `git diff --check` passed.
 
 `bin/mesh-pareto-certify.py history` read the existing ledger. `compare` processed 11 historical pairs and returned 1 for seven historical regressions. A round-trip in-memory v12 entry compared against a prior M5 Max certificate returned DOMAIN_MISMATCH. No fleet run or ledger append was performed.
+
+## Z3 evidence pending independent review
+
+Implementation `db73eda2b33f7447203d0c8baae042d5a3e82998`, 2026-12-12. Local M5 Max, FP32 sources, three trials per Z3 program. The prior DeepSeek 40 dB BF16 run reported 32 resident bpe and no GPU timing. Its rate includes the resident FP32 parameter. Rates count resident weight allocations including scale, index, codebook, permutation and alignment bytes. SNR comes from dyadic refinement of Metal output. The large ridge uses the verifier's Cartesian sample. The budget column reports the compiler certificate at relative RMSE 0.001995 or 0.01. Calibration uses K-space Gram traces only.
+
+The prior M2048 ridge and five Z2 rows are from the table above. Other prior rows were measured on `origin/main` at `e38d40d99` with the same operands. The supplied 15.78 bpe Gemma number did not reproduce on these seeds. Timings from overlapping measurement processes are unsuitable for throughput comparisons.
+
+### HT and sparse support with BF16 output
+
+| Input | Prior bpe | Prior dB | Z3 bpe | Z3 dB | Z3 budget |
+|---|---:|---:|---:|---:|---|
+| HT M2048 N4096 K4096 | 8.58984375 | 55.555498 | 4.57421875 | 54.143293 | True |
+| HT M64 N4096 K4096 | 8.32421875 | 55.339834 | 4.57421875 | 54.134831 | True |
+| HT M64 N128 K4096 | 8.56640625 | 55.412423 | 4.81640625 | 54.189326 | True |
+| 50% dead K | 2.775 | 54.112533 | 1.9625 | 54.179798 | True |
+| 30% dead K | 4.2 | 54.134818 | 3.45 | 54.336154 | True |
+| 70% dead K | 2.4 | 54.687873 | 1.95 | 54.099391 | True |
+| 50% dead N | 4.625 | 55.447758 | 2.55 | 54.444846 | True |
+| 50% near-dead K | 3.7 | 54.329268 | 2.825 | 54.233619 | True |
+| 1% scattered, continuous uniform | 14.1 | 53.908495 | 12.15 | 54.035060 | True |
+
+HT used input seed offset 1662. The first 256 energy-ordered channels used an INT8 base and packed INT4 residual. The next 256 used INT4 with block width 128, then 3584 used INT4 with block width 512. This covers all 3840 bulk channels with one native INT8 product per scale block, without mixed-radix windows. Signed standalone INT2 uses symmetric digits −1, 0, 1. Packed residual INT2 retains its odd reconstruction levels. The K masks retained zero widths 640, 192, 448 and 320. The N case omitted 64 rows.
+
+The continuous-uniform case missed the 6.5 bpe target. M64 N128 K640 used seed offset 5445, with 819 weights multiplied by 30 at positions selected by a seed-zero random permutation. Forcing two FP32 outliers per 64 weights and INT4 bulk used 5.5 bpe at 27.287404 dB. With exact weights, INT8 activation rounding alone gave 48.323278 dB by Gram trace at block width 64. That measurement isolates activation error on these inputs.
+
+A separate discrete-uniform case covered all 128 rows and 640 columns with 819 scattered outliers, at most one per 64-weight block. Seed-zero random signs drove FP32 activations. Bulk weights were uniform integers from −7 through 7 divided by 8, with outliers of magnitude 30 × 7/8 and random sign. Both automatic selection and forced top-1 FP32 plus INT4 reached 4.875 bpe, 55.260024 dB and a 0.0017258331 certified relative RMSE bound.
+
+### Checkpoint weights
+
+| Input | Prior bpe | Prior dB | Z3 bpe | Z3 dB | Z3 budget |
+|---|---:|---:|---:|---:|---|
+| Gemma, 40 dB, BF16 | 8.020833333333334 | 40.422908 | 8.020833333333334 | 40.422908 | True |
+| Gemma, 40 dB, FP32 | 8.020833333333334 | 40.532835 | 8.020833333333334 | 40.532835 | True |
+| Gemma, 54 dB, BF16 | 14.3125 | 54.298903 | 11.875 | 54.094331 | True |
+| Gemma, 54 dB, FP32 | 16.0 | 55.832246 | 10.5 | 54.613353 | True |
+| DeepSeek, 40 dB, BF16 | 32.0 | 52.882011 | 8.0375 | 40.250929 | True |
+| DeepSeek, 40 dB, FP32 | 8.0375 | 40.407488 | 8.0375 | 40.407488 | True |
+| DeepSeek, 54 dB, BF16 | 16.7375 | 54.219595 | 12.5 | 55.236247 | True |
+| DeepSeek, 54 dB, FP32 | 15.95 | 54.335710 | 10.5 | 55.112469 | True |
+
+The Gemma tensor is `model.language_model.layers.0.self_attn.k_proj.weight` (256 × 1536) from `~/models/gemma-4-E2B-it/model.safetensors`. The DeepSeek tensor is `layers.32.attn.indexer.weights_proj.weight` (32 × 5120) from shard 35 of `~/models/DeepSeek-V4.1-Flash-1017`. Both are stored in BF16 and read into FP32. M64 uniform FP32 activations used seed offset zero. BF16 outputs were pinned and FP32 outputs unpinned.
+
+### Standalone dyadic measurements
+
+M64 N128 K512, uniform FP32 inputs, seed offset zero, BF16 output. These fixed encodings measure distortion without a budget constraint.
+
+| Weight encoding | Resident bpe | Metal dB |
+|---|---:|---:|
+| INT4 bk64 | 4.25 | 23.029262 |
+| INT4 bk128 | 4.125 | 22.900168 |
+| INT4 bk512 | 4.03125 | 22.794127 |
+| INT2 bk64 | 2.25 | 6.213070 |
+| INT2 bk128 | 2.125 | 6.097398 |
+| INT2 bk512 | 2.03125 | 6.023562 |
+| LUT2 g64 | 2.28125 | 9.735674 |
+| LUT4 16 | 4.28125 | 23.769788 |
+| RVQ2 2b | 4.5625 | 19.375275 |
+| RVQ2 4b | 8.5625 | 44.454021 |
+| Sparse top-2 FP32 + INT4 | 5.5 | 23.455492 |
+| MR 1×2, window 62 | 4.5 | 1.645791 |
+| MR 2×2, window 5 | 4.5 | 1.645791 |
+
+Both radix choices also executed inside a four-way split of equal widths with RVQ2 4b, sparse top-1 FP32 + INT4 and zero. Both measured 4.53125 bpe and 3.759573 dB. The M5 Max registry lists matrix extents 16, 32, 64 and 128. No extent admits the three-column pack for 2×3. The solver retains the time and weight-rate frontier and selects minimum rate among certified single-contraction schedules before breaking ties by time.
+
+### Verification
+
+Ran `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu` with external drivers `/tmp/z3measure.py`, `/tmp/z3monitor.py`, `/tmp/z3fixed.py`, `/tmp/z3mr.py` and `/tmp/z3all.py` using `_certify_single_program`. No fleet ledger append or push. The monitored calibration and constrained solve sampled incremental live MPS allocations at 1 ms intervals. HT M2048 N4096 peaked at 12.7322 MiB over 518 deferred covariance calls, M64 N4096 at 12.7288 MiB over 448 calls and M64 N128 at 17.2283 MiB over 420 calls. The same small solve on the prior branch measured 19.2905 MiB and 284 calls. The expanded search increased that call count by 47.9%. These counts exclude the shared signal Gram.
+
+The six M2048 frontier rates in increasing modeled time were 8.6328125, 8.58984375, 8.40625, 5.5390625, 4.8828125 and 4.57421875 bpe. The fastest modeled point cost 652.59 µs and the smallest cost 936.81 µs. The compressed execution measured 3353.667 µs median GPU time in the monitored run, compared with the historical 2875.333 µs. No speedup is established. The full-block guarantee concerns MMA count and reduction width. Packed loads, expansion and barriers still cost time.
+
+Temporary-output `py_compile` covered 58 files. `ruff check --no-cache --select F821,F811 compiler/mesh_compiler bin/*.py` and `git diff --check` passed. Repeated the Z1/Z2 external checks with `/tmp/s1ref.py` at 5 and 12 ranks (61/61 and 62/62 FP32 builds), `/tmp/mega_checks.py` (correlated INT8 witness 9.476607659087932e-9), `/tmp/s1g.py` at m = 5 (Garner FP32 relative error 8.282308527896021e-8) and `/tmp/s3proof.py C` (15/15 Metal 256³ alpha-renaming comparisons). Overlapping allocations with one repeated symbol gave 26/26 disjoint BufferRole offsets matching GraphMemoryLayout.
