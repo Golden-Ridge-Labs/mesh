@@ -466,9 +466,11 @@ B07.1–B07.3 and 16 OBS records have [independent review at the named anchor sc
 
 ### [C09](../joint-coverage/README.md#L124) Progress and interruption · Gap
 
-- [ ] **C09.1** Persist each host and program outcome as it completes.
-- [ ] **C09.2** Preserve partial coverage during slow workers and controller interruption.
-- [ ] **C09.3** Start independent distributed measurements when their prerequisites are ready.
+[Independent review of completed records and scheduling](../joint-coverage/capability-evidence.md#progress-review)
+
+- [X] **C09.1** Persist each host and program outcome as it completes.
+- [X] **C09.2** Preserve partial coverage during slow workers and controller interruption.
+- [X] **C09.3** Start independent distributed measurements when their prerequisites are ready.
 - [ ] **C09.4** Reconcile partial records, retries and final ledger entries without double counting.
 
 ### [C10](../joint-coverage/README.md#L125) TP coverage · Evidence

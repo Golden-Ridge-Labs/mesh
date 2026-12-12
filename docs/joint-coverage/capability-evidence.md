@@ -23,3 +23,13 @@ With PYTHONPATH set to compiler:bin, construct two Mac17,15 nodes using Intercon
 This evidence covers specific paths. The provenance of remaining node-level launch, efficiency and handoff constants still needs review. A nominal capacity does not establish attainable bandwidth. Keep tests of model quality external and track omitted packet work, shared-port contention and startup resources under D07 and C06. The local build used the available principles and measurement documents. The referenced metal-microbench standards file was absent.
 
 The fleet run began at 3af2fbc71. Subsequent topology, transport and kernel changes cannot be credited to it. The [high-activation follow-up](sm120-high-activation.md) records a separate low-SNR launch on both hosts.
+
+## Progress review
+
+Codex boundary reviewer, 2026-12-12, 6ef0ae853 and 163c8749e, C09.1–3. Run 707ad598a6794a7e985c3fa9e0c94a6d at 3af2fbc71 had 314 program records across five gap-free prefixes at review. All 217 normalized records from three completed hosts matched. Both SM120 hosts finished by +140 s and three distributed results arrived at +146–151 s. Studio finished at +265 s with two other hosts still incomplete. These times describe controller progress only.
+
+Each completed line survives ordinary controller interruption. A partial last line can be lost. The review covered the isolated staging paths in source. The run predates isolation. There was no forced interruption or power-loss experiment. Suite exceptions can wait for other futures and remote cleanup precedes host publication. Retry reconciliation remains open under C09.4.
+
+## Adjoint observations
+
+69a355d51 corrects affine pullbacks for slice and transpose on both terminals. The M5 Max run gave about 51 dB. In 2320e84ef the weight gradient follows the physical activation representation and preserves the Hadamard frame. Two-trial local M5 Max backward runs gave 50.33 dB for BF16 linear, 49.59 dB for coded linear and about 44.04 dB for both SwiGLU variants. These observations establish execution on this host only.

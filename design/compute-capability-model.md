@@ -2,6 +2,8 @@
 
 ## 1. Core Principle
 
+[Direction of evidence](SPEC-13-annotated-program-and-joint-allocation.md#direction-of-evidence--2026-12-12) governs every field below. Capacity is specified in physical units such as bytes per cycle, operations per cycle and nominal or negotiated bits per second. A runtime sample remains inadmissible after conversion to bandwidth, cycles, a dimensionless efficiency or a ranking. Derive predicted durations from work and resources. Keep execution reports outside the compiler. The historical registry examples below supply no authority for fitting parameters.
+
 **Tables describe physical hardware (nodes and links), never algorithms.**
 **Algorithms (codecs, tilings, split-K schedules, 1-push/2-push choices, TP/EP/CP cuts) are pure functions taking hardware capabilities and tensor/workload structure as operands.**
 
@@ -119,7 +121,7 @@ Replaces hardcoded `BLOCK_SPLIT_SASS_MAX_K = 4096`, `MOE_SASS_MAX_DIM = 4096`, `
   $$R_{\max}(v, \text{warps}, w_{\text{cta}}) = \min\!\left(\text{cu.max\_regs\_per\_thread},\; \left\lfloor \frac{\text{cu.reg\_file\_words}}{\text{warps}\cdot\text{cu.warp\_size}\cdot w_{\text{cta}}} \right\rfloor_{\text{gran}}\right)$$
 - **Occupancy-driven split-K (`derive_split_k`):**
   $$k_{\text{splits}} = \operatorname{clamp}_{\text{pow2}}\!\left(\left\lceil \frac{\text{target\_waves} \cdot v.\text{total\_cus}}{\text{base\_ctas}} \right\rceil,\; 1,\; \min\!\left(\left\lfloor\frac{\text{seq\_len}}{\text{tile\_k}}\right\rfloor, \text{max\_splits}\right)\right)$$
-  At `v = RTX_5090` (`170` SMs, `target_waves = 3`), `3 * 170 = 510` reproduces the calibrated SM120 occupancy curve **algebraically**, and immediately generalizes to `M5_ULTRA` (`80` cores = `2×40`), `M5_MAX` (`40` cores), `M4_PRO` (`20` cores), and any future GPU.
+  A request for three waves on 170 SMs gives 510 CTAs before clamping. This arithmetic gives no evidence that three waves is optimal. The default wave target needs an independent resource justification.
 
 ### 6.5 Graph-Cut Collectives & Heterogeneous Shares (`derive_cut_comm_cost`)
 On a heterogeneous `ClusterGraph` $G = (V, E)$ with per-rank share vector $p \in \Delta^{|V|-1}$:
