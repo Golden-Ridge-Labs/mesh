@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from .node_annotations import NodeAnnotations
 
-from .operation_types import CollectiveAlgebra, TransportKind, MonoidKind, PureMonoid
+from .operation_types import PointwiseKind, CollectiveAlgebra, TransportKind, MonoidKind, PureMonoid
 
 from .codec_types import ScaleGranularity, ExecCodomain
 
@@ -29,16 +29,17 @@ from .abi_schema import (
 from .algebra import (
     MAX_COMBINE_IR, MIN_COMBINE_IR, ONLINE_LSE_COMBINE_IR, builtin_combine_ir,
     SUM_COMBINE_IR, ContractOp, FrameCastOp, IndexMapOp, MonoidCombineIR, PointwiseOp, RowFoldOp,
-    ScalarBinary, ScalarConst, ScalarVar, ScanOp, Stream2COp, TileOp, TransferOp, tile_op_label,
+    scalar_expr_from_op, ScalarBinary, ScalarConst, ScalarVar, ScanOp, Stream2COp, TileOp, TransferOp, tile_op_label,
 )
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis
 from .codec_algebra import (
-    ATOM_FP32, ATOM_FP8_E4M3, ATOM_INT8, ATOM_WIRE_BF16, AtomKind,
+    ATOM_FP16, ATOM_FP32, ATOM_FP8_E4M3, ATOM_INT8, ATOM_WIRE_BF16, AtomKind,
     BlockSplitSum, CodecAtom, CodecExpr, DataDomain, KVCacheCodec, ResidualCode,
     SparseOutlierSplit, SubspaceSplitSum, lower_expr_to_descriptor,
     parse_codec_expr, project_codec_expr,
 )
 from .contract_ir import (
+    DENSE_ATOM, codec_carrier,
     EpilogueSpec, MixedTensorDomain, StreamingSoftmaxContract, TensorAtom,
     TensorContract, row_major_strides,
 )
@@ -47,7 +48,7 @@ from .hardware_model import NodeArch, get_node_arch
 from .numerics_ir import (
     COLLECTIVE_ALIASES as _COLLECTIVE_ALIASES,
     EW_SUB_TO_OP as _EW_SUB_TO_OP,
-    IRNode, IRValue, MeshIRGraph, SOURCE_DTYPE, SourceCall, run_numerics_ir_pipeline,
+    IRNode, IRValue, MeshIRGraph, PhaseDomain, SOURCE_DTYPE, SourceCall, run_numerics_ir_pipeline,
 )
 from .tile_monoid_ir import (
     AffineGuard, DualViewPayloadMorphism, EpilogueNode, IndirectTileDomain,
@@ -114,19 +115,15 @@ def _align_up(value: int, align: int = _ARENA_ALIGN_BYTES) -> int:
     return 0 if value <= 0 else ((value + align - 1) // align) * align
 def _arg_int(val: Any) -> int: return int(val)
 def _arg_float(val: Any) -> float: return float(val)
-def dtype_itemsize(mg_dt: int) -> int: return 2 if mg_dt in (_a.MG_DTYPE_BF16, _a.MG_DTYPE_F16) else 4
-def torch_nbytes(shape: tuple[int, ...], dt: torch.dtype) -> int: return math.prod(shape) * (4 if dt == torch.int64 else dt.itemsize)
-def shape_nbytes(shape: tuple[int, ...] | None, dt: torch.dtype | None) -> int: return 0 if (not shape or any(s < 0 for s in shape)) else math.prod(shape) * (dt.itemsize if dt is not None else 2)
+def torch_nbytes(shape: tuple[int, ...], dt: torch.dtype) -> int: return math.prod(shape) * dt.itemsize
+def shape_nbytes(shape: tuple[int, ...] | None, dt: torch.dtype | None) -> int:
+    return 0 if dt is None or shape is None or any(s < 0 for s in shape) else torch_nbytes(shape, dt)
 def extract_const_float(val: Any) -> float | None: return float(val) if (isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))) else None
 def leading_m_from_dims(dims: tuple[int | None, ...]) -> int: return 1 if len(dims) <= 1 else (-1 if any(d is None for d in dims[:-1]) else math.prod(int(d) for d in dims[:-1] if d is not None))
 def shapes_structurally_equal(raw_a: tuple[Any, ...] | None, raw_b: tuple[Any, ...] | None) -> bool: return raw_a is not None and raw_b is not None and len(raw_a) == len(raw_b) and all((a is b) or (a == b if isinstance(a, int) and isinstance(b, int) else str(a) == str(b)) for a, b in zip(raw_a, raw_b))
 
 def torch_to_mg_dtype(dt: torch.dtype | None) -> int:
-    if dt is None: return _a.MG_DTYPE_U32
-    if getattr(dt, "is_complex", False): return _a.MG_DTYPE_F32
-    if dt in _TORCH_DT_MAP: return _TORCH_DT_MAP[dt]
-    if dt in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e5m2", None)): return _a.MG_DTYPE_U32
-    return SOURCE_DTYPE
+    return _TORCH_DT_MAP.get(dt, SOURCE_DTYPE)
 
 def target_name(target: Any) -> str:
     if target in _CANON_TARGETS: return _CANON_TARGETS[target]
@@ -334,12 +331,22 @@ def decompose_multi_einsum(equation: str, shapes: Sequence[tuple[int, ...]]) -> 
     return steps
 
 # 3. Table-Driven FX Graph -> Factored MeshIRGraph Lifter
-def _default_codec_for_torch_dtype(dt: torch.dtype | None) -> tuple[CodecExpr, CodecDescriptor]:
-    if dt == torch.float32: return ATOM_FP32, _FP32_DESC
-    if dt == torch.float16: return ATOM_WIRE_BF16, _FP16_DESC
-    if dt is not None and dt == getattr(torch, "float8_e4m3fn", None): return ATOM_FP8_E4M3, _FP8_DESC
-    if dt == torch.int8: return ATOM_INT8, _INT8_DESC
-    return ATOM_WIRE_BF16, _BF16_DESC
+def _phase_domain(dt):
+    return PhaseDomain(2, torch.finfo(dt).eps.as_integer_ratio()[1].bit_length()) if getattr(dt, "is_complex", False) else None
+
+
+_SOURCE_CODECS = {
+    torch.bfloat16: (ATOM_WIRE_BF16, _BF16_DESC),
+    torch.float16: (ATOM_FP16, _FP16_DESC),
+    torch.float32: (ATOM_FP32, _FP32_DESC),
+    torch.float8_e4m3fn: (ATOM_FP8_E4M3, _FP8_DESC),
+    torch.int8: (ATOM_INT8, _INT8_DESC),
+}
+
+
+def _source_codec(dt: torch.dtype | None) -> tuple[CodecExpr | None, CodecDescriptor | None]:
+    return _SOURCE_CODECS.get(dt, (None, None))
+
 
 def _sync_weight_value_codec(wv: Any, cexpr: CodecExpr, *, desc: CodecDescriptor | None = None, mixed_dom: MixedTensorDomain | None = None) -> None:
     wv.codec_expr = cexpr
@@ -364,36 +371,39 @@ class _LiftCtx:
 def _attach_pw_tp(
     c: _LiftCtx, out_nm: str, op_name: str, in0_nm: str | None, dt: torch.dtype | None,
     *, alpha: float = 1.0, beta: float = 0.0, sh: tuple[int | None, ...] | None = None, y_mod: int | None = None,
-) -> TileMonoidProgram:
+) -> tuple[TileMonoidProgram | None, PointwiseOp]:
+    if c.values[out_nm].mg_dtype not in DENSE_ATOM or (in0_nm in c.values and c.values[in0_nm].mg_dtype not in DENSE_ATOM):
+        expr = scalar_expr_from_op(PointwiseKind(op_name), alpha=alpha, beta=beta)
+        return None, PointwiseOp(expr, broadcast_mod=y_mod or 0)
     mg_dt = torch_to_mg_dtype(dt) if dt is not None else c.mg_dt
-    out_a = TensorAtom.FP32 if mg_dt == _a.MG_DTYPE_F32 else TensorAtom.BF16
+    out_a = DENSE_ATOM[c.values[out_nm].mg_dtype]
     raw_sh = sh or c.shape or _vsh(out_nm, c.values) or _vsh(in0_nm, c.values)
     conc_sh = tuple(int(d) for d in raw_sh if d is not None and int(d) > 0) if raw_sh else ()
     numel = c.numel or (math.prod(conc_sh) if conc_sh else 1)
     rows, cols = (max(1, math.prod(conc_sh[:-1])), max(1, conc_sh[-1])) if len(conc_sh) >= 2 else (1, max(1, numel))
     prog = lift_pointwise_to_tile_ir(numel, op_name, rows=rows, cols=cols, in_atom=_vatom(in0_nm, c.values, mg_dt), out_atom=out_a, alpha=alpha, beta=beta, broadcast_mod=int(y_mod) if (y_mod is not None and y_mod > 0) else 0, name=out_nm)
-    return prog
+    return prog, prog.op
 
 def _emit_const_ew(c: _LiftCtx, x_nm: str, out_nm: str, sub_op: int, const_val: float, dt: torch.dtype | None, dev: torch.device | None, sh: tuple[int | None, ...] | None = None) -> None:
     op_k = "rsub_const" if sub_op == _a.MG_EW_RSUB_CONST else "add_const"
-    prog = _attach_pw_tp(c, out_nm, op_k, x_nm, dt, alpha=const_val, sh=sh)
-    c.nodes.append(IRNode(_a.MG_OP_ELEMENTWISE, torch_to_mg_dtype(dt) if dt is not None else c.mg_dt, [x_nm], [out_nm], [c.numel, sub_op, 0, 0, 0, 0, 0, 0], [const_val, 0.0, 0.0, 0.0], region_id=c.region, branch_id=c.branch, attrs=NodeAnnotations(fx_node=out_nm, op_kind=op_k, const_val=const_val, alpha=const_val, torch_dtype=dt or c.dt, device=dev or c.dev, tile_program=prog, shape=sh)))
+    prog, op = _attach_pw_tp(c, out_nm, op_k, x_nm, dt, alpha=const_val, sh=sh)
+    c.nodes.append(IRNode(_a.MG_OP_ELEMENTWISE, torch_to_mg_dtype(dt) if dt is not None else c.mg_dt, [x_nm], [out_nm], [c.numel, sub_op, 0, 0, 0, 0, 0, 0], [const_val, 0.0, 0.0, 0.0], region_id=c.region, branch_id=c.branch, op=op, attrs=NodeAnnotations(fx_node=out_nm, op_kind=op_k, const_val=const_val, alpha=const_val, torch_dtype=dt or c.dt, device=dev or c.dev, tile_program=prog, shape=sh)))
 
 def _emit_bias_add(c: _LiftCtx, x_nm: str, bias_nm: str, out_nm: str, dt: torch.dtype | None, dev: torch.device | None, *, alpha: float = 1.0, beta: float = 1.0) -> None:
     is_sc = (alpha != 1.0 or beta != 1.0)
     y_mod = int(c.shape[-1]) if (c.shape and c.shape[-1] is not None) else None
-    prog = _attach_pw_tp(c, out_nm, "add_scale" if is_sc else "add", x_nm, dt, alpha=float(alpha), beta=float(beta), y_mod=y_mod)
-    c.nodes.append(IRNode(_a.MG_OP_ELEMENTWISE, torch_to_mg_dtype(dt) if dt is not None else c.mg_dt, [x_nm, bias_nm], [out_nm], [c.numel, _a.MG_EW_ADD_SCALE if is_sc else _a.MG_EW_ADD, 0, 0, 0, 0, 0, 0], [float(alpha), float(beta), 0.0, 0.0] if is_sc else [0.0, 0.0, 0.0, 0.0], region_id=c.region, branch_id=c.branch, attrs=NodeAnnotations(fx_node=out_nm, op_kind="add_scale" if is_sc else "bias_add", is_bias_add=True, torch_dtype=dt or c.dt, device=dev or c.dev, shape=c.shape, tile_program=prog)))
+    prog, op = _attach_pw_tp(c, out_nm, "add_scale" if is_sc else "add", x_nm, dt, alpha=float(alpha), beta=float(beta), y_mod=y_mod)
+    c.nodes.append(IRNode(_a.MG_OP_ELEMENTWISE, torch_to_mg_dtype(dt) if dt is not None else c.mg_dt, [x_nm, bias_nm], [out_nm], [c.numel, _a.MG_EW_ADD_SCALE if is_sc else _a.MG_EW_ADD, 0, 0, 0, 0, 0, 0], [float(alpha), float(beta), 0.0, 0.0] if is_sc else [0.0, 0.0, 0.0, 0.0], region_id=c.region, branch_id=c.branch, op=op, attrs=NodeAnnotations(fx_node=out_nm, op_kind="add_scale" if is_sc else "bias_add", is_bias_add=True, torch_dtype=dt or c.dt, device=dev or c.dev, shape=c.shape, tile_program=prog)))
 
 def _register_transient(c: _LiftCtx, name: str, shape: tuple[int, ...], dt: torch.dtype | None) -> None:
-    expr, desc = _default_codec_for_torch_dtype(dt or c.dt)
+    expr, desc = _source_codec(dt or c.dt)
     mg_dt = torch_to_mg_dtype(dt) if dt is not None else c.mg_dt
-    c.values[name] = IRValue(name, shape, mg_dt, shape_nbytes(shape, dt or c.dt) or (math.prod(shape) * dtype_itemsize(mg_dt) if shape else 0), buf_kind=_a.MG_BUF_TRANSIENT, domain=DataDomain.RESIDUAL_ACT, codec_expr=expr, codec_descriptor=desc, source_dtype=dt or c.dt)
+    c.values[name] = IRValue(name, shape, mg_dt, shape_nbytes(shape, dt or c.dt), buf_kind=_a.MG_BUF_TRANSIENT, domain=DataDomain.RESIDUAL_ACT, codec_expr=expr, codec_descriptor=desc, source_dtype=dt or c.dt, phase_domain=_phase_domain(dt or c.dt))
 
 def _register_param_value(c: _LiftCtx, name: str, t: torch.Tensor) -> None:
     if name not in c.values:
-        sh = tuple(int(d) for d in t.shape); expr, desc = _default_codec_for_torch_dtype(t.dtype)
-        c.values[name] = IRValue(name, sh, torch_to_mg_dtype(t.dtype), torch_nbytes(sh, t.dtype), buf_kind=_a.MG_BUF_WEIGHT, is_persistent=True, domain=DataDomain.WEIGHT, codec_expr=expr, codec_descriptor=desc, source_dtype=t.dtype)
+        sh = tuple(int(d) for d in t.shape); expr, desc = _source_codec(t.dtype)
+        c.values[name] = IRValue(name, sh, torch_to_mg_dtype(t.dtype), torch_nbytes(sh, t.dtype), buf_kind=_a.MG_BUF_WEIGHT, is_persistent=True, domain=DataDomain.WEIGHT, codec_expr=expr, codec_descriptor=desc, source_dtype=t.dtype, phase_domain=_phase_domain(t.dtype))
 
 def _lift_add(n: fx.Node, c: _LiftCtx) -> bool:
     if n.kwargs.get("alpha", 1) != 1 or len(n.args) != 2: return False
@@ -401,8 +411,8 @@ def _lift_add(n: fx.Node, c: _LiftCtx) -> bool:
     if isinstance(a0, fx.Node) and isinstance(a1, fx.Node):
         s0, dt0, dev0, r0 = node_meta_info_sym(a0); _, dt1, dev1, r1 = node_meta_info_sym(a1)
         if s0 is None or not shapes_structurally_equal(r0, r1) or dt0 != dt1 or dev0 != dev1: return False
-        prog = _attach_pw_tp(c, n.name, "add", a0.name, dt0, sh=s0)
-        c.nodes.append(IRNode(_a.MG_OP_ELEMENTWISE, torch_to_mg_dtype(dt0), [a0.name, a1.name], [n.name], [c.numel, _a.MG_EW_ADD, 0, 0, 0, 0, 0, 0], region_id=c.region, branch_id=c.branch, attrs=NodeAnnotations(fx_node=n.name, torch_dtype=dt0, device=dev0, shape=s0, tile_program=prog)))
+        prog, op = _attach_pw_tp(c, n.name, "add", a0.name, dt0, sh=s0)
+        c.nodes.append(IRNode(_a.MG_OP_ELEMENTWISE, torch_to_mg_dtype(dt0), [a0.name, a1.name], [n.name], [c.numel, _a.MG_EW_ADD, 0, 0, 0, 0, 0, 0], region_id=c.region, branch_id=c.branch, op=op, attrs=NodeAnnotations(fx_node=n.name, torch_dtype=dt0, device=dev0, shape=s0, tile_program=prog)))
         return True
     if isinstance(a0, fx.Node) and (cf := extract_const_float(a1)) is not None:
         s0, dt0, dev0, _ = node_meta_info_sym(a0); _emit_const_ew(c, a0.name, n.name, _a.MG_EW_ADD_CONST, cf, dt0, dev0, s0); return True
@@ -420,13 +430,13 @@ def _lift_mul(n: fx.Node, c: _LiftCtx) -> bool:
         if not (same or s1_sc or s0_sc): return False
         xn, sn = (r1, r0) if (s0_sc and not s1_sc) else (r0, r1)
         odt = c.dt or (dt1 if (s0_sc and not s1_sc) else dt0)
-        prog = _attach_pw_tp(c, n.name, "mul", xn.name, odt, sh=c.shape or s0)
-        c.nodes.append(IRNode(_a.MG_OP_ELEMENTWISE, torch_to_mg_dtype(odt), [xn.name, sn.name], [n.name], [c.numel, _a.MG_EW_MUL, 0, 0, 0, 0, 0, 0], region_id=c.region, branch_id=c.branch, attrs=NodeAnnotations(fx_node=n.name, torch_dtype=odt, device=dev0, shape=c.shape or s0, is_scalar_broadcast=bool((s1_sc or s0_sc) and not same), tile_program=prog)))
+        prog, op = _attach_pw_tp(c, n.name, "mul", xn.name, odt, sh=c.shape or s0)
+        c.nodes.append(IRNode(_a.MG_OP_ELEMENTWISE, torch_to_mg_dtype(odt), [xn.name, sn.name], [n.name], [c.numel, _a.MG_EW_MUL, 0, 0, 0, 0, 0, 0], region_id=c.region, branch_id=c.branch, op=op, attrs=NodeAnnotations(fx_node=n.name, torch_dtype=odt, device=dev0, shape=c.shape or s0, is_scalar_broadcast=bool((s1_sc or s0_sc) and not same), tile_program=prog)))
         return True
     tn, cf = (r0, c1) if (isinstance(r0, fx.Node) and c1 is not None) else ((r1, c0) if (isinstance(r1, fx.Node) and c0 is not None) else (None, None))
     if tn is not None and cf is not None and (st := node_meta_info_sym(tn))[0] is not None:
-        prog = _attach_pw_tp(c, n.name, "scale", tn.name, c.dt or st[1], alpha=cf, sh=st[0])
-        c.nodes.append(IRNode(_a.MG_OP_ELEMENTWISE, torch_to_mg_dtype(c.dt or st[1]), [tn.name], [n.name], [0, _a.MG_EW_SCALE, 0, 0, 0, 0, 0, 0], [cf, 0.0, 0.0, 0.0], region_id=c.region, branch_id=c.branch, attrs=NodeAnnotations(fx_node=n.name, torch_dtype=c.dt or st[1], device=st[2], shape=st[0], tile_program=prog)))
+        prog, op = _attach_pw_tp(c, n.name, "scale", tn.name, c.dt or st[1], alpha=cf, sh=st[0])
+        c.nodes.append(IRNode(_a.MG_OP_ELEMENTWISE, torch_to_mg_dtype(c.dt or st[1]), [tn.name], [n.name], [0, _a.MG_EW_SCALE, 0, 0, 0, 0, 0, 0], [cf, 0.0, 0.0, 0.0], region_id=c.region, branch_id=c.branch, op=op, attrs=NodeAnnotations(fx_node=n.name, torch_dtype=c.dt or st[1], device=st[2], shape=st[0], tile_program=prog)))
         return True
     return False
 
@@ -437,8 +447,8 @@ def _lift_sub_or_rsub(n: fx.Node, c: _LiftCtx) -> bool:
     is_rsub = t_str.startswith("aten::rsub") or t_str == "rsub"
     if isinstance(a, fx.Node) and isinstance(b, fx.Node):
         in_pair: list[str | None] = [b.name, a.name] if is_rsub else [a.name, b.name]
-        prog = _attach_pw_tp(c, n.name, "sub", in_pair[0], c.dt)
-        c.nodes.append(IRNode(_a.MG_OP_ELEMENTWISE, c.mg_dt, in_pair, [n.name], [c.numel, _a.MG_EW_SUB, 0, 0, 0, 0, 0, 0], region_id=c.region, branch_id=c.branch, attrs=NodeAnnotations(fx_node=n.name, op_kind="sub", torch_dtype=c.dt, device=c.dev, tile_program=prog)))
+        prog, op = _attach_pw_tp(c, n.name, "sub", in_pair[0], c.dt)
+        c.nodes.append(IRNode(_a.MG_OP_ELEMENTWISE, c.mg_dt, in_pair, [n.name], [c.numel, _a.MG_EW_SUB, 0, 0, 0, 0, 0, 0], region_id=c.region, branch_id=c.branch, op=op, attrs=NodeAnnotations(fx_node=n.name, op_kind="sub", torch_dtype=c.dt, device=c.dev, tile_program=prog)))
         return True
     if isinstance(a, fx.Node) and (cf := extract_const_float(b)) is not None:
         s0, dt0, dev0, _ = node_meta_info_sym(a)
@@ -449,11 +459,11 @@ def _lift_sub_or_rsub(n: fx.Node, c: _LiftCtx) -> bool:
     return False
 
 def _lift_unary_ew(ew_code: int) -> Callable[[fx.Node, _LiftCtx], bool]:
-    op_nm = _EW_SUB_TO_OP.get(ew_code, "copy")
+    op_nm = _EW_SUB_TO_OP[ew_code]
     def _fn(n: fx.Node, c: _LiftCtx) -> bool:
         if not n.args or not isinstance(n.args[0], fx.Node): return False
-        prog = _attach_pw_tp(c, n.name, op_nm, n.args[0].name, c.dt)
-        c.nodes.append(IRNode(_a.MG_OP_ELEMENTWISE, c.mg_dt, [n.args[0].name], [n.name], [c.numel, ew_code, 0, 0, 0, 0, 0, 0], region_id=c.region, branch_id=c.branch, attrs=NodeAnnotations(fx_node=n.name, torch_dtype=c.dt, device=c.dev, tile_program=prog)))
+        prog, op = _attach_pw_tp(c, n.name, op_nm, n.args[0].name, c.dt)
+        c.nodes.append(IRNode(_a.MG_OP_ELEMENTWISE, c.mg_dt, [n.args[0].name], [n.name], [c.numel, ew_code, 0, 0, 0, 0, 0, 0], region_id=c.region, branch_id=c.branch, op=op, attrs=NodeAnnotations(fx_node=n.name, torch_dtype=c.dt, device=c.dev, tile_program=prog)))
         return True
     return _fn
 
@@ -466,8 +476,9 @@ def _lift_rms_norm(n: fx.Node, c: _LiftCtx) -> bool:
     if x_sh is None or w_sh is None or not x_sh or x_sh[-1] is None or len(w_sh) != 1 or w_sh[0] != x_sh[-1] or x_dt != w_dt or x_dev != w_dev: return False
     mg_dt = torch_to_mg_dtype(x_dt)
     rows, dim = leading_m_from_dims(x_sh), int(x_sh[-1])
+    if mg_dt not in DENSE_ATOM: return False
     ia = _vatom(x_a.name, c.values, mg_dt)
-    prog = lift_rms_norm_to_tile_ir(max(1, rows), max(1, dim), eps=eps, in_atom=ia, out_atom=TensorAtom.FP32 if mg_dt == _a.MG_DTYPE_F32 else TensorAtom.BF16, name=n.name)
+    prog = lift_rms_norm_to_tile_ir(max(1, rows), max(1, dim), eps=eps, in_atom=ia, out_atom=DENSE_ATOM[mg_dt], name=n.name)
     c.nodes.append(IRNode(_a.MG_OP_RMS_NORM, mg_dt, [x_a.name, None, w_a.name], [n.name], [rows, dim, 0, 0, 0, 0, 0, 0], [eps, 0.0, 0.0, 0.0], region_id=c.region, branch_id=c.branch, attrs=NodeAnnotations(fx_node=n.name, torch_dtype=x_dt, device=x_dev, shape=x_sh, tile_program=prog)))
     return True
 
@@ -487,7 +498,8 @@ def _emit_matmul_contract(c: _LiftCtx, fx_name: str, a_node: fx.Node, b_node: fx
     if cs is None: return False
     _, dt_a, dev_a = node_meta_info(a_node)
     dt_eff, mg_dt = dt_a or c.dt, torch_to_mg_dtype(dt_a) if dt_a is not None else c.mg_dt
-    out_a = TensorAtom.FP32 if mg_dt == _a.MG_DTYPE_F32 else TensorAtom.BF16
+    if mg_dt not in DENSE_ATOM: return False
+    out_a = DENSE_ATOM[mg_dt]
     cs = replace(cs, a_domain=cs.a_domain or _vdomain(a_nm, c.values, max(1, int(cs.K)), _vatom(a_nm, c.values, mg_dt)), b_domain=cs.b_domain or _vdomain(b_nm, c.values, max(1, int(cs.K)), _vatom(b_nm, c.values, mg_dt)))
     prog = lift_contract_to_tile_ir(cs, out_domain=_resolve_out_domain(NodeAnnotations(), out_nm, c.values, int(cs.N), out_a))
     if b_nm in c.values and getattr(c.values[b_nm], "mixed_domain", None) is None and cs.b_domain is not None: c.values[b_nm].mixed_domain = cs.b_domain
@@ -500,12 +512,18 @@ def _emit_linear_with_optional_bias(
     x_dev: torch.device | None, *, via_mm: bool = False, alpha: float = 1.0, beta: float = 1.0,
 ) -> bool:
     if not x_sh or x_sh[-1] is None or len(w_sh) != 2 or x_sh[-1] != w_sh[1]: return False
-    _, w_desc = _default_codec_for_torch_dtype(w_dt or x_dt)
     lin_out = f"{out_nm}__lin" if bias_nm is not None else out_nm
     if bias_nm is not None:
         _register_transient(c, lin_out, c.shape or tuple(int(d) for d in x_sh[:-1] if d is not None) + (int(w_sh[0]),), x_dt)
     mg_dt, M, N, K = torch_to_mg_dtype(x_dt), leading_m_from_dims(x_sh), int(w_sh[0]), int(w_sh[1])
-    ia, out_a = _vatom(x_nm, c.values, mg_dt), (TensorAtom.FP32 if mg_dt == _a.MG_DTYPE_F32 else TensorAtom.BF16)
+    w_desc = c.values[w_nm].codec_descriptor
+    if w_desc is None or mg_dt not in DENSE_ATOM:
+        c.nodes.append(IRNode(_a.MG_OP_LINEAR, mg_dt, [x_nm, w_nm], [lin_out], [M, N, K, 0, 0, 0, 0, 0],
+                            region_id=c.region, branch_id=c.branch, op=ContractOp(),
+                            attrs=NodeAnnotations(fx_node=fx_name, node_id=lin_out, device=x_dev, via_mm_t=via_mm)))
+        if bias_nm is not None: _emit_bias_add(c, lin_out, bias_nm, out_nm, x_dt, x_dev, alpha=alpha, beta=beta)
+        return True
+    ia, out_a = _vatom(x_nm, c.values, mg_dt), DENSE_ATOM[mg_dt]
     wc = _resolve_weight_codec(NodeAnnotations(), w_nm, c.values)
     b_dom = _resolve_b_domain(NodeAnnotations(), w_nm, c.values, K, wc)
     ec = _mk_contract(M, N, K, in_a=ia, a_domain=_vdomain(x_nm, c.values, K, ia), b_domain=b_dom)
@@ -566,10 +584,11 @@ def _lift_einsum(n: fx.Node, c: _LiftCtx) -> bool:
             return True
         steps = [(eq, 0, 1)] if len(res) == 2 else decompose_multi_einsum(eq, [x[1] for x in res])
     except ValueError: return False
-    pool, eb = list(res), dtype_itemsize(c.mg_dt)
+    if c.mg_dt not in DENSE_ATOM: return False
+    pool = list(res)
     new_vals: dict[str, IRValue] = {}
     new_nds: list[IRNode] = []
-    def_expr, def_desc = _default_codec_for_torch_dtype(c.dt)
+    def_expr, def_desc = _source_codec(c.dt)
     for si, (beq, ia, ib) in enumerate(steps):
         try: cs = desugar_binary_einsum(beq, pool[ia][1], pool[ib][1], a_strides=pool[ia][2], b_strides=pool[ib][2])
         except ValueError: return False
@@ -577,8 +596,8 @@ def _lift_einsum(n: fx.Node, c: _LiftCtx) -> bool:
         in_a_nm, in_b_nm, all_vals = pool[ia][0], pool[ib][0], {**c.values, **new_vals}
         cs = replace(cs, a_domain=cs.a_domain or _vdomain(in_a_nm, all_vals, max(1, int(cs.K)), _vatom(in_a_nm, all_vals, c.mg_dt)), b_domain=cs.b_domain or _vdomain(in_b_nm, all_vals, max(1, int(cs.K)), _vatom(in_b_nm, all_vals, c.mg_dt)))
         out_nm = n.name if si == len(steps) - 1 else f"{n.name}__ein{si}"
-        if si < len(steps) - 1: new_vals[out_nm] = IRValue(out_nm, cs.out_shape, c.mg_dt, math.prod(cs.out_shape) * eb, buf_kind=_a.MG_BUF_TRANSIENT, domain=DataDomain.RESIDUAL_ACT, codec_expr=def_expr, codec_descriptor=def_desc)
-        out_a = TensorAtom.FP32 if c.mg_dt == _a.MG_DTYPE_F32 else TensorAtom.BF16
+        if si < len(steps) - 1: new_vals[out_nm] = IRValue(out_nm, cs.out_shape, c.mg_dt, shape_nbytes(cs.out_shape, c.dt), buf_kind=_a.MG_BUF_TRANSIENT, domain=DataDomain.RESIDUAL_ACT, codec_expr=def_expr, codec_descriptor=def_desc)
+        out_a = DENSE_ATOM[c.mg_dt]
         prog = lift_contract_to_tile_ir(cs, out_domain=_resolve_out_domain(NodeAnnotations(), out_nm, all_vals, int(cs.N), out_a))
         new_nds.append(IRNode(MG_OP_AIR_KERNEL, c.mg_dt, [in_a_nm, in_b_nm], [out_nm], [cs.M, cs.N, cs.K, 0, 0, 0, 0, 0], region_id=c.region, branch_id=c.branch, attrs=NodeAnnotations(fx_node=n.name, torch_dtype=c.dt, device=c.dev, contract=cs, b_domain=cs.b_domain, tile_program=prog)))
         pool.append((out_nm, cs.out_shape, None))
@@ -623,8 +642,9 @@ def _lift_row_reduction(cir: MonoidCombineIR, tag: str) -> Callable[[fx.Node, _L
         if dim != len(x_sh) - 1: return False
         B = math.prod(x_sh[:-2]) if len(x_sh) >= 3 else 1
         M, K = int(x_sh[-2]), int(x_sh[-1])
-        ia = TensorAtom.FP32 if x_dt == torch.float32 else TensorAtom.BF16
-        oa = TensorAtom.FP32 if c.dt == torch.float32 else TensorAtom.BF16
+        if c.mg_dt not in DENSE_ATOM or torch_to_mg_dtype(x_dt) not in DENSE_ATOM: return False
+        ia = DENSE_ATOM[torch_to_mg_dtype(x_dt)]
+        oa = DENSE_ATOM[c.mg_dt]
         prog = lift_streaming_fold_to_tile_ir(cir, batch=B, m=M, k=K, atom=ia, out_atom=oa, name=f"{tag}_{n.name}")
         c.nodes.append(IRNode(MG_OP_AIR_KERNEL, c.mg_dt, [x_a.name], [n.name], [B, M, K, 0, 0, 0, 0, 0], region_id=c.region, branch_id=c.branch, attrs=NodeAnnotations(fx_node=n.name, torch_dtype=c.dt, device=x_dev or c.dev, tile_program=prog, op_kind="streaming_row_fold")))
         return True
@@ -655,7 +675,8 @@ def _lift_wcodec_linear(n: fx.Node, c: _LiftCtx, *, residual: bool = False) -> b
         if not (isinstance(x_a, fx.Node) and isinstance(wp, fx.Node) and isinstance(vr, fx.Node)): return False
         x_sh, x_dt, x_dev, _ = node_meta_info_sym(x_a); vr_sh, vr_dt, _ = node_meta_info(vr)
         cd, rank = CodecDescriptor.from_u32(cid, depth_idx=dep & 63), (int(vr_sh[0]) if vr_sh else 0)
-        res_expr = _default_codec_for_torch_dtype(vr_dt)[0] if vr_dt is not None else ATOM_INT8
+        res_expr = c.values[vr.name].codec_expr
+        if rank and res_expr is None: return False
         be = cd.to_codec_expr(); ce: CodecExpr = ResidualCode(be, res_expr, rank, no, ki, True) if rank > 0 else be
         inps = [x_a.name, wp.name, ws.name if isinstance(ws, fx.Node) else None, wm.name if isinstance(wm, fx.Node) else None, None, None, ur.name if isinstance(ur, fx.Node) else None, vr.name]
         b_dom = MixedTensorDomain.from_codec_expr(ce, max(1, ki))
@@ -673,7 +694,8 @@ def _lift_wcodec_linear(n: fx.Node, c: _LiftCtx, *, residual: bool = False) -> b
         u, extra = [M_eff, no, ki, cd.pack_u32(), ecd, int(isinstance(acc, fx.Node)), 0, 0], NodeAnnotations(codec_expr=ce, weight_codec=ce, b_domain=b_dom)
     if wp.name in c.values: _sync_weight_value_codec(c.values[wp.name], ce, desc=cd, mixed_dom=b_dom)
     mg_dt = torch_to_mg_dtype(x_dt)
-    ia, out_a = _vatom(x_a.name, c.values, mg_dt), (TensorAtom.FP32 if mg_dt == _a.MG_DTYPE_F32 else TensorAtom.BF16)
+    if mg_dt not in DENSE_ATOM: return False
+    ia, out_a = _vatom(x_a.name, c.values, mg_dt), DENSE_ATOM[mg_dt]
     ec = _mk_contract(M_eff, no, ki, in_a=ia, softcap=softcap, a_domain=_vdomain(x_a.name, c.values, ki, ia), b_domain=b_dom)
     prog = replace(lift_contract_to_tile_ir(ec, out_domain=_resolve_out_domain(NodeAnnotations(), n.name, c.values, no, out_a), attrs=extra), weight_codec=ce)
     c.nodes.append(IRNode(_a.MG_OP_WCODEC_LINEAR, mg_dt, inps, [n.name], u, [softcap, 0.0, 0.0, 0.0], region_id=c.region, branch_id=c.branch, attrs=extra.updated(fx_node=n.name, codec_desc=cd, codec_descriptor=cd, antithetic_depth_idx=dep & 63, device=x_dev, contract=ec, tile_program=prog)))
@@ -786,8 +808,9 @@ def _lift_call_module(n: fx.Node, c: _LiftCtx) -> bool:
         dt_eff = x_dt or mod.weight.dtype
         mg_dt = torch_to_mg_dtype(dt_eff)
         rows, dim, eps = leading_m_from_dims(x_sh), int(x_sh[-1]), float(mod.eps or 1e-6)
+        if mg_dt not in DENSE_ATOM: return False
         ia = _vatom(x_a.name, c.values, mg_dt)
-        prog = lift_rms_norm_to_tile_ir(max(1, rows), max(1, dim), eps=eps, in_atom=ia, out_atom=TensorAtom.FP32 if mg_dt == _a.MG_DTYPE_F32 else TensorAtom.BF16, name=n.name)
+        prog = lift_rms_norm_to_tile_ir(max(1, rows), max(1, dim), eps=eps, in_atom=ia, out_atom=DENSE_ATOM[mg_dt], name=n.name)
         c.nodes.append(IRNode(_a.MG_OP_RMS_NORM, mg_dt, [x_a.name, None, w_nm], [n.name], [rows, dim, 0, 0, 0, 0, 0, 0], [eps, 0.0, 0.0, 0.0], region_id=c.region, branch_id=c.branch, attrs=NodeAnnotations(fx_node=n.name, torch_dtype=dt_eff, device=x_dev or c.dev, shape=x_sh, tile_program=prog)))
         return True
     for m_cls, ew_code in ((nn.SiLU, _a.MG_EW_SILU), (nn.GELU, _a.MG_EW_GELU), (nn.ReLU, _a.MG_EW_RELU), (nn.Tanh, _a.MG_EW_TANH), (nn.Sigmoid, _a.MG_EW_SIGMOID)):
@@ -824,7 +847,32 @@ _METHOD_LIFTERS: dict[str, Callable[[fx.Node, _LiftCtx], bool]] = {
     "amin": _lift_row_reduction(MIN_COMBINE_IR, "amin"),
     "logsumexp": _lift_row_reduction(ONLINE_LSE_COMBINE_IR, "lse"),
 }
+def _lift_scalar(kind: PointwiseKind):
+    def lift(n, c):
+        if not n.args or not isinstance(n.args[0], fx.Node) or n.kwargs: return False
+        inputs = [n.args[0].name]
+        expr = scalar_expr_from_op(kind)
+        if isinstance(expr, ScalarBinary):
+            if len(n.args) != 2: return False
+            rhs = n.args[1]
+            if isinstance(rhs, fx.Node):
+                if c.values[rhs.name].shape != c.values[inputs[0]].shape: return False
+                inputs.append(rhs.name)
+            elif isinstance(rhs, (int,float)):
+                expr = replace(expr,b=ScalarConst(rhs))
+            else: return False
+        c.nodes.append(IRNode(MG_OP_AIR_KERNEL, c.mg_dt, inputs, [n.name], [c.numel]+[0]*7,
+                            region_id=c.region, branch_id=c.branch, op=PointwiseOp(expr),
+                            attrs=NodeAnnotations(fx_node=n.name, shape=c.shape, torch_dtype=c.dt, device=c.dev)))
+        return True
+    return lift
+
+
 _PREFIX_LIFTERS: tuple[tuple[str, Callable[[fx.Node, _LiftCtx], bool]], ...] = (
+    *((f"aten::{kind.value}", _lift_scalar(kind)) for kind in (
+        PointwiseKind.EXP, PointwiseKind.EXP2, PointwiseKind.LOG, PointwiseKind.LOG2,
+        PointwiseKind.SQRT, PointwiseKind.RSQRT, PointwiseKind.NEG, PointwiseKind.DIV, PointwiseKind.POW)),
+    ("aten::reciprocal", _lift_scalar(PointwiseKind.RECIP)),
     ("aten::rms_norm", _lift_rms_norm), ("aten::sub", _lift_sub_or_rsub), ("aten::rsub", _lift_sub_or_rsub),
     ("aten::sum", _lift_row_reduction(SUM_COMBINE_IR, "sum")),
     ("aten::mean", _lift_row_reduction(_MEAN_COMBINE_IR, "mean")),
@@ -955,10 +1003,10 @@ def lift_fx_to_mesh_ir(
         fx_map[fn.name] = fn
         shape, dt, dev = node_meta_info(fn)
         mg_dt, nbytes, reg, br = torch_to_mg_dtype(dt), shape_nbytes(shape, dt), int(fn.meta.get("region_id", 0)), int(fn.meta.get("branch_id", 0))
-        def_expr, def_desc = (None, None) if mg_dt == SOURCE_DTYPE else _default_codec_for_torch_dtype(dt)
+        def_expr, def_desc = _source_codec(dt)
         if fn.op in ("placeholder", "get_attr"):
             is_w = fn.op == "get_attr" or fn.name in sig_weights or "weight" in fn.name
-            values[fn.name] = IRValue(fn.name, shape or (), mg_dt, nbytes, buf_kind=_a.MG_BUF_WEIGHT if is_w else _a.MG_BUF_ARENA, is_persistent=True, domain=DataDomain.WEIGHT if is_w else DataDomain.RESIDUAL_ACT, codec_expr=def_expr, codec_descriptor=def_desc, source_dtype=dt)
+            values[fn.name] = IRValue(fn.name, shape or (), mg_dt, nbytes, buf_kind=_a.MG_BUF_WEIGHT if is_w else _a.MG_BUF_ARENA, is_persistent=True, domain=DataDomain.WEIGHT if is_w else DataDomain.RESIDUAL_ACT, codec_expr=def_expr, codec_descriptor=def_desc, source_dtype=dt, phase_domain=_phase_domain(dt))
             continue
         if fn.op == "output":
             esc: list[str | None] = []; collect_fx_node_inputs(fn.args, esc)
@@ -966,7 +1014,7 @@ def lift_fx_to_mesh_ir(
                 if nm is not None and nm in values: values[nm].is_persistent = True
             nodes.append(IRNode(opaque_op_kind, _a.MG_DTYPE_U32, esc, [], region_id=reg, branch_id=br, attrs=NodeAnnotations(fx_node=fn.name, is_graph_output=True), op=IndexMapOp(kind="graph_output")))
             continue
-        values[fn.name] = IRValue(fn.name, shape or (), mg_dt, nbytes, buf_kind=_a.MG_BUF_TRANSIENT, domain=DataDomain.RESIDUAL_ACT, codec_expr=def_expr, codec_descriptor=def_desc, source_dtype=dt)
+        values[fn.name] = IRValue(fn.name, shape or (), mg_dt, nbytes, buf_kind=_a.MG_BUF_TRANSIENT, domain=DataDomain.RESIDUAL_ACT, codec_expr=def_expr, codec_descriptor=def_desc, source_dtype=dt, phase_domain=_phase_domain(dt))
         ctx = _LiftCtx(mg_dt, dt, dev, shape, math.prod(shape) if shape else 0, reg, br, strided_views, values, nodes, root_gm)
         tname, matched = (target_name(fn.target) if fn.op == "call_function" else str(fn.target)), False
         if fn.op == "call_function":
@@ -1029,8 +1077,9 @@ def _is_non_trivial_codec_expr(expr: Any) -> bool:
 def _vatom(nm: str | None, vals: Mapping[str, Any], dt: int) -> TensorAtom:
     if nm and nm in vals:
         if isinstance(pa := getattr(getattr(vals[nm], "mixed_domain", None), "primary_atom", None), TensorAtom): return pa
-        dt = int(getattr(vals[nm], "mg_dtype", dt))
-    return TensorAtom.FP32 if int(dt) == _a.MG_DTYPE_F32 else TensorAtom.BF16
+        if isinstance(ce := vals[nm].codec_expr, CodecAtom): return codec_carrier(ce)[0]
+        dt = vals[nm].mg_dtype
+    return DENSE_ATOM[int(dt)]
 
 def _vdomain(nm: str | None, vals: Mapping[str, Any], k_extent: int, fallback_atom: TensorAtom) -> MixedTensorDomain:
     k_eff = max(1, int(k_extent))
@@ -1038,7 +1087,7 @@ def _vdomain(nm: str | None, vals: Mapping[str, Any], k_extent: int, fallback_at
         v = vals[nm]
         if isinstance(md := getattr(v, "mixed_domain", None), MixedTensorDomain): return md
         if _is_non_trivial_codec_expr(ce := getattr(v, "codec_expr", None)): return MixedTensorDomain.from_codec_expr(ce, k_eff)
-        return MixedTensorDomain.uniform(k_eff, _vatom(nm, vals, _a.MG_DTYPE_F32 if fallback_atom == TensorAtom.FP32 else _a.MG_DTYPE_BF16), basis="fwht64" if bool(getattr(v, "in_hadamard_basis", False)) else "id")
+        return MixedTensorDomain.uniform(k_eff, fallback_atom, basis="fwht64" if bool(getattr(v, "in_hadamard_basis", False)) else "id")
     return MixedTensorDomain.uniform(k_eff, fallback_atom)
 
 def _resolve_weight_codec(attrs: NodeAnnotations, in1: str | None, vals: Mapping[str, Any]) -> Any:
@@ -1110,7 +1159,7 @@ def _lift_transfer_tile(node: Any, attrs: NodeAnnotations, vals: Mapping[str, An
     ws = max(1, int((attrs.world_size if attrs.world_size is not None else attrs.tp_size if attrs.tp_size is not None else 2 if ck in (CollectiveAlgebra.ALL_REDUCE, CollectiveAlgebra.ALL_TO_ALL, CollectiveAlgebra.REDUCE_SCATTER) else 1) or 1))
     is_red, sh = ck in (CollectiveAlgebra.ALL_REDUCE, CollectiveAlgebra.REDUCE_SCATTER), _vsh(in0, vals) or _vsh(out0, vals)
     R, C = max(1, (math.prod(sh[:-1]) if len(sh) >= 2 else (_nu(node, 1) or _nu(node, 0) or 1))), max(1, (sh[-1] if sh else (_nu(node, 2) or _nu(node, 1) or 1)))
-    ia, oa = _vatom(in0, vals, dt), (TensorAtom.FP32 if int(dt) == _a.MG_DTYPE_F32 else TensorAtom.BF16)
+    ia, oa = _vatom(in0, vals, dt), (DENSE_ATOM[int(dt)])
     eff_coll, cspec_node = getattr(getattr(node, "effects", None), "collective", None), getattr(node, "crossing_spec", None)
     extra_meta = (*((("crossing_spec", cspec_node),) if cspec_node is not None else ()), *((("collective_effect", eff_coll),) if eff_coll is not None else ()))
     mk = op.reduction((attrs.monoid_kind if attrs.monoid_kind is not None else attrs.monoid))
@@ -1156,7 +1205,7 @@ def lift_ir_node_to_tile_program(node: Any, values: Mapping[str, Any]) -> tuple[
         ex_eff = _preserve_node_annotations(replace(ex, **upd) if upd else ex, attrs)
         return str(attrs.tile_op_family or dict(ex_eff.metadata).get("op_family") or ex_eff.kind or "tile_program"), ex_eff
     kind, dt = int(getattr(node, "kind", -1)), int(getattr(node, "mg_dtype", _a.MG_DTYPE_BF16))
-    out_a = TensorAtom.FP32 if int(dt) == _a.MG_DTYPE_F32 else TensorAtom.BF16
+    out_a = DENSE_ATOM.get(dt)
     op: TileOp = node.op
 
     if isinstance(op, ContractOp):
@@ -1318,7 +1367,7 @@ __all__ = [
     "MG_OP_DRAFT_GATHER_GQA_BWD_CTX", "MG_OP_DRAFT_GATHER_GQA_FWD", "MG_OP_LM_HEAD_TOPK_CE_BWD",
     "MG_OP_OPT_ADAMW", "MG_OP_OPT_MUON_NS", "OPT_ADAMW_TARGETS", "OPT_MUON_NS_TARGETS",
     "annotate_mesh_ir_with_tile_programs", "collect_fx_node_inputs", "decompose_multi_einsum", "desugar_binary_einsum",
-    "desugar_unary_einsum_permute", "dtype_itemsize", "extract_2d_transpose_source", "extract_const_float",
+    "desugar_unary_einsum_permute", "extract_2d_transpose_source", "extract_const_float",
     "is_einsum_op", "is_exact_target", "is_linear_op", "is_op", "leading_m_from_dims", "lift_fx_to_mesh_ir",
     "lift_ir_node_to_tile_program", "linear_args", "linear_bias",
     "lower_fx_to_mesh_ir", "match_attention_pattern", "match_gated_ffn_pattern", "node_meta_info",

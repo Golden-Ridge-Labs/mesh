@@ -35,7 +35,7 @@ def _dc_from_dict(cls: type, data: Mapping[str, Any], extra: Mapping[str, Any] |
         "engine_id": EngineKind, "src_engine": EngineKind, "dst_engine": EngineKind,
         "operand": HwOperand, "accum_operand": HwOperand, "cu": ComputeUnitArch.from_dict,
         "mma_units": lambda v: tuple(MmaUnitSpec.from_dict(m) for m in v), "dies": lambda v: tuple(DieArch.from_dict(d) for d in v),
-        "inter_die_links": lambda v: tuple(DirectedLink(lk["src"], lk["dst"], int(lk["cables"]), float(lk["rate_gbs"]), float(lk["latency_us"])) for lk in v),
+        "inter_die_links": lambda v: tuple(DirectedLink(lk["src"], lk["dst"], int(lk["cables"]), float(lk["rate_gbs"]), 0.0) for lk in v),
         "max_grid_dims": lambda v: (int(v[0]), int(v[1]), int(v[2])), "engines": lambda v: tuple(EngineSpec.from_dict(e) for e in v),
         "handoff_matrix": lambda v: tuple(EngineHandoffSpec.from_dict(h) for h in v), "direct_doorbell_targets": lambda v: tuple(EngineKind(x) for x in v),
         "direct_doorbell_edges": lambda v: tuple((EngineKind(a), EngineKind(b)) for a, b in v),
@@ -101,8 +101,8 @@ class ComputeUnitArch:
 @dataclass(frozen=True)
 class DieArch:
     cu: ComputeUnitArch; cus_per_die: int; subdivisions: int; l2_partitions: int; l2_bytes: int; l2_bw_gbs: float
-    coherence_line_bytes: int; dram_bytes: int; dram_bw_gbs: float; clock_ghz: float
-    memory_model: MemoryModel = MemoryModel.UNIFIED_ZERO_COPY; host_dma_bw_gbs: float = 0.0; l2_latency_ns: float = 28.0; l2_compute_overlap: bool = True
+    coherence_line_bytes: int; dram_bytes: int; dram_bw_gbs: float | None; clock_ghz: float
+    memory_model: MemoryModel = MemoryModel.UNIFIED_ZERO_COPY; host_dma_bw_gbs: float | None = 0.0; l2_latency_ns: float = 28.0; l2_compute_overlap: bool = True
     slc_bytes: int = 0; slc_bw_gbs: float = 0.0; slc_latency_ns: float = 42.0; dram_latency_ns: float = 95.0
     p_cores: int = 0; e_cores: int = 0; cpu_clock_ghz: float = 4.0
     cpu_l1d_bytes: int = 131072; cpu_l1d_latency_ns: float = 1.0; cpu_l2_bytes: int = 16777216; cpu_l2_latency_ns: float = 5.0
@@ -110,6 +110,12 @@ class DieArch:
     sme_mopa_bf16_ops_per_cycle: float = 0.0; sme_mopa_i8_ops_per_cycle: float = 0.0
     ane_cores: int = 0; ane_clock_ghz: float = 1.5; ane_sram_bytes: int = 0; ane_macs_per_core_per_cycle: float = 0.0
     to_dict = _dc_to_dict
+    @property
+    def memory_ceiling_gbs(self) -> float:
+        if self.dram_bw_gbs is not None:
+            return self.dram_bw_gbs
+        return self.slc_bw_gbs or self.l2_bw_gbs
+
     alu_f32_tflops = property(lambda self: self.cus_per_die * self.cu.alu_f32_ops_per_cycle * self.clock_ghz * 1e-3)
     alu_int_tops = property(lambda self: self.cus_per_die * self.cu.alu_int_ops_per_cycle * self.clock_ghz * 1e-3)
     sme_bf16_tflops = property(lambda self: self.sme_units * self.sme_mopa_bf16_ops_per_cycle * self.cpu_clock_ghz * 1e-3)
@@ -123,14 +129,14 @@ class DieArch:
 
 @dataclass(frozen=True)
 class EngineSpec:
-    engine_id: EngineKind; peak_fp16_tflops: float; peak_i8_tops: float; dram_bw_eff: float; launch_alpha_us: float; direct_doorbell_targets: tuple[EngineKind, ...] = ()
+    engine_id: EngineKind; peak_fp16_tflops: float; peak_i8_tops: float; dispatch_cycles: int = 0; direct_doorbell_targets: tuple[EngineKind, ...] = ()
     to_dict = _dc_to_dict
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EngineSpec: return _dc_from_dict(cls, data)
 
 @dataclass(frozen=True)
 class EngineHandoffSpec:
-    src_engine: EngineKind; dst_engine: EngineKind; alpha_us: float; bw_gbs: float = math.inf; sync_domain: str = "compute_barrier"
+    src_engine: EngineKind; dst_engine: EngineKind; dependency_cycles: int = 0; bw_gbs: float = math.inf; sync_domain: str = "compute_barrier"
     to_dict = _dc_to_dict
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EngineHandoffSpec: return _dc_from_dict(cls, data)
@@ -304,8 +310,7 @@ class SyncPrimitiveSpec:
     scope: str
     invalidates_remote_clean_l2: bool
     restores_ordinary_l2_caching: bool
-    latency_us: float
-    host_alpha_us: float = 0.0
+    dependency_cycles: int = 0
     backend_recipe: str = ""
     to_dict = _dc_to_dict
     @classmethod
@@ -318,7 +323,6 @@ class DieFabricCaps:
     pub_atomic_order: int = 0
     pub_atomic_scope: int = 2
     pub_fence_all_warps: bool = False
-    cross_die_fence_us: float = 0.0
     die_dma_affinity: tuple[int, ...] = (0,)
     supports_tile_die_swizzle: bool = False
     max_dbo_microbatches: int = 1
@@ -372,7 +376,7 @@ class DieFabricCaps:
 
     def invalidating_sync_primitive(self) -> SyncPrimitiveSpec | None:
         cands = [s for s in self.sync_primitives if s.invalidates_remote_clean_l2 and s.scope in ("device_encoder", "command_buffer")]
-        return min(cands, key=lambda s: float(s.latency_us) + float(s.host_alpha_us)) if cands else None
+        return min(cands, key=lambda s: s.dependency_cycles) if cands else None
 
     def intra_dispatch_invalidates_remote_l2(self) -> bool:
         if int(self.coherence_domains) <= 1:
@@ -392,11 +396,11 @@ class InterDieSyncContract:
 @dataclass(frozen=True)
 class NodeArch:
     sku_id: str; backend: str; dies: tuple[DieArch, ...]
-    inter_die_links: tuple[DirectedLink, ...] = (); inter_die_coherence_penalty_us: float = 0.0; inter_die_bw_efficiency: float = 0.85
-    launch_alpha_us: float = 2.0; mem_bw_efficiency: float = 0.86
+    inter_die_links: tuple[DirectedLink, ...] = ()
+    dispatch_cycles: int = 0
     max_grid_dims: tuple[int, int, int] = (0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF); fwht_quantum: int = 64
     direct_doorbell_edges: tuple[tuple[EngineKind, EngineKind], ...] = ((EngineKind.GPU, EngineKind.GPU), (EngineKind.GPU, EngineKind.DMA_NHI), (EngineKind.DMA_NHI, EngineKind.GPU))
-    os_dispatch_trap_us: float = 140.0; engines: tuple[EngineSpec, ...] = (); handoff_matrix: tuple[EngineHandoffSpec, ...] = ()
+    engines: tuple[EngineSpec, ...] = (); handoff_matrix: tuple[EngineHandoffSpec, ...] = ()
     die_fabric: DieFabricCaps = DieFabricCaps()
     supported_isas: tuple[str, ...] = ("python_ref",)
     to_dict = _dc_to_dict
@@ -411,11 +415,11 @@ class NodeArch:
     primary_cu = property(lambda self: self.dies[0].cu)
     total_cus = property(lambda self: sum(d.cus_per_die for d in self.dies))
     total_dram_bytes = property(lambda self: sum(d.dram_bytes for d in self.dies))
-    total_dram_bw_gbs = property(lambda self: sum(d.dram_bw_gbs for d in self.dies))
+    total_dram_bw_gbs = property(lambda self: sum(d.memory_ceiling_gbs for d in self.dies))
     total_l2_bytes = property(lambda self: sum(d.l2_bytes for d in self.dies))
     alu_f32_tflops = property(lambda self: sum(d.alu_f32_tflops for d in self.dies))
     alu_int_tops = property(lambda self: sum(d.alu_int_tops for d in self.dies))
-    inter_die_bw_gbs = property(lambda self: math.inf if not self.inter_die_links else min(lk.rate_gbs for lk in self.inter_die_links) * self.inter_die_bw_efficiency)
+    inter_die_bw_gbs = property(lambda self: math.inf if not self.inter_die_links else min(lk.rate_gbs for lk in self.inter_die_links))
     memory_model = property(lambda self: self.primary_die.memory_model)
     supported_mma_operands = property(lambda self: tuple(m.operand for m in self.primary_cu.mma_units))
     def mma_tflops(self, operand: HwOperand) -> float: return sum(d.mma_tflops(operand) for d in self.dies)
@@ -439,20 +443,41 @@ class NodeArch:
         if (explicit := next((e for e in self.engines if e.engine_id == eid), None)) is not None: return explicit
         if eid == EngineKind.GPU:
             f16 = self.mma_tflops(HwOperand.BF16) or self.mma_tflops(HwOperand.F16) or self.alu_f32_tflops
-            return EngineSpec(EngineKind.GPU, f16, self.mma_tflops(HwOperand.I8) or f16, self.mem_bw_efficiency, self.launch_alpha_us, tuple(d for s, d in self.direct_doorbell_edges if s == EngineKind.GPU))
+            return EngineSpec(EngineKind.GPU, f16, self.mma_tflops(HwOperand.I8) or f16, self.dispatch_cycles, tuple(d for s, d in self.direct_doorbell_edges if s == EngineKind.GPU))
         if eid == EngineKind.ANE and (f16 := sum(d.ane_fp16_tflops for d in self.dies)) > 0.0:
-            return EngineSpec(EngineKind.ANE, f16, sum(d.ane_i8_tops for d in self.dies), 0.55, self.os_dispatch_trap_us * 0.75, (EngineKind.ANE,))
+            return EngineSpec(EngineKind.ANE, f16, sum(d.ane_i8_tops for d in self.dies), 0, (EngineKind.ANE,))
         if eid == EngineKind.SME2 and (f16 := sum(d.sme_bf16_tflops for d in self.dies)) > 0.0:
-            return EngineSpec(EngineKind.SME2, f16, sum(d.sme_i8_tops for d in self.dies), 0.45, self.primary_die.cpu_l2_latency_ns * 1e-3 + 4.0, (EngineKind.SME2,))
+            return EngineSpec(EngineKind.SME2, f16, sum(d.sme_i8_tops for d in self.dies), 0, (EngineKind.SME2,))
         return None
+    def control_us(self, cycles: int) -> float:
+        return cycles / (self.primary_die.clock_ghz * 1e3)
+
+    def engine_launch_us(self, engine: EngineKind) -> float:
+        spec = self.engine_spec(engine)
+        return self.control_us(spec.dispatch_cycles if spec is not None else self.dispatch_cycles)
+
+    @property
+    def launch_alpha_us(self) -> float:
+        return self.control_us(self.dispatch_cycles) if not self.engines else self.engine_launch_us(EngineKind.GPU)
+
+    def sync_us(self, primitive: SyncPrimitiveSpec | None) -> float:
+        return self.control_us(primitive.dependency_cycles) if primitive else 0.0
+
+    @property
+    def cross_die_fence_us(self) -> float:
+        return self.sync_us(self.die_fabric.sync_primitive("device"))
+
     def engine_supports_doorbell(self, src_engine: EngineKind, dst_engine: EngineKind) -> bool:
         s, d = src_engine, dst_engine
         return (s == d) or ((s, d) in self.direct_doorbell_edges)
     def engine_handoff_us(self, src_engine: EngineKind, dst_engine: EngineKind, nbytes: int = 0) -> float:
         s, d = src_engine, dst_engine
-        if s == d: return float(self.primary_cu.barrier_latency_cycles) / (max(0.5, float(self.primary_die.clock_ghz)) * 1e3)
+        edge = next((h for h in self.handoff_matrix if (h.src_engine, h.dst_engine) == (s, d)), None)
+        if edge is not None:
+            return self.control_us(edge.dependency_cycles) + nbytes / (edge.bw_gbs * 1e3)
+        if s == d: return self.control_us(self.primary_cu.barrier_latency_cycles)
         if (s, d) in self.direct_doorbell_edges: return float(self.primary_die.dram_latency_ns) * 1e-3
-        return float(self.os_dispatch_trap_us) + float(self.primary_die.dram_latency_ns) * 2e-3 + ((float(nbytes) / (max(1.0, self.total_dram_bw_gbs) * 1e3)) if nbytes > 0 else 0.0)
+        return float(self.primary_die.dram_latency_ns) * 2e-3 + ((float(nbytes) / (max(1.0, self.total_dram_bw_gbs) * 1e3)) if nbytes > 0 else 0.0)
     def to_json(self) -> str: return json.dumps(self.to_dict(), indent=2, sort_keys=True)
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NodeArch: return _dc_from_dict(cls, data)
@@ -661,7 +686,6 @@ class CodecStructure:
     unpack_ops_by_operand: tuple[tuple[HwOperand, float], ...] = ((HwOperand.BF16, 0.0),)
     pack_ops_per_elem: float = 0.0; header_bytes_fixed: float = 0.0; sram_lut_bytes: int = 0
     requires_aot: bool = False; supports_had_passthrough: bool = False; in_switch_op: int | None = None
-    load_efficiency: float = 1.0; store_efficiency: float = 1.0
     macs_per_hw_op: float = 1.0; acc_guard_k: int = 0; active_fraction: float = 1.0
     def unpack_ops(self, operand: HwOperand) -> float | None: return next((c for o, c in self.unpack_ops_by_operand if o == operand), None)
     def supported_operands(self) -> tuple[HwOperand, ...]: return tuple(o for o, _ in self.unpack_ops_by_operand)
@@ -739,9 +763,9 @@ class CutCommCost:
 
 def derive_codec_bw(node: NodeArch, codec: CodecStructure, *, basis_hoisted: bool = False) -> tuple[float, float]:
     if codec.bpe_payload >= 16.0 and codec.basis_ops_per_elem == 0.0 and codec.pack_ops_per_elem == 0.0: return (0.0, 0.0)
-    bw, ratio, alu_gops, basis = node.total_dram_bw_gbs * node.mem_bw_efficiency, codec.bpe_payload / 16.0, node.alu_f32_tflops * 1e3, (0.0 if basis_hoisted else codec.basis_ops_per_elem)
-    enc = min((bw / (1.0 + ratio)) * codec.store_efficiency, (alu_gops * 2.0) / max(1e-6, codec.pack_ops_per_elem + basis))
-    dec = min((bw / max(ratio, 0.125)) * codec.load_efficiency, (alu_gops * 2.0) / max(1e-6, codec.min_unpack_ops() + basis))
+    bw, ratio, alu_gops, basis = node.total_dram_bw_gbs, codec.bpe_payload / 16.0, node.alu_f32_tflops * 1e3, (0.0 if basis_hoisted else codec.basis_ops_per_elem)
+    enc = min((bw / (1.0 + ratio)), (alu_gops * 2.0) / max(1e-6, codec.pack_ops_per_elem + basis))
+    dec = min((bw / max(ratio, 0.125)), (alu_gops * 2.0) / max(1e-6, codec.min_unpack_ops() + basis))
     return (round(enc, 2), round(dec, 2))
 
 def solve_inter_die_overlap(
@@ -760,7 +784,7 @@ def solve_inter_die_overlap(
         return InterDieSyncContract(0, 2, False, 1, 1, 0.0)
     bw = float(node.inter_die_bw_gbs)
     t_xfer = ((float(cross_die_bytes) / (bw * 1e9)) * 1e6) if (cross_die_bytes > 0.0 and math.isfinite(bw) and bw > 0.0) else 0.0
-    fence_us = max(float(df.cross_die_fence_us), float(node.inter_die_coherence_penalty_us))
+    fence_us = node.cross_die_fence_us
     die_part = min(doms, max(1, int(grid_tgs)))
     if df.supports_tile_die_swizzle and die_part >= doms and (grid_tgs % doms) == 0 and cross_die_bytes <= 0.0:
         return InterDieSyncContract(0, 2, False, 1, die_part, 0.0)
@@ -785,9 +809,14 @@ def solve_inter_die_overlap(
         t_inter_die_us=round(best_extra, 4),
     )
 
+def grid_wave_utilization(node: NodeArch, groups: int) -> float:
+    slots = ((groups + node.total_cus - 1) // node.total_cus) * node.total_cus
+    return groups / slots if slots else 0.0
+
 def derive_active_die_bw(node: NodeArch, grid_tgs: int | None, *, shared_cross_die_bytes: float = 0.0) -> tuple[float, float, int]:
-    n_dies, agg_bw = node.num_dies, node.total_dram_bw_gbs * node.mem_bw_efficiency
-    if n_dies <= 1 or grid_tgs is None: return (agg_bw, 0.0, n_dies)
+    n_dies, agg_bw = node.num_dies, node.total_dram_bw_gbs
+    if grid_tgs is None: return (agg_bw, 0.0, n_dies)
+    if n_dies == 1: return (agg_bw * min(1.0, grid_tgs / node.total_cus), 0.0, 1)
     counts = node.die_fabric.domain_tg_counts(int(grid_tgs))
     active = max(1, min(n_dies, sum(1 for c in counts if c > 0)))
     eff_bw = 0.0
@@ -795,9 +824,9 @@ def derive_active_die_bw(node: NodeArch, grid_tgs: int | None, *, shared_cross_d
         if counts[d_idx] > 0:
             die_i = node.dies[d_idx]
             sat = min(1.0, float(counts[d_idx]) / float(max(1, die_i.cus_per_die)))
-            eff_bw += float(die_i.dram_bw_gbs) * float(node.mem_bw_efficiency) * sat
+            eff_bw += float(die_i.memory_ceiling_gbs) * sat
     eff_bw = min(agg_bw, max(1e-3, eff_bw))
-    inter = (node.inter_die_coherence_penalty_us + (shared_cross_die_bytes / (node.inter_die_bw_gbs * 1e9)) * 1e6) if (active > 1 and shared_cross_die_bytes > 0.0 and math.isfinite(node.inter_die_bw_gbs)) else 0.0
+    inter = (node.cross_die_fence_us + (shared_cross_die_bytes / (node.inter_die_bw_gbs * 1e9)) * 1e6) if (active > 1 and shared_cross_die_bytes > 0.0 and math.isfinite(node.inter_die_bw_gbs)) else 0.0
     return (eff_bw, inter, active)
 
 def derive_local_linear_cost(
@@ -817,29 +846,23 @@ def derive_local_linear_cost(
         cands.append((None, False, codec.min_unpack_ops() if simd_u is None else simd_u, 1))
     w_b, a_b, o_b = float(n) * float(k) * (codec.bpe_payload / 8.0), float(m) * float(k) * (act_bpe / 8.0), (float(m) * float(n) * 2.0 if write_output else 0.0)
     phys_b, bf16_b, flops = w_b + a_b + o_b, float(n) * float(k) * 2.0 + float(m) * float(k) * 2.0 + o_b, 2.0 * float(m) * float(n) * float(k)
-    est_tgs = grid_tgs if grid_tgs is not None else max(1, (n + 63) // 64) * max(1, (m + 15) // 16)
-    eff_bw_raw, _t_inter_raw, active_dies = derive_active_die_bw(node, est_tgs, shared_cross_die_bytes=a_b if node.die_fabric.coherence_domains > 1 else 0.0)
-    eff_bw_mem = eff_bw_raw * codec.load_efficiency
-    t_basis = max((float(m) * float(k) * codec.basis_ops_per_elem / (node.alu_f32_tflops * 1e12)) * 1e6, (2.0 * a_b / (eff_bw_raw * 1e9)) * 1e6) if (not basis_hoisted and codec.basis_ops_per_elem > 0.0) else 0.0
     gemv_cap = max(1, min(8, node.primary_cu.max_regs_per_thread_for(4, 2) // 16))
     compute_scale = max(1e-6, float(codec.macs_per_hw_op)) / max(1e-6, float(codec.active_fraction))
     best: LocalKernelCost | None = None
     for cand_op, use_mma, uops, tile_m in cands:
         m_dec_tiles = float(max(1, (m + max(tile_m, 64) - 1) // max(tile_m, 64))) if use_mma else 1.0
+        ctas = m_dec_tiles * ((n + 63) // 64) if use_mma else (n + 3) // 4
+        est_tgs = max(1, int(grid_tgs if grid_tgs is not None else ctas))
+        eff_bw_mem, _, active_dies = derive_active_die_bw(node, est_tgs)
+        wave = grid_wave_utilization(node, est_tgs)
+        t_basis = max(m * k * codec.basis_ops_per_elem / (node.alu_f32_tflops * wave * 1e6), 2.0 * a_b / (eff_bw_mem * 1e3)) if not basis_hoisted and codec.basis_ops_per_elem else 0.0
+        t_unpack = m_dec_tiles * n * k * (2.0 * uops) / (node.alu_f32_tflops * wave * 1e6)
         if use_mma and cand_op is not None:
-            cta_m, cta_n = max(tile_m, 64), 64
-            target_res = max(2.0, float(node.primary_cu.warp_schedulers))
-            occ = min(1.0, float(max(1, (n + cta_n - 1) // cta_n) * max(1, (m + cta_m - 1) // cta_m)) / max(1.0, float(node.total_cus) * target_res))
-            eff_occ = max(0.35, occ)
-            t_unpack = (m_dec_tiles * float(n) * float(k) * (2.0 * uops) / (node.alu_f32_tflops * eff_occ * 1e12)) * 1e6 if uops > 0.0 else 0.0
-            t_mma = (2.0 * float(((m + tile_m - 1) // tile_m) * tile_m) * float(n) * float(k) / (node.mma_tflops(cand_op) * compute_scale * eff_occ * 1e12)) * 1e6
-            t_mem = (phys_b / (eff_bw_mem * eff_occ * 1e9)) * 1e6
+            t_mma = 2.0 * (((m + tile_m - 1) // tile_m) * tile_m) * n * k / (node.mma_tflops(cand_op) * compute_scale * wave * 1e6)
+            t_mem = phys_b / (eff_bw_mem * 1e3)
         else:
-            occ = min(1.0, float(max(1, (n + 3) // 4)) / max(1.0, float(node.total_cus) * 2.0))
-            eff_occ = max(0.35, occ)
-            t_unpack = (m_dec_tiles * float(n) * float(k) * (2.0 * uops) / (node.alu_f32_tflops * eff_occ * 1e12)) * 1e6 if uops > 0.0 else 0.0
-            t_mem = ((w_b * float((m + gemv_cap - 1) // gemv_cap) + a_b + o_b) / (eff_bw_mem * eff_occ * 1e9)) * 1e6
-            t_mma = (flops / (node.alu_f32_tflops * compute_scale * eff_occ * 1e12)) * 1e6
+            t_mem = (w_b * ((m + gemv_cap - 1) // gemv_cap) + a_b + o_b) / (eff_bw_mem * 1e3)
+            t_mma = flops / (node.alu_f32_tflops * compute_scale * wave * 1e6)
         body = max(t_mem, t_mma + t_unpack) if (use_mma and uops > 1.0) else max(t_mem, t_unpack, t_mma)
         t_inter = solve_inter_die_overlap(node, t_comp_us=body, cross_die_bytes=a_b if active_dies > 1 else 0.0, grid_tgs=est_tgs, spans_domains=active_dies > 1).t_inter_die_us
         total = node.launch_alpha_us + body + t_basis + t_inter
@@ -869,7 +892,7 @@ def derive_tiling_and_occupancy(
     res = cu.resident_tgs(eff_w, regs_used, max_k * eff_u * elem_bytes)
     return TilingFeasibility(sram_cta, max_regs, max_k, eff_u, res, eff_w, rec_sg, target_tgs)
 
-def derive_split_k(node: NodeArch, *, base_ctas: int, seq_len: int, tile_k: int = 16, max_splits: int = 64, target_waves: int = 3, min_seq_for_split: int = 512) -> int:
+def derive_split_k(node: NodeArch, *, base_ctas: int, seq_len: int, tile_k: int = 16, max_splits: int = 64, target_waves: int = 1, min_seq_for_split: int = 0) -> int:
     if base_ctas <= 0 or seq_len <= min_seq_for_split or max_splits <= 1 or base_ctas >= target_waves * node.total_cus: return 1
     desired = 1 << ((target_waves * node.total_cus + base_ctas - 1) // base_ctas - 1).bit_length()
     return max(1, min(desired, 1 << (max(1, (seq_len + tile_k - 1) // tile_k).bit_length() - 1), 1 << (max_splits.bit_length() - 1)))
@@ -1069,7 +1092,7 @@ class DmaDriverCaps:
         if fabric is not None and (flinks := getattr(fabric, "links", None)):
             profs = [
                 resolve_transport_profile(
-                    int(round(max(0.05, float(lk.effective_bw_gbs()) if callable(getattr(lk, "effective_bw_gbs", None)) else float(getattr(lk, "rate_gbs", 1.0) or 1.0)) * 8e9)),
+                    int(round((float(lk.effective_bw_gbs()) if callable(getattr(lk, "effective_bw_gbs", None)) else float(getattr(lk, "rate_gbs", 0.0))) * 8e9)),
                     getattr(lk, "transport", "rdma"),
                 )
                 for lk in flinks
@@ -1099,7 +1122,6 @@ def extract_fabric_link_envelope(
     link_bw_hint_gbs: float | None = None,
     default_world_size: int = 2,
     fallback_bw_gbs: float | None = None,
-    fallback_alpha_us: float | None = None,
     context: str = "fabric",
 ) -> FabricLinkEnvelope:
     """Single canonical bottleneck BW/latency extractor across ClusterGraph, InterconnectFabric, and TransportProfile.
@@ -1110,11 +1132,11 @@ def extract_fabric_link_envelope(
     caps = DmaDriverCaps.resolve(dma_caps, transport_profile=transport_profile, fabric=fabric)
     hop_floor = float(caps.hop_alpha_us) if dma_caps is not None or transport_profile is not None or getattr(fabric, "dma_caps", None) is not None else 0.0
     if cluster is not None and cluster.world_size > 1 and cluster.topology.links:
-        bw = max(0.05, float(cluster.topology.bottleneck_rate_gbs(cluster.node_ids)))
+        bw = float(cluster.topology.bottleneck_rate_gbs(cluster.node_ids))
         lat = max(max(0.0, float(cluster.subgroup_diameter_us(cluster.node_ids))), hop_floor)
         return FabricLinkEnvelope(bw, lat, max(1, int(cluster.world_size)))
     if isinstance(fabric, ClusterGraph) and fabric.world_size > 1 and fabric.topology.links:
-        bw = max(0.05, float(fabric.topology.bottleneck_rate_gbs(fabric.node_ids)))
+        bw = float(fabric.topology.bottleneck_rate_gbs(fabric.node_ids))
         lat = max(max(0.0, float(fabric.subgroup_diameter_us(fabric.node_ids))), hop_floor)
         return FabricLinkEnvelope(bw, lat, max(1, int(fabric.world_size)))
     if fabric is not None and (links := getattr(fabric, "links", ()) or ()):
@@ -1129,27 +1151,37 @@ def extract_fabric_link_envelope(
             key: tuple[Any, ...] = (sn, dn) if inter else (sn, int(getattr(lk, "src_device", 0)), dn, int(getattr(lk, "dst_device", 0)))
             raw_bw = float(lk.effective_bw_gbs()) if callable(getattr(lk, "effective_bw_gbs", None)) else float(getattr(lk, "bandwidth_gbs", getattr(lk, "rate_gbs", 0.0)) or 0.0)
             if raw_bw > 0.0:
-                eff_bw = max(0.05, raw_bw * (1.0 if getattr(lk, "full_duplex", True) else 0.5))
+                eff_bw = raw_bw * (1.0 if getattr(lk, "full_duplex", True) else 0.5)
                 pair_bw[key] = pair_bw.get(key, 0.0) + eff_bw
                 if (rl := getattr(lk, "latency_us", None)) is not None:
                     pair_lat[key] = min(pair_lat.get(key, math.inf), max(0.0, float(rl)))
         world = max(2, len(getattr(fabric, "node_shares", ()) or getattr(fabric, "nodes", ()) or nodes))
         if pair_bw:
-            lat_v = max(pair_lat.values()) if pair_lat else (float(fallback_alpha_us) if fallback_alpha_us is not None else float(caps.hop_alpha_us))
-            return FabricLinkEnvelope(max(0.05, min(pair_bw.values())), max(lat_v, hop_floor), world)
+            lat_v = max(pair_lat.values()) if pair_lat else float(caps.hop_alpha_us)
+            return FabricLinkEnvelope(min(pair_bw.values()), max(lat_v, hop_floor), world)
         raise ValueError(f"Fabric has no positive-bandwidth links for {context}")
     tp = transport_profile or (fabric if isinstance(fabric, TransportProfile) else None)
     if tp is not None and float(tp.rate_gbs) > 0.0:
-        return FabricLinkEnvelope(max(0.05, float(tp.rate_gbs)), max(float(tp.eff_hop_alpha_us), hop_floor), max(1, int(default_world_size)))
+        return FabricLinkEnvelope(float(tp.rate_gbs), max(float(tp.eff_hop_alpha_us), hop_floor), max(1, int(default_world_size)))
     if link_bw_hint_gbs is not None and float(link_bw_hint_gbs) > 0.0:
-        return FabricLinkEnvelope(max(0.05, float(link_bw_hint_gbs)), float(caps.hop_alpha_us), max(1, int(default_world_size)))
-    if fallback_bw_gbs is not None and float(fallback_bw_gbs) > 0.0 and fallback_alpha_us is not None:
-        return FabricLinkEnvelope(max(0.05, float(fallback_bw_gbs)), max(0.0, float(fallback_alpha_us)), max(1, int(default_world_size)))
+        return FabricLinkEnvelope(float(link_bw_hint_gbs), float(caps.hop_alpha_us), max(1, int(default_world_size)))
+    if fallback_bw_gbs is not None and float(fallback_bw_gbs) > 0.0:
+        return FabricLinkEnvelope(float(fallback_bw_gbs), float(caps.hop_alpha_us), max(1, int(default_world_size)))
     if node is not None and node.inter_die_links:
-        return FabricLinkEnvelope(max(0.05, float(node.inter_die_bw_gbs)), max(float(lk.latency_us) for lk in node.inter_die_links), max(1, int(default_world_size)))
-    if node is not None and float(node.primary_die.host_dma_bw_gbs) > 0.0:
-        return FabricLinkEnvelope(max(0.05, float(node.primary_die.host_dma_bw_gbs)), float(caps.hop_alpha_us), max(1, int(default_world_size)))
+        return FabricLinkEnvelope(float(node.inter_die_bw_gbs), max(float(lk.latency_us) for lk in node.inter_die_links), max(1, int(default_world_size)))
+    if node is not None:
+        dma = node.primary_die.host_dma_bw_gbs
+        if dma is None:
+            return FabricLinkEnvelope(node.primary_die.memory_ceiling_gbs, 0.0, 1)
+        if dma > 0.0:
+            return FabricLinkEnvelope(dma, float(caps.hop_alpha_us), 1)
     raise ValueError(f"{context} requires explicit cluster/fabric/transport_profile/link_bw_hint_gbs or positive node host_dma_bw_gbs")
+
+
+def wire_serialization_us(nbytes: float, bandwidth_gbs: float) -> float:
+    if not nbytes:
+        return 0.0
+    return nbytes / (bandwidth_gbs * 1e3) if bandwidth_gbs > 0 else math.inf
 
 
 def estimate_wire_transfer_us(
@@ -1165,7 +1197,7 @@ def estimate_wire_transfer_us(
     """Canonical alpha-beta wire transfer latency (us) with doorbell batching & codec overlap."""
     bp = max(1, int(caps.bulk_stride_pages))
     db_count = 1 + max(1, (max(1, int(n_pages)) + bp - 1) // bp)
-    t = float(latency_us) + float(db_count) * float(caps.doorbell_alpha_us) + float(wire_bytes) / (max(0.05, float(bw_gbs)) * 1e3) + float(codec_us)
+    t = float(latency_us) + float(db_count) * float(caps.doorbell_alpha_us) + wire_serialization_us(wire_bytes, bw_gbs) + float(codec_us)
     return round(max(float(launch_alpha_us), t), 4)
 
 @dataclass(frozen=True)

@@ -1553,6 +1553,7 @@ def _certify_single_program(
         return _unavailable_tp_entry(spec, available_cluster_ranks, "Multi-rank TP measurements require the live fleet launcher")
 
     solved_codec_labels: dict[str, str] = {}
+    rmse_limit = spec.max_rel_rmse
     try:
         ir_graph, wcodecs, params_cpu, x_cpu, output_names, pin_edges, local_flops, local_wbytes, build_meta = _build_ir(
             spec, seed_offset=13 if spec.topology == TopologyKind.TP_LINEAR else seed_offset
@@ -1566,8 +1567,8 @@ def _certify_single_program(
         # Fixed anchors must execute even when their measured error misses the target.
         error_budget = None
         if has_auto_codec:
-            error_budget = (ErrorBudget(max_rel_rmse=spec.max_rel_rmse) if spec.max_rel_rmse is not None
-                            else ErrorBudget(max_total_kl=0.05, max_rel_rmse=0.05))
+            rmse_limit = spec.max_rel_rmse if spec.max_rel_rmse is not None else 0.05
+            error_budget = ErrorBudget(max_total_kl=0.05, max_rel_rmse=rmse_limit)
         deferred_ms = []
         t_compile_0 = time.perf_counter()
         if has_auto_codec and spec.max_rel_rmse is not None and node.supports_isa(LoweringISA.APPLE_NAX):
@@ -1943,12 +1944,12 @@ def _certify_single_program(
             "verification_mode": "same_representation_autobisection",
             "refinement_ms": refinement_ms,
             "refinement": scores, "refinement_codec": "dyadic_q50_i128",
-            "requested_max_rel_rmse": spec.max_rel_rmse,
+            "requested_max_rel_rmse": spec.max_rel_rmse, "effective_max_rel_rmse": rmse_limit,
             "certified_rel_rmse_bound": bound,
-            "budget_satisfied": None if spec.max_rel_rmse is None else bound <= spec.max_rel_rmse,
+            "budget_satisfied": None if rmse_limit is None else bound <= rmse_limit,
         }
-        if spec.max_rel_rmse is not None:
-            extra_payload["max_rel_rmse"] = spec.max_rel_rmse
+        if rmse_limit is not None:
+            extra_payload["max_rel_rmse"] = rmse_limit
         if spec.outlier_channels:
             extra_payload["activation_outlier_energy_fraction"] = build_meta["activation_outlier_energy_fraction"]
             extra_payload["weight_outlier_energy_fraction"] = build_meta["weight_outlier_energy_fraction"]
@@ -2002,7 +2003,7 @@ def _certify_single_program(
             moments=zero_m,
             status="ERROR",
             error=f"{type(exc).__name__}: {exc}",
-            extra={"requested_max_rel_rmse": spec.max_rel_rmse, "solved_codec_label": ", ".join(solved_codec_labels.values()), "solved_codec_labels": solved_codec_labels},
+            extra={"requested_max_rel_rmse": spec.max_rel_rmse, "effective_max_rel_rmse": rmse_limit, "solved_codec_label": ", ".join(solved_codec_labels.values()), "solved_codec_labels": solved_codec_labels},
         )
 
 

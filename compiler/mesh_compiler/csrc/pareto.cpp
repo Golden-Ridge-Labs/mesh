@@ -1,88 +1,5 @@
-#include <algorithm>
-#include <cmath>
-#include <cstddef>
-#include <cstring>
-#ifdef __APPLE__
-#include <dispatch/dispatch.h>
-#include <sys/sysctl.h>
-#import <Metal/Metal.h>
-#endif
-
-namespace {
-using Index = std::size_t;
-
-template<class F>
-void parallel(Index n, F fn) {
-#ifdef __APPLE__
-    if (n > 1) {
-        dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &fn, [](void *p, size_t i) {
-            (*static_cast<F *>(p))(i);
-        });
-        return;
-    }
-#endif
-    for (Index i = 0; i < n; ++i) fn(i);
-}
-
-struct Frontier {
-    const double *costs;
-    Index dims;
-    double eps;
-    Index *order;
-    double *lower;
-    double *hot;
-    Index slots;
-
-    const double *row(Index i) const { return costs + dims * order[i]; }
-
-    void build(Index begin, Index end, Index axis, Index slot = 1) const {
-        const Index mid = begin + (end - begin) / 2;
-        std::nth_element(order + begin, order + mid, order + end, [&](Index a, Index b) {
-            return costs[a * dims + axis] < costs[b * dims + axis];
-        });
-        double *bound = lower + mid * dims;
-        std::copy_n(row(mid), dims, bound);
-        auto child = [&](Index side) {
-            const Index lo = side ? mid + 1 : begin, hi = side ? end : mid;
-            if (lo != hi) build(lo, hi, (axis + 1) % dims, slot * 2 + side);
-        };
-        if (end - begin > 4096) parallel(2, child);
-        else { child(0); child(1); }
-        auto merge = [&](Index lo, Index hi) {
-            if (lo == hi) return;
-            const double *other = lower + (lo + (hi - lo) / 2) * dims;
-            for (Index d = 0; d < dims; ++d) bound[d] = std::min(bound[d], other[d]);
-        };
-        merge(begin, mid);
-        merge(mid + 1, end);
-        if (slot <= slots) {
-            double *dst = hot + (slot - 1) * 2 * dims;
-            std::copy_n(bound, dims, dst);
-            std::copy_n(row(mid), dims, dst + dims);
-        }
-    }
-
-    bool dominates(const double *a, const double *b) const {
-        bool strict = false;
-        for (Index d = 0; d < dims; ++d) {
-            if (!(a[d] <= b[d] + eps)) return false;
-            strict |= a[d] < b[d] - eps;
-        }
-        return strict;
-    }
-
-    const double *witness(Index begin, Index end, const double *point, Index slot = 1) const {
-        if (begin == end) return nullptr;
-        const Index mid = begin + (end - begin) / 2;
-        const double *bounds = slot <= slots ? hot + (slot - 1) * 2 * dims : lower + mid * dims;
-        if (!dominates(bounds, point)) return nullptr;
-        const double *candidate = slot <= slots ? bounds + dims : row(mid);
-        if (dominates(candidate, point)) return candidate;
-        if (auto left = witness(begin, mid, point, 2 * slot)) return left;
-        return witness(mid + 1, end, point, 2 * slot + 1);
-    }
-};
-}
+#include "pareto.hpp"
+#include "binary_tiles.h"
 
 extern "C" Index mesh_l1() {
     Index smallest = 0;
@@ -163,6 +80,15 @@ extern "C" void mesh_limits(const double *costs, Index n, Index dims, Index coun
     });
 }
 
+static void *mesh_make_pipeline(id<MTLDevice> dev, NSString *src, NSString *name) {
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+    if (!lib) { NSLog(@"%@", err); return nullptr; }
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!p) NSLog(@"%@", err);
+    return (__bridge_retained void *)p;
+}
 extern "C" void *mesh_query_pipeline(void *device) {
     id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
     NSString *src = @R"(
@@ -209,12 +135,52 @@ kernel void query(device const ulong *cost [[buffer(0)]],
     if (lane < 4 && gid / 8 + lane < cfg[4]) part[gid / 8 + lane] = uchar(word >> (8 * lane));
 }
 )";
-    NSError *err = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
-    if (!lib) { NSLog(@"%@", err); return nullptr; }
-    id<MTLFunction> fn = [lib newFunctionWithName:@"query"];
-    id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (!p) NSLog(@"%@", err);
-    return (__bridge_retained void *)p;
+    return mesh_make_pipeline(dev, src, @"query");
+}
+extern "C" void *mesh_binary_pipeline(void *device, const char *source, const char *name) {
+    return mesh_make_pipeline((__bridge id<MTLDevice>)device, [NSString stringWithUTF8String:source], [NSString stringWithUTF8String:name]);
 }
 #endif
+
+
+extern "C" Index mesh_skyline(const double *rows, Index n, Index *out) {
+    thread_local std::vector<State> points;
+    points.clear();
+    for (Index i=0; i<n; ++i)
+        points.push_back({rows[3*i], rows[3*i+1], rows[3*i+2], 0, i});
+    Index count = 0;
+    skyline(points, [&](const State &s) {
+        for (auto p=&s; p<points.data()+n && p->b==s.b && p->k==s.k && p->r==s.r; ++p)
+            out[count++] = p->option;
+    });
+    std::sort(out,out+count);
+    return count;
+}
+
+extern "C" Index mesh_allocate(const double *rows, const Index *ends, Index layers,
+                               double bytes, double kl, Index *path) {
+    thread_local std::vector<State> current, next;
+    thread_local std::vector<std::pair<Index, Index>> trace;
+    current.assign(1, State{});
+    trace.clear();
+    for (Index i = 0, start = 0; i < layers; start = ends[i++]) {
+        next.clear();
+        for (const auto &s : current) for (Index j = start; j < ends[i]; ++j) {
+            const double *p = rows + 3*j;
+            if (s.b + p[0] <= bytes && s.k + p[1] <= kl)
+                next.push_back({s.b+p[0], s.k+p[1], s.r+p[2], s.parent, j-start});
+        }
+        if (next.empty()) return 0;
+        current.clear();
+        skyline(next, [&](State s) {
+            trace.emplace_back(s.parent, s.option);
+            s.parent = trace.size()-1;
+            current.push_back(s);
+        });
+    }
+    auto winner = std::min_element(current.begin(), current.end(), [](const State &a, const State &b) {
+        return std::tie(a.r,a.k,a.b) < std::tie(b.r,b.k,b.b);
+    });
+    for (Index j=winner->parent; layers; j=trace[j].first) path[--layers] = trace[j].second;
+    return 1;
+}

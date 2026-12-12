@@ -26,6 +26,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cache
+from fractions import Fraction
+from operator import index
 import math
 from typing import Any
 
@@ -279,6 +281,54 @@ def _round_integer_ratio(numerator, divisor):
     return quotient + ((twice > divisor) | ((twice == divisor) & (quotient % 2 != 0)))
 
 
+def _centered_digits(x, limit, affine):
+    den, offset = (len(x), sum(x)) if affine else (1, 0)
+    centered = [v*den-offset for v in x] if affine else x
+    peak = max(map(abs, centered))
+    digits = [_round_integer_ratio(v*limit, peak or 1) for v in centered]
+    return digits, peak, offset, den
+
+
+@dataclass(frozen=True)
+class LatticeImage:
+    """Channel-major coefficients with original = (coded + remainder) / denominator."""
+    coded: tuple[int, ...]
+    remainder: tuple[int, ...]
+    denominator: int
+    channels: int
+
+    @classmethod
+    def quantize(cls, lanes, layout):
+        x = tuple(map(index, lanes))
+        if len(x) != layout.channels*layout.block or layout.peak <= 0:
+            raise ValueError("Expected one complete representable Ozaki block")
+        q, peak, offset, den = _centered_digits(x, layout.peak, layout.affine)
+        d = den*layout.peak
+        coded = tuple(v*peak + offset*layout.peak for v in q)
+        return cls(coded, tuple(a*d-b for a,b in zip(x,coded)), d, layout.channels)
+
+    @property
+    def sse(self):
+        return Fraction(sum(r*r for r in self.remainder), self.denominator**2)
+
+    def contract(self, other):
+        """Bilinear dot in Z[X]/(X^C+1), with no conjugation or new rounding."""
+        c = self.channels
+        if c != other.channels or len(self.coded) != len(other.coded):
+            raise ValueError("Incompatible coefficient modules")
+        k = len(self.coded)//c
+        y, e = [0]*c, [0]*c
+        for i in range(c):
+            for j in range(c):
+                t, sign = (i+j)%c, 1 if i+j < c else -1
+                for h in range(k):
+                    a, u = self.coded[i*k+h], self.remainder[i*k+h]
+                    b, v = other.coded[j*k+h], other.remainder[j*k+h]
+                    y[t] += sign*a*b
+                    e[t] += sign*(a*v+u*b+u*v)
+        return LatticeImage(tuple(y), tuple(e), self.denominator*other.denominator, c)
+
+
 @cache
 def _metal_lattice():
     import torch
@@ -492,14 +542,8 @@ def pack_ozaki_blocks(
             pairs = [x.as_integer_ratio() for x in row.tolist()]
             denom = max(d for _, d in pairs)
             values = [n * (denom // d) for n, d in pairs]
-            offset = sum(values) if affine else 0
-            if affine:
-                values = [x * block - offset for x in values]
-                denom *= block
-            peak = max(map(abs, values))
-            divisor = peak or 1
-
-            q = [_round_integer_ratio(x * limit, divisor) for x in values]
+            q, peak, offset, den = _centered_digits(values, limit, affine)
+            denom *= den
             if emit_streams and narrow is None:
                 wide.append(q)
             elif emit_streams:

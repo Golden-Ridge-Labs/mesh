@@ -9,7 +9,7 @@ All ``CodecExpr`` constructors lower recursively into ONE pure-functional SSA
 
 from __future__ import annotations
 
-from .codec_types import BufferDtype, CombineKind, MicroOpKind, SparseValDtype, MicroAtom, Direction, ExecCodomain, ExecutionMode, GlobalScaleMode, Packing, ScaleEncoding, StratumKind, StreamRole
+from .codec_types import BUFFER_ABI, BufferDtype, CombineKind, MicroOpKind, SparseValDtype, MicroAtom, Direction, ExecCodomain, ExecutionMode, GlobalScaleMode, Packing, ScaleEncoding, StratumKind, StreamRole
 
 import math
 import struct
@@ -30,12 +30,10 @@ from .codec_algebra import (
     DiagonalGauge, KVCacheCodec, LogRangeCode, MixedRadixPack, OrthoKind, OrthoWrap, OzakiCrtCode, RecurrentCarryCodec, ResidualCode,
     OutputRowSupport, IntervalSupport, RadixSpec, ScaleFmt, SparseOutlierSplit, StreamLutCode, SubspaceSplitSum, effective_bpe,
 )
-from .ozaki_cyclotomic import ozaki_effective_block_size
 
 _MASK64 = (1 << 64) - 1
 _RAD_BASE_MASK64 = int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64
 _BITS_TO_PACKING: dict[int, Packing] = {1: Packing.PACKED_B1, 2: Packing.PACKED_B2, 3: Packing.PACKED_B3, 4: Packing.NIBBLE, 6: Packing.PACKED6_3W8L}
-_C_DTYPE: dict[str, str] = {"u8": "uint8_t", "i8": "int8_t", "u16": "uint16_t", "u32": "uint32_t", "f16": "uint16_t", "bf16": "uint16_t", "f32": "float"}
 
 # 1. Immutable Typed Micro-IR AST
 _RANS_M = 32
@@ -89,7 +87,7 @@ class DequantAtomOp:
     coset_buf: str | None = None; entropy_wrap: str | None = None; rans_words_buf: str | None = None
     rans_lut_buf: str | None = None; rans_state_buf: str | None = None; rans_count_buf: str | None = None; mealy_alpha_idx: int = 4
     group_dim: int = 1; mr_col_pack: int = 1; mr_base_w: int = 1; mr_radices: tuple[int, ...] = (); mr_unsigned_dense: bool = False
-    ozaki_moduli: tuple[int, ...] = (); ozaki_unsigned: bool = False; ozaki_phase_bits: int = 1; ozaki_is_complex: bool = False; ozaki_block_size: int = 64
+    ozaki: OzakiCrtCode | None = None
 
 @dataclass(frozen=True)
 class ScaleApplyOp:
@@ -125,7 +123,7 @@ class QuantEncodeOp:
     out: str; src: str; out_buf: str; scale_buf: str | None; atom_kind: MicroAtom; scale_fmt: ScaleEncoding
     bitwidth: int; packing: Packing; block_size: int = 64; row_scale_buf: str | None = None; global_scale_mode: GlobalScaleMode = GlobalScaleMode.NONE
     lut_entries: int = 16; bias: int = 0
-    ozaki_moduli: tuple[int, ...] = (); ozaki_mantissa_bits: int = 16; ozaki_unsigned: bool = False; ozaki_phase_bits: int = 1; ozaki_is_complex: bool = False
+    ozaki: OzakiCrtCode | None = None
     lane_offset: int = 0; stratum_width: int = 64; qmax_override: float = 0.0
     coset_buf: str | None = None; lattice_coset: str | None = None
     rans_states_buf: str | None = None; rans_counts_buf: str | None = None; rans_lut_buf: str | None = None
@@ -183,6 +181,11 @@ class CodecPageLayout:
     effective_bpe: float
     stream_specs: tuple[tuple[str, str, int, int, int], ...]  # (name, dtype, blk_bytes, page_byte_off, align_bytes)
     scale_offset: int = 0
+
+    def extent(self, lanes):
+        pages, tail = divmod((lanes+63)//64, self.blocks_per_page)
+        end = max(off + tail*stride for _,_,stride,off,_ in self.stream_specs) if tail else 0
+        return pages*self.page_bytes + end
 
     def stream_map(self) -> dict[str, tuple[str, int, int, int]]:
         return {nm: (dt, bb, off, al) for nm, dt, bb, off, al in self.stream_specs}
@@ -264,36 +267,17 @@ class _LowerBuilder:
 
     def _compact_stratum_specs(self, spec_list: list[BufferSpec], spec_start: int, op_start: int, lo: int, w_s: int) -> None:
         """Compact per-block BufferSpec byte counts and tag LoadBitsOp/ScaleApplyOp/QuantEncodeOp/OrthoTransformOp for a w_s-lane BlockSplitSum stratum."""
-        from .ozaki_cyclotomic import ozaki_effective_block_size
-        oz_scale_bb: dict[str, int] = {}
-        oz_data_bb: dict[str, int] = {}
-        load_buf_by_ssa = {op.out: op.buf_name for op in self.ops[op_start:] if isinstance(op, LoadBitsOp)}
-        rscale_by_src = {op.src: op.row_scale_buf for op in self.ops[op_start:] if isinstance(op, ScaleApplyOp) and op.row_scale_buf}
-        for idx in range(op_start, len(self.ops)):
-            op = self.ops[idx]
-            if isinstance(op, QuantEncodeOp) and op.atom_kind == MicroAtom.OZAKI_CRT_I8:
-                is_cplx = bool(op.ozaki_is_complex and int(op.ozaki_phase_bits) > 1)
-                active_cp = (1 << max(0, int(op.ozaki_phase_bits) - 1)) if is_cplx else 1
-                k_eff = max(1, (int(w_s) + active_cp - 1) // active_cp) if is_cplx else int(w_s)
-                eff_bk = ozaki_effective_block_size(k_eff, int(op.block_size))
-                n_oz_blks = max(1, k_eff // eff_bk)
-                n_planes = 3 if (bool(op.ozaki_unsigned) and not is_cplx) else 1
-                if op.scale_buf:
-                    oz_scale_bb[op.scale_buf] = 4 * n_planes * n_oz_blks
-                n_mod = len(op.ozaki_moduli) if op.ozaki_moduli else 3
-                oz_data_bb[op.out_buf] = k_eff * active_cp * n_mod
-            elif isinstance(op, DequantAtomOp) and op.atom_kind == MicroAtom.OZAKI_CRT_I8:
-                is_cplx = bool(op.ozaki_is_complex and int(op.ozaki_phase_bits) > 1)
-                active_cp = (1 << max(0, int(op.ozaki_phase_bits) - 1)) if is_cplx else 1
-                k_eff = max(1, (int(w_s) + active_cp - 1) // active_cp) if is_cplx else int(w_s)
-                eff_bk = ozaki_effective_block_size(k_eff, int(op.ozaki_block_size))
-                n_oz_blks = max(1, k_eff // eff_bk)
-                n_planes = 3 if (bool(op.ozaki_unsigned) and not is_cplx) else 1
-                if (rb_nm := rscale_by_src.get(op.out)) is not None:
-                    oz_scale_bb[rb_nm] = 4 * n_planes * n_oz_blks
-                if (db_nm := load_buf_by_ssa.get(op.src)) is not None:
-                    n_mod = len(op.ozaki_moduli) if op.ozaki_moduli else 3
-                    oz_data_bb[db_nm] = k_eff * active_cp * n_mod
+        oz_scale_bb, oz_data_bb = {}, {}
+        ops = self.ops[op_start:]
+        loads = {op.out: op.buf_name for op in ops if isinstance(op, LoadBitsOp)}
+        scales = {op.src: op.row_scale_buf for op in ops if isinstance(op, ScaleApplyOp)}
+        for op in ops:
+            if isinstance(op, (QuantEncodeOp, DequantAtomOp)) and op.ozaki is not None:
+                layout = op.ozaki.layout(w_s)
+                data, scale = ((op.out_buf, op.scale_buf) if isinstance(op, QuantEncodeOp)
+                               else (loads[op.src], scales[op.out]))
+                oz_scale_bb[scale] = 4*layout.scale_elements
+                oz_data_bb[data] = layout.payload_bytes
         for idx in range(spec_start, len(spec_list)):
             sp = spec_list[idx]
             if sp.is_scalar or sp.block_bytes <= 0:
@@ -440,25 +424,15 @@ class _LowerBuilder:
             ])
             return sv_lr
         if isinstance(expr, OzakiCrtCode):
-            from .ozaki_cyclotomic import ozaki_effective_block_size
             dn, rb, rv, dv, sv = f"{pfx}data", f"{pfx}rscale", self.next_ssa("oz_bits"), self.next_ssa("oz_deq"), self.next_ssa("oz_sc")
-            is_cplx = bool(expr.is_complex and int(expr.active_phase_channels) > 1)
-            active_cp = int(expr.active_phase_channels) if is_cplx else 1
-            k_tile = max(1, 64 // active_cp) if is_cplx else 64
-            eff_bk_tile = ozaki_effective_block_size(k_tile, int(expr.block_size))
-            n_oz_blks_tile = max(1, k_tile // eff_bk_tile)
-            n_sc_planes = 3 if (bool(expr.unsigned_intra_block) and not is_cplx) else 1
-            self.add_input(BufferSpec(dn, BufferDtype.I8, StreamRole.PAYLOAD, 64 * len(expr.moduli)))
-            self.add_input(BufferSpec(rb, BufferDtype.F32, StreamRole.ROW_SCALE, 4 * n_sc_planes * n_oz_blks_tile))
+            layout = expr.layout(64)
+            self.add_input(BufferSpec(dn, BufferDtype.I8, StreamRole.PAYLOAD, layout.payload_bytes))
+            self.add_input(BufferSpec(rb, BufferDtype.F32, StreamRole.ROW_SCALE, 4 * layout.scale_elements))
             self.ops.extend([
                 LoadBitsOp(rv, dn, 8, Packing.BYTE, 64, signed=True, stratum=pfx.rstrip("_")),
                 DequantAtomOp(
                     dv, rv, MicroAtom.OZAKI_CRT_I8, None, 0, 0, ExecCodomain.I8,
-                    ozaki_moduli=tuple(int(m) for m in expr.moduli),
-                    ozaki_unsigned=bool(expr.unsigned_intra_block and not is_cplx),
-                    ozaki_phase_bits=int(expr.phase_bits),
-                    ozaki_is_complex=is_cplx,
-                    ozaki_block_size=max(1, int(expr.block_size) or 64),
+                    ozaki=expr,
                 ),
                 ScaleApplyOp(sv, dv, None, ScaleEncoding.NONE, 64, rb, GlobalScaleMode.ROW_F32),
             ])
@@ -606,25 +580,13 @@ class _LowerBuilder:
             self.ops.append(QuantEncodeOp(qo_lr, src, ob_lr, sb_lr, MicroAtom.LOG_RANGE, ScaleEncoding.FP16_ZP, bw, pk_lr, max(1, int(expr.block_size) or 64)))
             return qo_lr
         if isinstance(expr, OzakiCrtCode):
-            from .ozaki_cyclotomic import ozaki_effective_block_size
             ob, rsb, qo = f"{pfx}data", f"{pfx}rscale", self.next_ssa("oz_enc")
-            is_cplx = bool(expr.is_complex and int(expr.active_phase_channels) > 1)
-            active_cp = int(expr.active_phase_channels) if is_cplx else 1
-            k_tile = max(1, 64 // active_cp) if is_cplx else 64
-            eff_bk_tile = ozaki_effective_block_size(k_tile, int(expr.block_size))
-            n_oz_blks_tile = max(1, k_tile // eff_bk_tile)
-            n_sc_planes = 3 if (bool(expr.unsigned_intra_block) and not is_cplx) else 1
-            # For 64 real input lanes: real has 64*len(moduli) residue bytes; complex with c_p=2^(p-1) has (64/c_p) complex elems * (len(moduli)*c_p) slices = 64*len(moduli) residue bytes.
-            res_bb = 64 * len(expr.moduli)
-            self.add_output(BufferSpec(ob, BufferDtype.I8, StreamRole.OUTPUT, res_bb, read_only=False))
-            self.add_output(BufferSpec(rsb, BufferDtype.F32, StreamRole.ROW_SCALE, 4 * n_sc_planes * n_oz_blks_tile, read_only=False))
+            layout = expr.layout(64)
+            self.add_output(BufferSpec(ob, BufferDtype.I8, StreamRole.OUTPUT, layout.payload_bytes, read_only=False))
+            self.add_output(BufferSpec(rsb, BufferDtype.F32, StreamRole.ROW_SCALE, 4 * layout.scale_elements, read_only=False))
             self.ops.append(QuantEncodeOp(
-                qo, src, ob, rsb, MicroAtom.OZAKI_CRT_I8, ScaleEncoding.ROW_F32, 8, Packing.BYTE, max(1, int(expr.block_size) or 64),
-                ozaki_moduli=tuple(int(m) for m in expr.moduli),
-                ozaki_mantissa_bits=int(expr.mantissa_bits),
-                ozaki_unsigned=bool(expr.unsigned_intra_block and not is_cplx),
-                ozaki_phase_bits=int(expr.phase_bits),
-                ozaki_is_complex=is_cplx,
+                qo, src, ob, rsb, MicroAtom.OZAKI_CRT_I8, ScaleEncoding.ROW_F32, 8, Packing.BYTE, layout.block,
+                ozaki=expr,
             ))
             return qo
         if isinstance(expr, MixedRadixPack):
@@ -871,8 +833,24 @@ def codec_page_layout(expr_or_micro: CodecExpr | CodecMicroProgram, page_bytes: 
     return CodecPageLayout(bpp, raw_blk_bytes, int(page_bytes), eff_bpe, tuple(out_specs), scale_offset)
 
 
+@dataclass(frozen=True)
+class CodecPage:
+    encoder: CodecMicroProgram
+    decoder: CodecMicroProgram
+    layout: CodecPageLayout
+
+    @classmethod
+    @lru_cache(maxsize=256)
+    def bind(cls, expr, *, skip_fwht, page_bytes=4096):
+        enc, dec = (lower_codec_expr(expr, direction=d, skip_fwht=skip_fwht, wire_page_mode=True)
+                    for d in (Direction.ENCODE, Direction.DECODE))
+        return cls(enc, dec, codec_page_layout(enc, page_bytes))
+
+    def program(self, direction):
+        return self.encoder if direction == Direction.ENCODE else self.decoder
+
+
 # 3. Backend Visitor A: Apple AIR64 LLVM SSA (f32 + i8 unified, encode + decode + coherent)
-_SPEC_LLVM_TY: dict[str, str] = {"u8": "i8", "i8": "i8", "u16": "i16", "bf16": "bfloat", "f16": "half", "u32": "i32", "i32": "i32", "f32": "float"}
 
 
 def _air_f32_hex(val: float) -> str:
@@ -1083,7 +1061,7 @@ class AirSsaBackend:
 
     def begin(self, prog: CodecMicroProgram, p: str, out: list[str]) -> dict[str, tuple[str, str]]:
         if self.codomain == ExecCodomain.I8 and prog.direction != Direction.DECODE: raise ValueError("emit_codec_air_ssa_i8 requires direction='decode'")
-        self._spec_ty = {sp.name: _SPEC_LLVM_TY.get(sp.dtype, "i8") for sp in (*prog.inputs, *prog.outputs)}
+        self._spec_ty = {sp.name: BUFFER_ABI[sp.dtype].llvm for sp in (*prog.inputs, *prog.outputs)}
         lv = self.lane_var
         out.extend([
             f"  ; CodecMicroProgram ({prog.direction}, codomain={self.codomain}, bpe={prog.effective_bpe:.3f}, kernel={prog.metal4_kernel or 'generic'})",
@@ -2236,25 +2214,19 @@ class AirSsaBackend:
         is_compact = 0 < w_s < 64
         hi_s = lo_s + w_s
         if ak == MicroAtom.OZAKI_CRT_I8:
-            from .ozaki_cyclotomic import build_ozaki_modulus_plans, ozaki_effective_block_size, ozaki_safe_mantissa_qmax
-            moduli = op.ozaki_moduli or (251, 241, 239)
-            w_eff = w_s if is_compact else 64
-            is_cplx = bool(op.ozaki_is_complex and int(op.ozaki_phase_bits) > 1)
-            active_cp = (1 << max(0, int(op.ozaki_phase_bits) - 1)) if is_cplx else 1
-            k_eff = max(1, (w_eff + active_cp - 1) // active_cp) if is_cplx else w_eff
-            eff_bk = ozaki_effective_block_size(k_eff, int(op.block_size))
-            n_oz_blks = max(1, k_eff // eff_bk)
-            m_prod, mod_plans = build_ozaki_modulus_plans(moduli, phase_bits=max(1, int(op.ozaki_phase_bits)), active_channels=active_cp, k_dim=eff_bk)
-            sqrt_m = math.sqrt(float(m_prod))
-            q_max = float(ozaki_safe_mantissa_qmax(m_prod, eff_bk, int(op.ozaki_mantissa_bits), active_channels=active_cp))
+            layout = op.ozaki.layout(w_s)
+            active_cp, k_eff, eff_bk = layout.channels, layout.width, layout.block
+            is_cplx, is_unsigned = active_cp > 1, layout.affine
+            n_oz_blks = k_eff // eff_bk
+            m_prod, mod_plans = layout.modulus_plans
+            sqrt_m, q_max = math.sqrt(m_prod), float(layout.peak)
             hqm, hmqm, hinv_qm, hsqrtm = _air_f32_hex(q_max), _air_f32_hex(-q_max), _air_f32_hex(1.0 / q_max), _air_f32_hex(sqrt_m)
-            is_unsigned = bool(op.ozaki_unsigned and not is_cplx)
             hinv_bk = _air_f32_hex(1.0 / float(max(1, eff_bk)))
             cur_qi0, cur_qi1, cur_rec0, cur_rec1 = "0", "0", "0.000000e+00", "0.000000e+00"
             rsce_list: list[str] = []
             mid_list: list[str] = []
             sumc_list: list[str] = []
-            real_stride = eff_bk * active_cp if is_cplx else eff_bk
+            real_stride = eff_bk * active_cp
             for bi in range(n_oz_blks):
                 qb = f"{q}_b{bi}"
                 b_lo = lo_s + bi * real_stride
@@ -2933,7 +2905,7 @@ class CudaBackend:
 
     @staticmethod
     def _param(s: BufferSpec) -> str:
-        return f"uint32_t {s.name}" if s.is_scalar else f"{'const ' if s.read_only else ''}{_C_DTYPE[s.dtype]}* __restrict__ {s.name}"
+        return f"uint32_t {s.name}" if s.is_scalar else f"{'const ' if s.read_only else ''}{BUFFER_ABI[s.dtype].cuda}* __restrict__ {s.name}"
 
     @staticmethod
     def _shfl(v: str, m: int) -> str:
@@ -3347,20 +3319,14 @@ class CudaBackend:
             else:
                 out.append(_c_store_nib(f"{q}_c0", f"{q}_c1"))
         elif ak == MicroAtom.OZAKI_CRT_I8:
-            from .ozaki_cyclotomic import build_ozaki_modulus_plans, ozaki_effective_block_size, ozaki_safe_mantissa_qmax
-            moduli = op.ozaki_moduli or (251, 241, 239)
-            w_eff = w_s if is_compact else 64
-            is_cplx = bool(op.ozaki_is_complex and int(op.ozaki_phase_bits) > 1)
-            active_cp = (1 << max(0, int(op.ozaki_phase_bits) - 1)) if is_cplx else 1
-            k_eff = max(1, (w_eff + active_cp - 1) // active_cp) if is_cplx else w_eff
-            eff_bk = ozaki_effective_block_size(k_eff, int(op.block_size))
-            n_oz_blks = max(1, k_eff // eff_bk)
-            m_prod, mod_plans = build_ozaki_modulus_plans(moduli, phase_bits=max(1, int(op.ozaki_phase_bits)), active_channels=active_cp, k_dim=eff_bk)
-            sqrt_m = math.sqrt(float(m_prod))
-            q_max = float(ozaki_safe_mantissa_qmax(m_prod, eff_bk, int(op.ozaki_mantissa_bits), active_channels=active_cp))
-            is_unsigned = bool(op.ozaki_unsigned and not is_cplx)
+            layout = op.ozaki.layout(w_s)
+            active_cp, k_eff, eff_bk = layout.channels, layout.width, layout.block
+            is_cplx, is_unsigned = active_cp > 1, layout.affine
+            n_oz_blks = k_eff // eff_bk
+            m_prod, mod_plans = layout.modulus_plans
+            sqrt_m, q_max = math.sqrt(m_prod), float(layout.peak)
             inv_bk = 1.0 / float(max(1, eff_bk))
-            real_stride = eff_bk * active_cp if is_cplx else eff_bk
+            real_stride = eff_bk * active_cp
             out.append(f"    int32_t {q}_qi0 = 0, {q}_qi1 = 0; float {va} = 0.0f, {vb} = 0.0f;")
             for bi in range(n_oz_blks):
                 b_lo = lo_s + bi * real_stride
@@ -3714,6 +3680,34 @@ class CudaBackend:
 
 
 # 5. Public Emitters
+def _emit_codec_page_stream_ptrs(stream_specs: tuple[tuple[str, str, int, int, int], ...], page_i8: str, b_var: str, pfx: str) -> tuple[str, dict[str, str], dict[str, str]]:
+    p, ptrs, bmap, bty = f"%{pfx}", [f"  %{pfx}_b64 = zext i32 {b_var} to i64"], {}, {}
+    for nm, _dt, bb, off, _al in stream_specs:
+        ptrs.append(f"  {p}_mo_{nm} = mul nuw i64 {p}_b64, {bb}\n  {p}_bo_{nm} = add nuw i64 {p}_mo_{nm}, {off}\n  {p}_sp_{nm} = getelementptr inbounds i8, i8 addrspace(1)* {page_i8}, i64 {p}_bo_{nm}")
+        bmap[nm], bty[nm] = f"{p}_sp_{nm}", "i8"
+    return "\n".join(ptrs) + "\n", bmap, bty
+
+
+def emit_codec_page_air(page: CodecPage, direction: Direction, page_i8: str, b_var: str, pfx: str, *,
+                        in_pair=None, lane_var="%lane", coherent: bool) -> str:
+    lay, prog = page.layout, page.program(direction)
+    ptr_ir, bmap, bty = _emit_codec_page_stream_ptrs(lay.stream_specs, page_i8, b_var, pfx)
+    return ptr_ir + emit_codec_air_ssa(prog, pfx, coherent=coherent, lane_var=lane_var, in_pair=in_pair or ("", ""), buf_map=bmap, buf_types=bty)
+
+
+
+def emit_codec_block_air(page, direction, base, block, prefix, *, in_pair=None):
+    lay = page.layout
+    p = "%" + prefix
+    address = f"""  {p}_page = udiv i32 {block}, {lay.blocks_per_page}
+  {p}_slot = urem i32 {block}, {lay.blocks_per_page}
+  {p}_page64 = zext i32 {p}_page to i64
+  {p}_offset = mul nuw i64 {p}_page64, {lay.page_bytes}
+  {p}_base = getelementptr inbounds i8, i8 addrspace(1)* {base}, i64 {p}_offset
+"""
+    return address + emit_codec_page_air(page, direction, p+"_base", p+"_slot", prefix, coherent=False, in_pair=in_pair)
+
+
 def emit_codec_air_ssa(
     prog: CodecMicroProgram,
     prefix: str = "c",
@@ -3743,7 +3737,7 @@ def emit_codec_air_ssa(
 
 _I8_DECODABLE_ATOMS = frozenset({
     MicroAtom.INT8, MicroAtom.INT6, MicroAtom.INT4, MicroAtom.LUT_I8, MicroAtom.LUT16, MicroAtom.NVFP4,
-    MicroAtom.LATTICE_E8_I8, MicroAtom.LATTICE_D4_I8, MicroAtom.MEALY_RANS_I8, MicroAtom.RANS_I8, MicroAtom.MIXED_RADIX_I8, MicroAtom.OZAKI_CRT_I8, MicroAtom.ZERO,
+    MicroAtom.LATTICE_E8_I8, MicroAtom.LATTICE_D4_I8, MicroAtom.MEALY_RANS_I8, MicroAtom.RANS_I8, MicroAtom.OZAKI_CRT_I8, MicroAtom.ZERO,
 })
 
 
@@ -4174,8 +4168,7 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
             kind = StratumKind.MR
         elif oz_s is not None:
             kind = StratumKind.OZAKI
-            k_eff = (kl + oz_s.active_phase_channels - 1) // oz_s.active_phase_channels
-            scale_block_k = ozaki_effective_block_size(k_eff, oz_s.block_size) if kl else oz_s.block_size
+            scale_block_k = oz_s.layout(kl).block if kl else oz_s.block_size
         elif isinstance(sc_u, CodecAtom) and sc_u.kind == AtomKind.FP16:
             kind, cds, direct_atoms = StratumKind.FP16, (ExecCodomain.F16,), (ExecCodomain.F16,)
         elif isinstance(sc_u, CodecAtom) and sc_u.kind in (AtomKind.INT4, AtomKind.INT2) and sc_u.scale_fmt is not None:
@@ -4215,7 +4208,8 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
     def _flatten(k0: int, kl: int, ex: CodecExpr, s_nm: str, pfx: str, stage: int, gain_s: str, perms: tuple[TransducerPermutation, ...] = ()) -> None:
         nonlocal is_had_top, final_gain_path
         unw_e = ex.unwrap_transforms()
-        if any(b.is_hadamard for b in unw_e.ortho_bases):
+        had = any(b.is_hadamard for b in unw_e.ortho_bases)
+        if had:
             is_had_top = True
         ex_u = _unwrap(ex)
         if isinstance(ex_u, BlockSplitSum):
@@ -4238,16 +4232,16 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
                 spfx = f"{pfx}s{si}_" if len(active) > 1 or ks_res is not None else pfx
                 _flatten(k0 + sk0, skl, sc, f"{s_nm}:{sn}" if s_nm else sn, spfx, stage, gain_s, perms)
             return
-        if isinstance(ex_u, StreamLutCode) and ex_u.native_i8_lookup and ex_u.stages > 1 and ex is ex_u:
+        if isinstance(ex_u, StreamLutCode) and ex_u.native_i8_lookup and ex_u.stages > 1:
             first = len(strata_list)
             for i in range(ex_u.stages):
                 part = _build_stratum(k0, kl, replace(ex_u, stages=1), f"{s_nm}:rvq{i}", f"{pfx}s{i}_",
                                       stage+i, gain_s, perms)
-                strata_list.append(replace(part, shared_activation=first if i else None))
+                strata_list.append(replace(part, is_hadamard=had, shared_activation=first if i else None))
             return
-        if isinstance(ex_u, SparseOutlierSplit) and ex is ex_u and ex_u.native_i8_bulk:
+        if isinstance(ex_u, SparseOutlierSplit) and ex_u.native_i8_bulk:
             part = _build_stratum(k0, kl, ex_u.bulk, s_nm, f"{pfx}bulk_", stage, gain_s, perms)
-            strata_list.append(replace(part, sparse_count=ex_u.k_outliers, sparse_path=pfx))
+            strata_list.append(replace(part, is_hadamard=had or part.is_hadamard, sparse_count=ex_u.k_outliers, sparse_path=pfx))
             return
         if isinstance(ex_u, ResidualCode) and ex_u.is_bilinear_i8:
             sub_gain = f"{pfx}mmse_gain" if ex_u.mmse_gauge else gain_s
@@ -4476,10 +4470,8 @@ def describe_transducer_footprint(
             c_regs = (bm * bn + threads - 1) // threads
             d_regs = (bm * bn + 2 * threads - 1) // (2 * threads)
             if oz is not None:
-                from .ozaki_cyclotomic import ozaki_effective_block_size
-                oz_cp = max(1, int(oz.active_phase_channels))
-                oz_ke = (k // oz_cp) if (oz_cp > 1 and (k % oz_cp) == 0) else k
-                oz_nb = max(1, oz_ke // ozaki_effective_block_size(oz_ke, int(oz.block_size)))
+                layout = oz.layout(k)
+                oz_cp, oz_nb = layout.channels, layout.width // layout.block
                 acc_mult = (3 if oz_nb > 1 else 2) if (len(oz.moduli) <= 4 and oz_cp == 1) else (1 + (2 if oz_nb > 1 else 1) * oz_cp + oz_cp)
                 if oz_nb > 1:
                     sram_b += (3 if (oz.unsigned_intra_block and oz_cp == 1) else 1) * (bm + bn) * 4
@@ -4528,11 +4520,10 @@ def emit_codec_cuda(prog: CodecMicroProgram, fn_name: str, *, row_var: str | Non
     return CodecMicroEmitter(CudaBackend(ExecCodomain.F32, row_var=row_var)).emit(prog, fn_name)
 
 
-def _emit_codec_page_cuda(expr: CodecExpr, fn_name: str, *, direction: Direction, page_bytes: int = 4096, skip_fwht: bool = True) -> str:
+def emit_page_cuda(page: CodecPage, fn_name: str, direction: Direction) -> str:
     is_enc = direction == Direction.ENCODE
-    enc_prog = lower_codec_expr(expr, direction=Direction.ENCODE, skip_fwht=skip_fwht, wire_page_mode=True)
-    prog = enc_prog if is_enc else lower_codec_expr(expr, direction=Direction.DECODE, skip_fwht=skip_fwht, wire_page_mode=True)
-    smap, inner_fn = codec_page_layout(enc_prog, page_bytes=page_bytes).stream_map(), f"{fn_name}_core"
+    prog = page.program(direction)
+    smap, inner_fn = page.layout.stream_map(), f"{fn_name}_core"
     core_src = CodecMicroEmitter(CudaBackend(ExecCodomain.F32)).emit(prog, inner_fn)
     ptr_lines: list[str] = []
     extra_params: list[str] = []
@@ -4543,11 +4534,11 @@ def _emit_codec_page_cuda(expr: CodecExpr, fn_name: str, *, direction: Direction
             if sp.is_scalar:
                 call_args.append("0u")
             else:
-                cty = _C_DTYPE[sp.dtype]
+                cty = BUFFER_ABI[sp.dtype].cuda
                 extra_params.append(f"const {cty}* __restrict__ p_{sp.name}")
                 call_args.append(f"p_{sp.name}")
         for sp in prog.outputs:
-            dt, bb, off, _ = smap[sp.name]; cty = _C_DTYPE[dt]
+            dt, bb, off, _ = smap[sp.name]; cty = BUFFER_ABI[dt].cuda
             ptr_lines.append(f"    {cty}* p_{sp.name} = reinterpret_cast<{cty}*>(page_base + {off}u + blk_idx * {bb}u);")
             call_args.append(f"p_{sp.name}")
     else:
@@ -4555,11 +4546,11 @@ def _emit_codec_page_cuda(expr: CodecExpr, fn_name: str, *, direction: Direction
             if sp.is_scalar:
                 call_args.append("0u")
             elif sp.name in smap:
-                dt, bb, off, _ = smap[sp.name]; cty = _C_DTYPE[dt]
+                dt, bb, off, _ = smap[sp.name]; cty = BUFFER_ABI[dt].cuda
                 ptr_lines.append(f"    const {cty}* p_{sp.name} = reinterpret_cast<const {cty}*>(page_base + {off}u + blk_idx * {bb}u);")
                 call_args.append(f"p_{sp.name}")
             else:
-                cty = _C_DTYPE[sp.dtype]
+                cty = BUFFER_ABI[sp.dtype].cuda
                 extra_params.append(f"const {cty}* __restrict__ p_{sp.name}")
                 call_args.append(f"p_{sp.name}")
     base_sig = "float in_a, float in_b, uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane" if is_enc else "const uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane, float& out_a, float& out_b"
@@ -4569,11 +4560,11 @@ def _emit_codec_page_cuda(expr: CodecExpr, fn_name: str, *, direction: Direction
 
 
 def emit_codec_page_pack_cuda(expr: CodecExpr, fn_name: str, *, page_bytes: int = 4096, skip_fwht: bool = True) -> str:
-    return _emit_codec_page_cuda(expr, fn_name, direction=Direction.ENCODE, page_bytes=page_bytes, skip_fwht=skip_fwht)
+    return emit_page_cuda(CodecPage.bind(expr, skip_fwht=skip_fwht, page_bytes=page_bytes), fn_name, Direction.ENCODE)
 
 
 def emit_codec_page_unpack_cuda(expr: CodecExpr, fn_name: str, *, page_bytes: int = 4096, skip_fwht: bool = True) -> str:
-    return _emit_codec_page_cuda(expr, fn_name, direction=Direction.DECODE, page_bytes=page_bytes, skip_fwht=skip_fwht)
+    return emit_page_cuda(CodecPage.bind(expr, skip_fwht=skip_fwht, page_bytes=page_bytes), fn_name, Direction.DECODE)
 
 
 def pack_waterfilling_breakpoint_table(table: Any) -> bytes:

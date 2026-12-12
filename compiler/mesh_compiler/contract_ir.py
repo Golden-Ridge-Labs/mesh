@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from .operation_types import ActivationKind, DebiasScheme
 
-from .codec_types import ExecCodomain
+from .codec_types import BufferDtype, ExecCodomain
+from .abi_schema import AtomId, ATOM_SPEC_BY_NAME, MG_DTYPE_BF16, MG_DTYPE_F16, MG_DTYPE_F32
 
 from dataclasses import dataclass, field, replace as _dc_replace
 from enum import IntEnum
@@ -25,6 +26,56 @@ class TensorAtom(IntEnum):
     FP32 = 6
     ZERO = 7
     STREAM_LUT_I8 = 8
+
+
+@dataclass(frozen=True)
+class AtomStorage:
+    codomain: ExecCodomain
+    buffer: BufferDtype
+    bits: int
+    mg_dtype: int | None = None
+
+
+ATOM_STORAGE = {
+    TensorAtom.BF16: AtomStorage(ExecCodomain.BF16, BufferDtype.BF16, 16, MG_DTYPE_BF16),
+    TensorAtom.FP16: AtomStorage(ExecCodomain.F16, BufferDtype.F16, 16, MG_DTYPE_F16),
+    TensorAtom.FP32: AtomStorage(ExecCodomain.F32, BufferDtype.F32, 32, MG_DTYPE_F32),
+    TensorAtom.INT8_SYM: AtomStorage(ExecCodomain.I8, BufferDtype.I8, 8),
+    TensorAtom.INT4_SYM: AtomStorage(ExecCodomain.I4, BufferDtype.U8, 4),
+    TensorAtom.NVFP4_E2M1: AtomStorage(ExecCodomain.FP4, BufferDtype.U8, 4),
+    TensorAtom.FP8_E4M3: AtomStorage(ExecCodomain.FP8, BufferDtype.FP8, 8),
+    TensorAtom.STREAM_LUT_I8: AtomStorage(ExecCodomain.I8, BufferDtype.I8, 8),
+    TensorAtom.ZERO: AtomStorage(ExecCodomain.ZERO, BufferDtype.U8, 0),
+}
+DENSE_ATOM = {s.mg_dtype: a for a, s in ATOM_STORAGE.items() if s.mg_dtype is not None}
+CODOMAIN_TO_ATOM = {s.codomain: a for a, s in ATOM_STORAGE.items() if a != TensorAtom.STREAM_LUT_I8}
+CODOMAIN_TO_ATOM[ExecCodomain.I6] = TensorAtom.INT8_SYM
+_CODEC_CARRIER = {
+    AtomId.FP16: TensorAtom.FP16, AtomId.BF16: TensorAtom.BF16, AtomId.FP32: TensorAtom.FP32,
+    AtomId.INT2_SYM: TensorAtom.INT8_SYM, AtomId.INT6_SYM: TensorAtom.INT8_SYM,
+    AtomId.INT8_SYM: TensorAtom.INT8_SYM, AtomId.INT4_SYM: TensorAtom.INT4_SYM,
+    AtomId.INT4_ASYM_ZP: TensorAtom.INT4_SYM, AtomId.FP4_E2M1: TensorAtom.NVFP4_E2M1,
+    AtomId.LUT4_16: TensorAtom.INT4_SYM, AtomId.RVQ_27B: TensorAtom.INT4_SYM,
+    AtomId.FP8_E4M3: TensorAtom.FP8_E4M3, AtomId.ZERO: TensorAtom.ZERO,
+    AtomId.STREAM_LUT_I8: TensorAtom.STREAM_LUT_I8,
+}
+
+
+def codec_carrier(leaf) -> tuple[TensorAtom, int]:
+    """Execution carrier and scale group of a physical leaf. The codec owns the payload."""
+    from .codec_algebra import CodecAtom, INT8_SCALE_LAYOUTS, MixedRadixPack, OzakiCrtCode, StreamLutCode
+
+    if isinstance(leaf, CodecAtom):
+        spec = ATOM_SPEC_BY_NAME[leaf.kind.value]
+        group = spec.scale_group if leaf.scale_fmt is None else INT8_SCALE_LAYOUTS[leaf.scale_fmt][0]
+        return _CODEC_CARRIER[spec.atom_id], group
+    if isinstance(leaf, StreamLutCode):
+        if leaf.codebook_codomain == ExecCodomain.I8:
+            return TensorAtom.STREAM_LUT_I8, ATOM_SPEC_BY_NAME["stream_lut_i8"].scale_group
+        return CODOMAIN_TO_ATOM[leaf.codebook_codomain], 0
+    if isinstance(leaf, (MixedRadixPack, OzakiCrtCode)):
+        return TensorAtom.INT8_SYM, -1
+    raise TypeError(f"No tensor carrier for {leaf!r}")
 
 
 _MMA_FLAVOR_TABLE: dict[tuple[TensorAtom, TensorAtom], str] = {
@@ -146,41 +197,10 @@ class MixedTensorDomain:
     @classmethod
     def from_codec_expr(cls, expr: Any, k_total: int) -> MixedTensorDomain:
         """Project any ``CodecExpr`` losslessly into ``MixedTensorDomain``."""
-        from .abi_schema import ATOM_SPEC_BY_NAME
-        from .codec_algebra import (
-            INT8_SCALE_LAYOUTS, AtomKind, BlockSplitSum, CodecAtom, SparseOutlierSplit,
-            StreamLutCode, resolve_k_axis_block_split_strata, unwrap_codec_transforms,
-        )
-
-        kind_to_ta = {
-            AtomKind.FP16: TensorAtom.FP16, AtomKind.INT2: TensorAtom.INT8_SYM,
-            AtomKind.BF16: TensorAtom.BF16, AtomKind.FP8_E4M3: TensorAtom.FP8_E4M3,
-            AtomKind.INT8: TensorAtom.INT8_SYM, AtomKind.INT4: TensorAtom.INT4_SYM,
-            AtomKind.INT4_ASYM: TensorAtom.INT4_SYM, AtomKind.FP4_E2M1: TensorAtom.NVFP4_E2M1,
-            AtomKind.FP32: TensorAtom.FP32, AtomKind.ZERO: TensorAtom.ZERO,
-            AtomKind.STREAM_LUT_I8: TensorAtom.STREAM_LUT_I8,
-        }
+        from .codec_algebra import BlockSplitSum, primary_codec_leaf, resolve_k_axis_block_split_strata
 
         def _unwrap(e: Any) -> tuple[TensorAtom, int, str]:
-            basis, cur = "id", e
-            while True:
-                unwrapped = unwrap_codec_transforms(cur)
-                if any(b.is_hadamard for b in unwrapped.ortho_bases):
-                    basis = "fwht64"
-                cur = unwrapped.core
-                if isinstance(cur, SparseOutlierSplit):
-                    cur = cur.bulk
-                else:
-                    break
-            if isinstance(cur, StreamLutCode):
-                return TensorAtom.STREAM_LUT_I8, ATOM_SPEC_BY_NAME["stream_lut_i8"].scale_group, basis
-            if isinstance(cur, CodecAtom) and cur.kind in kind_to_ta:
-                if cur.scale_fmt is not None:
-                    sg = INT8_SCALE_LAYOUTS[cur.scale_fmt][0]
-                else:
-                    sg = ATOM_SPEC_BY_NAME[cur.kind.value].scale_group
-                return kind_to_ta[cur.kind], sg, basis
-            return TensorAtom.STREAM_LUT_I8, -1, basis
+            return (*codec_carrier(primary_codec_leaf(e)), "fwht64" if e.has_hadamard_basis else "id")
 
         if isinstance(expr, BlockSplitSum):
             specs, col = [], 0

@@ -363,9 +363,7 @@ class FabricCodecCostModel:
     temperature: float = 0.7
     kl_penalty_weight: float = 100.0
     default_bw_gbs: float | None = None
-    default_alpha_us: float | None = None
     default_dram_bw_gbs: float | None = None
-    default_launch_us: float | None = None
     default_world_size: int = 2
     node_arch: NodeArch | None = None
     transport_profile: TransportProfile | None = None
@@ -374,16 +372,16 @@ class FabricCodecCostModel:
     def _resolve_effective_node(self, fab_arches: Sequence[NodeArch] = ()) -> NodeArch | None:
         if self.node_arch is not None:
             return self.node_arch
-        return min(fab_arches, key=lambda a: float(a.total_dram_bw_gbs) * float(a.mem_bw_efficiency)) if fab_arches else None
+        return min(fab_arches, key=lambda a: float(a.total_dram_bw_gbs)) if fab_arches else None
 
     def _resolve_node_dram_and_launch(self, fab_arches: Sequence[NodeArch] = ()) -> tuple[float, float]:
         if self.node_arch is not None:
-            return (max(1.0, float(self.node_arch.total_dram_bw_gbs) * float(self.node_arch.mem_bw_efficiency)), float(self.node_arch.launch_alpha_us))
+            return (max(1.0, float(self.node_arch.total_dram_bw_gbs)), float(self.node_arch.launch_alpha_us))
         if fab_arches:
-            return (max(1.0, min(float(a.total_dram_bw_gbs) * float(a.mem_bw_efficiency) for a in fab_arches)), max(float(a.launch_alpha_us) for a in fab_arches))
-        if self.default_dram_bw_gbs is not None and self.default_launch_us is not None:
-            return (max(1.0, float(self.default_dram_bw_gbs)), float(self.default_launch_us))
-        raise ValueError("FabricCodecCostModel requires explicit node_arch, fabric with node_arches, or (default_dram_bw_gbs, default_launch_us)")
+            return (max(1.0, min(float(a.total_dram_bw_gbs) for a in fab_arches)), max(float(a.launch_alpha_us) for a in fab_arches))
+        if self.default_dram_bw_gbs is not None:
+            return (max(1.0, float(self.default_dram_bw_gbs)), 0.0)
+        raise ValueError("FabricCodecCostModel requires explicit node_arch, fabric with node_arches, or default_dram_bw_gbs")
 
     def _fabric_link_stats(self, fab: Any) -> tuple[float, float, int]:
         env = extract_fabric_link_envelope(
@@ -391,7 +389,6 @@ class FabricCodecCostModel:
             transport_profile=self.transport_profile,
             default_world_size=self.default_world_size,
             fallback_bw_gbs=self.default_bw_gbs,
-            fallback_alpha_us=self.default_alpha_us,
             context="FabricCodecCostModel",
         )
         return (env.bw_gbs, env.latency_us, env.world_size)
@@ -406,7 +403,6 @@ class FabricCodecCostModel:
             default_world_size=self.default_world_size,
             link_bw_hint_gbs=self.default_bw_gbs,
             fallback_bw_gbs=self.default_bw_gbs,
-            fallback_alpha_us=self.default_alpha_us,
             context="FabricCodecCostModel",
         )
         if isinstance(self.fabric, ClusterGraph):
@@ -1885,9 +1881,7 @@ def canonicalize_graph_via_egraph(
     eg_final.saturate_weak_bisim(max_iters=4)
     eff_cm = cost_model
     if eff_cm is None and (node is not None or fabric is not None or transport_profile is not None or dma_caps is not None):
-        def_bw = max(1.0, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency)) if (node is not None and fabric is None and transport_profile is None) else None
-        def_alpha = float(node.launch_alpha_us) if (node is not None and fabric is None and transport_profile is None) else None
-        eff_cm = FabricCodecCostModel(fabric=fabric, node_arch=node, transport_profile=transport_profile, dma_caps=dma_caps, default_bw_gbs=def_bw, default_alpha_us=def_alpha)
+        eff_cm = FabricCodecCostModel(fabric=fabric, node_arch=node, transport_profile=transport_profile, dma_caps=dma_caps)
     all_consumed = {nm for nd in nodes for nm in (getattr(nd, "inputs", ()) or ()) if nm is not None}
     root_vals = [nm for nd in nodes for nm in (getattr(nd, "outputs", ()) or ()) if nm is not None and nm not in all_consumed]
     extracted_roots: list[tuple[str, str, float]] = []

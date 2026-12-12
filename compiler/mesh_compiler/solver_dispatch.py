@@ -30,6 +30,7 @@ from .graph_lowering_dp import SolvedTileGraph, SolvedTileOp
 from .hardware_model import NodeArch
 from .solver_ledger import EMPTY_SOLVER_LEDGER, SolverLedger, require_solver_ledger
 from .tile_monoid_ir import (
+    NAX_DIRECT_ATOMS,
     CanonicalEpiloguePlan, ContractNode, LoweringISA, MapCoordNode, ParetoTilePlan, TileMonoidProgram,
     pass_elaborate_multi_stratum_domains,
     pass_select_pareto_tile_plans, pass_split_reduction_axis,
@@ -91,7 +92,6 @@ class LoweredDispatchArtifact:
 
 
 EmitterFn = Callable[[TileMonoidProgram, ParetoTilePlan, NodeArch], LoweredDispatchArtifact]
-_NAX_ATOM_STR = {TensorAtom.BF16: "bf16", TensorAtom.INT8_SYM: "i8", TensorAtom.INT4_SYM: "i4"}
 
 _COPROCESSOR_TABLE: dict[LoweringISA, tuple[str, str, str, dict[str, tuple[str, str, str]]]] = {
     LoweringISA.APPLE_ANE: ("apple_ane", "libmesh-as4-ane.dylib", "create_symbol", {"i4": ("mesh_as4_ane_create_w4a8", "mesh_as4_ane_exec_w8a8", "w4a8"), "i8": ("mesh_as4_ane_create_w8a8", "mesh_as4_ane_exec_w8a8", "w8a8"), "bf16": ("mesh_as4_ane_create_fp16", "mesh_as4_ane_exec_fp16", "fp16")}),
@@ -153,9 +153,9 @@ def _require_air_cap(node: NodeArch) -> Any:
     return air_capability_for_node(node)
 
 def _nax_atom(atom: TensorAtom) -> str:
-    if atom not in _NAX_ATOM_STR:
+    if atom not in NAX_DIRECT_ATOMS:
         raise ValueError(f"Unsupported TensorAtom for NAX lowering: {atom!r}")
-    return _NAX_ATOM_STR[atom]
+    return NAX_DIRECT_ATOMS[atom]
 
 def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
     """Single parametric Apple NAX ``C0_COMM`` contraction emitter (direct, mixed-stratum, codec, MR, codebook)."""
