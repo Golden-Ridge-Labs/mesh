@@ -157,17 +157,38 @@ def activation_grid_columns(spec: CodecTransducerSpec, simd_width: int) -> int:
     return sum(_stage_groups(st, simd_width) for st in _encoding_stages(spec))
 
 
-def row_simdgroups(spec, cu):
+def row_activation_layout(spec, cu) -> tuple[int, int | None]:
+    """Return row SIMD groups and retained values per lane, or None for independent blocks."""
     stages = tuple(_encoding_stages(spec))
     if len(stages) != 1:
-        return 1
+        return 1, None
     st = stages[0]
     if (st.stratum_kind not in (StratumKind.DIRECT_I8, StratumKind.FP16)
             or not st.scale_fmt or st.residual_of is not None or st.activation_radix_spec
             or _stage_groups(st, cu.warp_size) != 1):
-        return 1
-    return min(cu.warp_size, cu.warp_schedulers, cu.max_threads_per_tg // cu.warp_size,
-               cu.max_warps_per_cu, (st.k_len + cu.warp_size - 1) // cu.warp_size)
+        return 1, None
+    limit = min(cu.warp_size, cu.warp_schedulers, cu.max_threads_per_tg // cu.warp_size,
+                cu.max_warps_per_cu, (st.k_len + cu.warp_size - 1) // cu.warp_size)
+    # Source, data and scale pointers plus row and lane indices. At the
+    # reduction peak each retained value has a column and an absolute value.
+    fixed = (3 * 8 + 2 * 4 + cu.reg_word_bytes - 1) // cu.reg_word_bytes
+    for groups in range(limit, 0, -1):
+        partial_bytes = groups * 4 if groups > 1 else 0
+        values = _lane_block_values(st, groups * cu.warp_size)
+        retained = fixed + (values * 3 * 4 + cu.reg_word_bytes - 1) // cu.reg_word_bytes
+        if values and cu.resident_tgs(groups, retained, partial_bytes):
+            return groups, values
+        # Streaming keeps one input vector, the loop index and running max.
+        lanes = 4 if groups > 1 and st.k_len % 4 == 0 else 1
+        streaming = fixed + ((lanes + 2) * 4 + cu.reg_word_bytes - 1) // cu.reg_word_bytes
+        if cu.resident_tgs(groups, streaming, partial_bytes):
+            return groups, 0
+    from .codec_algebra import NoFeasiblePlanError
+    raise NoFeasiblePlanError(f"No resident activation row group on {cu.reg_file_words} register words and {cu.max_warps_per_cu} warps")
+
+
+def row_simdgroups(spec, cu):
+    return row_activation_layout(spec, cu)[0]
 
 
 def _lane_block_values(st: TransducerStratum, simd_width: int) -> int:
@@ -185,12 +206,12 @@ def activation_encode_work(
     Arithmetic counts one reciprocal/divide, round, clamp or conversion per scalar
     instruction. Row reductions count their binary combines.
     """
-    groups = row_simdgroups(spec, cu)
+    groups, cache_values = row_activation_layout(spec, cu)
     reads = perm_reads = ops = 0
     for st in _encoding_stages(spec):
         k = st.k_len
         cached = _lane_block_values(st, cu.warp_size * groups)
-        if groups > 1 and cached > cu.max_regs_per_thread // 4:
+        if cache_values is not None and cached > cache_values:
             cached = 0
         rs = st.activation_radix_spec
         pack = rs.row_pack if rs else 1
@@ -263,7 +284,7 @@ def emit_activation_seam(
     coherent_in_va: bool = False,
     subgroups: int = 1,
     row_groups: int = 1,
-    cache_values: int = 0,
+    cache_values: int | None = None,
     cacheline_bytes: int = 0,
     source_layout: tuple[int, int, int] | None = None,
 ) -> tuple[AirKernelSpec, str]:
@@ -443,7 +464,7 @@ def emit_activation_seam(
                     return em.linear_offset_i64([(row, k), (start, 1), (i, 1)])
 
                 per_lane = _lane_block_values(st, width)
-                if row_groups > 1 and per_lane > cache_values:
+                if cache_values is not None and per_lane > cache_values:
                     per_lane = 0
                 vector = row_groups > 1 and contiguous and not st.permutations and not st.k_start and k % 4 == 0
                 pairs = st.stratum_kind == StratumKind.FP16 and per_lane and per_lane % 2 == 0

@@ -2381,10 +2381,12 @@ def _weight_codec_candidates_for_node(
     return tuple(weights), tuple(activations)
 
 
-def _select_allocation(dp_state, backptrs, topo, ir_graph, domains):
+def _select_allocation(dp_state, backptrs, topo, ir_graph, domains, *, rate_capped=False):
     """Select a terminal witness once, then bind the priced tiles along its path."""
     def objective(key):
         elapsed, work = dp_state[key][:2]
+        if rate_capped and len(topo) > 1:
+            return elapsed, work, key[-1].rel_rmse_bound, key[-2]
         return (elapsed, key[-2], work) if len(topo) == 1 else (elapsed, work, key[-2])
 
     cur_k = min(dp_state, key=objective)
@@ -2659,10 +2661,9 @@ def solve_graph_lowering_plan(
                                                                  hessian_trace=curvature[sp.idx])
                                 limit = min(max_rmse_u**2, error_budget.max_total_kl / kl_scale)
                                 if mse not in row_supports:
-                                    row_supports[mse] = joint_moments.row_support_within(mse, limit)
-                                support, compact_mse = row_supports[mse]
-                                if support is not None:
-                                    variants.append((dc_replace(choice, output_row_support=support), compact_mse))
+                                    row_supports[mse] = tuple(joint_moments.output_row_support_frontier(mse, limit))
+                                variants = ((dc_replace(choice, output_row_support=support), error)
+                                            for support, error in row_supports[mse])
                             for variant, mse in variants:
                                 kl = calibrate_kl_from_mse(mse, temperature=error_budget.temperature,
                                                            hessian_trace=curvature[sp.idx])
@@ -2978,7 +2979,7 @@ def solve_graph_lowering_plan(
             raise NoFeasiblePlanError(f"Minimum certified weight size {minimum} bits exceeds {limit} bits under {error_budget}")
         dp_state = {key: cost for key, cost in dp_state.items() if key[-2] <= limit}
     ch_idx, ep_idx, policies, allocated_error, seam_savings = _select_allocation(
-        dp_state, backptrs, topo, ir_graph, domains,
+        dp_state, backptrs, topo, ir_graph, domains, rate_capped=bool(weight_caps),
     )
     seams, tot_seam, elim_b, elim_us, c_ep, c_ent, c_ext = [], 0.0, 0, 0.0, set(), set(), set()
     for e in edges:

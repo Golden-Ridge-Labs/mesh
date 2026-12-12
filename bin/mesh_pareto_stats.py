@@ -67,9 +67,10 @@ def scheduled_work(solved, node):
     """Account for encoded streams and issued MMA work on the selected schedule."""
     from mesh_compiler.hardware_model import isa_engine_id
     from mesh_compiler.tile_monoid_ir import LoweringISA
-    from mesh_compiler.scheduled_tile_ir import physical_mma_macs, sm120_physical_mma_macs
+    from mesh_compiler.scheduled_tile_ir import physical_mma_macs, schedule_plan
     physical_seconds = 0.0
     physical_macs = 0
+    sm120_sram = {}
     engine_peaks = {}
     active_rows = {}
     encoded_bytes = encoded_elems = 0
@@ -99,7 +100,9 @@ def scheduled_work(solved, node):
         elif op.lowering_isa in (LoweringISA.APPLE_ANE, LoweringISA.APPLE_SME2):
             macs = prog.batch * prog.m * prog.n * prog.k
         elif op.lowering_isa == LoweringISA.SM120_TC:
-            macs = sm120_physical_mma_macs(codec, node, prog, op.plan)
+            schedule = schedule_plan(codec, node, prog, op.plan, is_sm120=True)
+            sm120_sram[op.op_id] = schedule.sram_bytes
+            macs = prog.batch * schedule.physical_mma_macs()
         else:
             physical_seconds = math.nan
             continue
@@ -107,6 +110,7 @@ def scheduled_work(solved, node):
         physical_seconds += 2 * macs / (engine_peak * 1e12)
     return {
         "encoded_act_bpe": 8 * encoded_bytes / max(1, encoded_elems),
+        "sm120_sram_bytes": sm120_sram,
         "active_output_rows": active_rows, "selected_engine_peaks": engine_peaks,
         "physical_macs": physical_macs if math.isfinite(physical_seconds) else None,
         "physical_seconds": physical_seconds if math.isfinite(physical_seconds) else None,

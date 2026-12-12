@@ -923,6 +923,7 @@ class TensorMoments:
         default=None, repr=False, compare=False,
     )
 
+    cancelling_zero_runs: Callable[[], tuple[tuple[int, int], ...]] | None = field(default=None, repr=False, compare=False)
     contraction_certificate_floor: Callable | None = field(default=None, repr=False, compare=False)
     plan_contraction_splits: Callable[[Iterable[tuple[BlockStratum, ...]]], None] | None = field(
         default=None, repr=False, compare=False,
@@ -933,20 +934,20 @@ class TensorMoments:
 
     row_omission_bounds: tuple[float, ...] = field(default=(), repr=False, compare=False)
 
-    def row_support_within(self, mse: float, limit: float) -> tuple[OutputRowSupport | None, float]:
-        # Errors on distinct output rows are orthogonal. Retaining the full
-        # codec error also charges the original error on every omitted row.
-        omitted = set()
-        for cost, i in sorted((cost, i) for i, cost in enumerate(self.row_omission_bounds)):
-            total = math.nextafter(mse + cost, math.inf) if cost else mse
-            if total > limit:
-                break
-            omitted.add(i)
-            mse = total
+    def output_row_support_frontier(self, mse: float, limit: float) -> Iterable[tuple[OutputRowSupport | None, float]]:
+        """Keep the dense interface and the least-error support at each smaller size."""
+        yield None, mse
         n = len(self.row_omission_bounds)
-        if not omitted or len(omitted) == n:
-            return None, mse
-        return OutputRowSupport(n, tuple(i for i in range(n) if i not in omitted)), mse
+        ordered = sorted(range(n), key=self.row_omission_bounds.__getitem__)
+        omitted = set()
+        for rank, row in enumerate(ordered, 1):
+            cost = self.row_omission_bounds[row]
+            mse = math.nextafter(mse + cost, math.inf) if cost else mse
+            if mse > limit or rank == n:
+                break
+            omitted.add(row)
+            if self.row_omission_bounds[ordered[rank]]:
+                yield OutputRowSupport(n, tuple(i for i in range(n) if i not in omitted)), mse
 
     contraction_source_bytes: int = 2
     contraction_strata: tuple[CodecExpr, ...] = ()
@@ -3399,6 +3400,14 @@ def _solve_nax_contraction_frontier(
         return time
 
     def aligned_runs():
+        if tm.cancelling_zero_runs and ATOM_ZERO in strata:
+            zero = strata.index(ATOM_ZERO)
+            for i, j in tm.cancelling_zero_runs():
+                if norm(zero, 0, i * block) is None or norm(zero, j * block, k - j * block) is None:
+                    continue
+                for ci in active:
+                    if ci != zero and i * block % alignments[ci] == j * block % alignments[ci] == 0:
+                        runs_set.add(((zero, i), (ci, j - i), (zero, math.ceil(k / block) - j)))
         yield from (runs for runs in sorted(runs_set) if len(runs) > 2)
         nb = math.ceil(k / block)
         for cut in range(1, nb):

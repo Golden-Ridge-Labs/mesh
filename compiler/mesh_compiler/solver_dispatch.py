@@ -447,7 +447,7 @@ def _emit_apple_simt(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
     metadata = dict(prog.metadata)
     if (transducer := metadata.get("nax_activation_transducer")) is not None:
         from .air_emitter import AirModuleBuilder, compile_air_metallib
-        from .nax_activation import activation_grid_columns, emit_activation_seam, row_simdgroups
+        from .nax_activation import activation_grid_columns, emit_activation_seam, row_activation_layout
         builder = AirModuleBuilder(cap)
         name = f"air_tm_seam_strata_{prog.name}"
         source_dtype = metadata["nax_activation_source_dtype"]
@@ -455,13 +455,13 @@ def _emit_apple_simt(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
         columns = activation_grid_columns(transducer, cu.warp_size)
         subgroups = min(columns, cu.max_threads_per_tg // cu.warp_size,
                         (cu.max_warps_per_cu + cu.max_resident_tgs_per_cu - 1) // cu.max_resident_tgs_per_cu)
-        row_groups = row_simdgroups(transducer, cu)
+        row_groups, cache_values = row_activation_layout(transducer, cu)
         subgroups = max(subgroups, row_groups)
         if (producer := metadata.get("nax_activation_producer")) is not None:
             from .tile_air_lowering import emit_pointwise_nax_activation
             seam, ir = emit_pointwise_nax_activation(
                 name, transducer, prog.m, producer, source_dtype, metadata["nax_activation_input_dtypes"],
-                row_groups=row_groups, cache_values=cu.max_regs_per_thread // 4,
+                row_groups=row_groups, cache_values=cache_values,
                 simd_width=cu.warp_size, subgroups=subgroups, cacheline_bytes=cu.cacheline_bytes, source_layout=metadata.get("nax_activation_source_layout"),
             )
         else:
@@ -469,7 +469,7 @@ def _emit_apple_simt(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
             seam, ir = emit_activation_seam(
                 name + ("_cohva" if coherent_in_va else ""), transducer, prog.m, simd_width=cu.warp_size, subgroups=subgroups, cacheline_bytes=cu.cacheline_bytes,
                 source_args=(("buf_r", source_dtype, "X"),), coherent_in_va=coherent_in_va,
-                row_groups=row_groups, cache_values=cu.max_regs_per_thread // 4,
+                row_groups=row_groups, cache_values=cache_values,
                 source_layout=metadata.get("nax_activation_source_layout"),
             )
         seam = builder._register(seam, ir)

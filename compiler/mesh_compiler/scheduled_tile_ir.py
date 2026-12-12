@@ -7,7 +7,7 @@ from math import ceil
 from typing import TYPE_CHECKING
 
 from .codec_types import ExecCodomain, StratumKind
-from .codec_algebra import INT8_SCALE_LAYOUTS, RadixSpec, StreamLutCode
+from .codec_algebra import INT8_SCALE_LAYOUTS, MixedRadixPack, RadixSpec, StreamLutCode
 from .hardware_model import HwOperand
 
 if TYPE_CHECKING:
@@ -257,11 +257,61 @@ def unpack_operations(bits, rows, k, residual, lut):
     return rows * (words * (2 + 5 + 1 + lanes - 1 + 3 + 4 * decode) + tail * (6 + decode))
 
 
+def sm120_stage_bytes(bm: int, bn: int, bk: int, operand: ExecCodomain,
+                      raw_bytes_per_block: int = 0) -> tuple[int, int, int]:
+    """Return bytes for a pipelined stage, shared decode tile and scale words."""
+    width = {ExecCodomain.FP4: 4, ExecCodomain.FP8: 8, ExecCodomain.I8: 8}.get(operand, 16)
+    row = bk * width // 8
+    payload = raw_bytes_per_block * (bk // 64)
+    words = (bm + bn) * (bk // (64 if width == 4 else 32)) if operand in (ExecCodomain.FP4, ExecCodomain.FP8) else 0
+    scales = ((words + 3) // 4) * 16
+    return bm * row + bn * (payload or row) + scales, bn * row if payload else 0, scales
+
+
+def sm120_sparse_tail_v4(bm: int, bn: int, count: int) -> tuple[int, int, int]:
+    entries = bn * count
+    return bm * 8, (entries + 15) // 16, (4 * entries + 15) // 16
+
+
+@dataclass(frozen=True)
+class SM120Staging:
+    strata: tuple[tuple[int, int], ...]  # (BK, bytes per stage)
+    pipeline_bytes: int
+    scratch_bytes: int
+    tail_bytes: int
+
+    def sram_bytes(self, lut_bytes: int = 0) -> int:
+        return max(self.pipeline_bytes + self.scratch_bytes + lut_bytes, self.tail_bytes)
+
+
+def sm120_staging(spec: CodecTransducerSpec, bm: int, bn: int, bk: int,
+                  stages: int, ec: ExecCodomain | None) -> SM120Staging:
+    from .codec_micro_ir import sm120_raw_payload, sm120_stratum_mma
+
+    strata = []
+    multi = len(spec.strata) > 1
+    peak_stage = scratch = tail = 0
+    for st in spec.strata:
+        nv = (sm120_stratum_mma(st) == ExecCodomain.FP4) if multi else (st.is_pure_nvfp4 or st.sparse_nvfp4 is not None)
+        mx = not multi and (st.is_pure_fp8 or ec == ExecCodomain.FP8)
+        operand = ExecCodomain.FP4 if nv else (ExecCodomain.FP8 if mx else ExecCodomain.BF16)
+        depth = (bk if nv and bk in (64, 128) else 64) if multi else bk
+        direct = nv or (st.is_pure_bf16 if multi else (st.is_pure_fp8 or spec.is_direct_bf16 or spec.is_direct_f32))
+        packed = isinstance(st.codec, MixedRadixPack) and st.codec.col_pack > 1 and not multi
+        payload = None if direct or packed else sm120_raw_payload(st.micro)
+        stage, decoded, _ = sm120_stage_bytes(bm, bn, depth, operand, payload.block_bytes if payload else 0)
+        strata.append((depth, stage))
+        peak_stage, scratch = max(peak_stage, stage), max(scratch, decoded)
+        if nv and st.sparse_nvfp4 is not None:
+            tail = sum(sm120_sparse_tail_v4(bm, bn, st.sparse_nvfp4[0])) * 16
+    return SM120Staging(tuple(strata), peak_stage * stages, scratch, tail)
+
+
 def schedule_stratum_contraction(
     ts: CodecTransducerSpec, *, m: int, n: int, bm: int, bn: int, sram_bytes: int,
     mma_k: int, is_sm120: bool = False, split_k: int = 1, mma_m: int = 1, mma_n: int = 1,
     node: NodeArch | None = None, bk: int | None = None, codomain: ExecCodomain | None = None,
-    stages: int = 1,
+    stages: int = 1, lut_bytes: int = 0,
 ) -> ScheduledTileProgram:
     """Project staging capacity onto K, then batch scales in the remaining space.
 
@@ -272,6 +322,8 @@ def schedule_stratum_contraction(
 
     active = ts.output_row_support.n_active if ts.output_row_support else n
     packed = next((p.radix_spec for p in ts.products if p.radix_spec), None) if is_sm120 else None
+    staging = (sm120_staging(ts, bm, bn, bk or mma_k, stages, codomain)
+               if is_sm120 and not packed and not ts.ozaki_spec and ts.products else None)
     grid_rows, grid_cols = (packed.row_pack, packed.col_pack) if packed else (1, 1)
     gm, gn = ceil(m / (bm * grid_rows)), ceil(active / (bn * grid_cols))
     _, exchanges = stratum_accumulator_layout(ts)
@@ -289,6 +341,8 @@ def schedule_stratum_contraction(
         am, an, ak = (mm.tile_m, mm.tile_n, mm.tile_k) if mm else (mma_m, mma_n, mma_k)
         k = a.k_len
         block = (bk or ak) if is_sm120 else a.scale_block_k or w.scale_block_k or k
+        if staging:
+            block, stage_bytes = staging.strata[term.w_stratum]
         if packed and not rad:
             # Auxiliary tensors traverse every packed cell on split zero.
             block = node.primary_cu.mma_for(HwOperand.I8).tile_k if node and operand == HwOperand.BF16 else ak
@@ -308,10 +362,13 @@ def schedule_stratum_contraction(
         ua, uw = ab < 8, wb < 8 and not device_i4
         if fused:
             ua = uw = ts.strata[ts.products[1].w_stratum].residual_bits < 8
-        stage = _stage(block, ak, sram_bytes, 4 * bm * bn * exchange, scales, blocks,
-                       bm if ua and not is_sm120 else 0, bn if uw and not is_sm120 else 0)
-        if is_sm120 and rad:
+        if staging:
+            stage = KChunkStage(block, 0, 0, 1, 0, stages * stage_bytes)
+        elif is_sm120 and rad:
             stage = KChunkStage(block, 0, 0, 1, 0, stages * (bm + bn) * block)
+        else:
+            stage = _stage(block, ak, sram_bytes, 4 * bm * bn * exchange, scales, blocks,
+                           bm if ua and not is_sm120 else 0, bn if uw and not is_sm120 else 0)
         chunk = stage.chunk_k
         windows, chunks, issues = segment_counts(k, block, step, chunk, ak)
         subdivisions = 1
@@ -382,17 +439,22 @@ def schedule_stratum_contraction(
         seen_a.add(ax)
         seen_w.add(wx)
     return ScheduledTileProgram(m, n, bm, bn, gm, gn, split_k, sram_bytes,
-                                max((p.stage.sram_bytes for p in products), default=0), tuple(products), active)
+                                staging.sram_bytes(lut_bytes) if staging else max((p.stage.sram_bytes for p in products), default=0),
+                                tuple(products), active)
+
+
+def schedule_plan(codec, node, prog, plan, *, is_sm120=False):
+    from .codec_micro_ir import lower_codec_to_transducer
+    ts = lower_codec_to_transducer(codec, prog.k, node)
+    return schedule_stratum_contraction(
+        ts, m=prog.m, n=prog.n, bm=plan.bm, bn=plan.bn, mma_k=plan.bk,
+        sram_bytes=plan.sram_bytes, node=node, bk=plan.bk, codomain=plan.exec_codomain,
+        split_k=plan.split_factor, stages=plan.stages, is_sm120=is_sm120,
+        lut_bytes=plan.lut_sram_bytes if is_sm120 else 0)
 
 
 def physical_mma_macs(codec, node, prog, plan, *, is_sm120=False):
-    from .codec_micro_ir import lower_codec_to_transducer
-    ts = lower_codec_to_transducer(codec, prog.k, node)
-    schedule = schedule_stratum_contraction(
-        ts, m=prog.m, n=prog.n, bm=plan.bm, bn=plan.bn, mma_k=plan.bk,
-        sram_bytes=plan.sram_bytes, node=node, bk=plan.bk, codomain=plan.exec_codomain,
-        split_k=plan.split_factor, stages=plan.stages, is_sm120=is_sm120)
-    return prog.batch * schedule.physical_mma_macs()
+    return prog.batch * schedule_plan(codec, node, prog, plan, is_sm120=is_sm120).physical_mma_macs()
 
 
 def sm120_physical_mma_macs(codec, node, prog, plan):

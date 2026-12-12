@@ -33,6 +33,8 @@
 - [ ] **T4 (Independent `gpt-6.3-astra` Review #11 & `[X]` Sign-Offs):**
   - Fresh read-only independent `gpt-6.3-astra` review (`author != reviewer`) reproducing the Review #10 counterexamples, SM120 carry-window MMA count, multi-op coupling frontier, `ScheduledTileProgram` single-source accounting, and live M5 Ultra silicon results, promoting `T1`–`T3` and Checklist 13 `Z1`–`Z4` to `[X]`.
 
+- [ ] **T6 (Independent Review #11, session `01a26c2d` on `03746077d`)** Unify mixed SM120 staging (B1), admit cancelling K runs (B2), preserve compact N supports (B3) and size row activation against register residency (B4).
+
 ## Local implementation evidence, 2026-12-12
 
 - T1 `4513bea23018f1be4bb7a9bc7930025569c2de8f`. Ten missing or invalid telemetry cases failed loudly. The K=64 cancellation case had unresolved signal and zero certified points. The (1, 2) radix frontier retained 29 witnesses for all 90 distinct pairs across 4,547 configurations. The unconstrained single op chose INT8 row, the 5 bpe cap chose INT4 BK128, and the two-op budget chose INT8 BK128 then INT8 row.

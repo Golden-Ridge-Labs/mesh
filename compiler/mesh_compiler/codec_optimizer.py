@@ -2490,6 +2490,14 @@ def measure_nax_contraction_moments(
     deferred = tuple((codec, measurement_snapshot(lambda c=equivalent[codec]: self_gram(c, False)[0])) for codec in pool)
     planned, coverage = {}, {}
 
+    def cancelling_zero_runs():
+        # The zero codec's error Gram is the measured signal Gram. Its
+        # rectangle sum includes every prefix/suffix cross term exactly once.
+        self_gram(ca.ATOM_ZERO, not identity)
+        table = tables[ca.ATOM_ZERO, ca.ATOM_ZERO]
+        return tuple((i, j) for i in range(1, nb - 1) for j in range(i + 1, nb)
+                     if rectangle(table, 0, i, j, nb) < 0)
+
     def plan_splits(splits):
         planned.clear()
         for split in splits:
@@ -2606,6 +2614,7 @@ def measure_nax_contraction_moments(
         contraction_uniform_interval=measurement_snapshot(lambda c: norm_interval(c, 0, k, self_gram(equivalent[c], False)[0], ordered=False)),
         contraction_strata=strata, contraction_blocks=measurement_snapshot(block_mse),
         measure_contraction_split=measurement_snapshot(measure_split),
+        cancelling_zero_runs=measurement_snapshot(cancelling_zero_runs),
         contraction_certificate_floor=measurement_snapshot(certificate_floor),
         plan_contraction_splits=measurement_snapshot(plan_splits), deferred_contraction_mse=deferred,
     )
