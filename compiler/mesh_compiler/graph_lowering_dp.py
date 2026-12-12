@@ -1309,6 +1309,8 @@ def _infer_specs_for_graph(ir_graph: MeshIRGraph) -> list[_NodeSpec]:
 
 
 def _solve_program_and_plan(prog: TileMonoidProgram, node: NodeArch, *, engine_id: str | None = None, exec_codomain: ExecCodomain | None = None) -> tuple[TileMonoidProgram, ParetoTilePlan]:
+    if engine_id is None:
+        engine_id = isa_engine_id(_seam_convert_isa(node))
     solved = pass_select_pareto_tile_plans(pass_elaborate_multi_stratum_domains(prog, node), node, engine_id=engine_id, exec_codomain=exec_codomain)
     if solved.selected_plan is None:
         raise RuntimeError(f"pass_select_pareto_tile_plans returned no plan for {prog.name!r} (engine={engine_id!r}, codomain={exec_codomain!r}) on {node.sku_id!r}")
@@ -1923,6 +1925,10 @@ def _node_legal_input_states(spec: _NodeSpec, legal: list[PhysicalEdgeRepr], nod
     if spec.w_is_zero: return [pinned_in] if (pinned_in is not None and pinned_in in legal) else legal
     op, kind = spec.op, spec.op_kind
     if isinstance(op, IndexMapOp):
+        # The affine pullback binds one scalar address per coordinate. Side streams
+        # need their own pullbacks before a coded representation can cross it.
+        if spec.index_pullback is not None:
+            legal = [s for s in legal if s.is_index or (len(s.streams) == 1 and (s.is_f32 or s.is_bf16))]
         if spec.index_map_preserves_last_axis:
             if pinned_in is not None and pinned_in in legal and not pinned_in.is_rope:
                 return [pinned_in]

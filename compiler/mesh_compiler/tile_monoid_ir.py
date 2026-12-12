@@ -1697,6 +1697,17 @@ def _evaluate_candidate_plan(
         eff_bw, l_us = max(1.0, node.total_dram_bw_gbs), node.control_us(es_off.dispatch_cycles)
     else: eff_bw, l_us = max(1.0, derive_active_die_bw(node, total_tgs)[0] * mem_occ_eff), node.launch_alpha_us
     t_mem = (tot_b / (eff_bw * 1e9)) * 1e6
+    if is_ane:
+        # mesh_as4_ane_exec_* serializes IOSurface pack, evaluate and unpack.
+        # Each NEON 8x8 transpose has three shuffle stages plus a load and store.
+        pack_workers = 4 if prog.k // 8 >= 8 else 1
+        unpack_workers = 4 if prog.m // 8 >= 4 else 1
+        for cols, workers, src_bytes in ((prog.k, pack_workers, ab_eff), (prog.n, unpack_workers, 2.0)):
+            cells = prog.batch * prog.m * cols
+            vector_ops = ((cells + 7) // 8) * (2 + 3)
+            copy_us = cells * (src_bytes + 2.0) / (eff_bw * 1e3)
+            issue_us = vector_ops / (workers * pdie.cpu_clock_ghz * 1e3)
+            l_us += max(copy_us, issue_us)
     t_tg_setup_us = 0.0 if is_offload else ((float(total_tgs) / max(1.0, float(node.total_cus))) * float(cu.barrier_latency_cycles) / (max(0.5, float(cu.clock_ghz)) * 1e3))
     t_l2_ov = (min(t_comp, t_dep_us) / max(1.0, float(cu.warp_schedulers))) if ((not pdie.l2_compute_overlap) and is_mma_exec and has_c and not is_2c and not is_offload) else 0.0
     if sp > 1:
@@ -2065,6 +2076,9 @@ def nax_activation_seam_cost_us(
     return (node.launch_alpha_us if include_launch else 0.0) + max(dram_us, l2_us, compute_us)
 
 
+NAX_DIRECT_ATOMS = {TensorAtom.BF16: "bf16", TensorAtom.INT8_SYM: "i8", TensorAtom.INT4_SYM: "i4"}
+
+
 def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: ExecCodomain | None, add: _AddPlanFn) -> None:
     if prog.is_two_contract_stream:
         _, dv, _, mma_2c_ok = _isa_2c_context(prog, node)
@@ -2099,6 +2113,8 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
             for bn in bns:
                 for nsg in groups:
                     add(bm, bn, bk, 1, nsg, False, 1, ExecutionMode.PER_STRATUM_NAX, LoweringISA.APPLE_NAX, cd=cd)
+        return
+    if (tspec.is_direct_bf16 or tspec.is_direct_f32) and any(t.primary_atom not in NAX_DIRECT_ATOMS for t in prog.inputs[:2]):
         return
     is_sp_moe = prog.indirect_domain is not None and str(prog.indirect_domain.mode) == "grouped_moe"
     ref_mma = cu.mma_for(HwOperand.BF16) or cu.mma_units[0]
