@@ -1019,23 +1019,37 @@ def _fnv1a_32(text: str) -> int:
     return max(1, h)
 
 
+def _media_bps(media: str) -> int | None:
+    speed = re.search(r"\b(\d+(?:\.\d+)?)\s*([kmgt]?)(?:base|b(?:it)?/s)", media, re.I)
+    if not speed:
+        return None
+    unit = speed[2].lower() or ("m" if "base" in media.lower() else "")
+    value = int(float(speed[1]) * 1000 ** " kmgt".index(unit))
+    return value or None
+
+
 def _probe_apple_node_live(ssh_host: str, host_id: str, *, probe_tb_ip: bool) -> dict[str, Any]:
     cmd_script = (
         "echo MODEL:$(sysctl -n hw.model 2>/dev/null || echo unknown); "
         "echo STAT:$(~/mesh/rdma/.build/mesh-stat 2>/dev/null || ~/mesh/rdma/mesh-stat 2>/dev/null || echo '{}'); "
     )
     if probe_tb_ip:
-        cmd_script += (
-            "for i in en1 en2 en3 en4 en5 en6 en7 en8; do "
-            "out=$(ifconfig \"$i\" 2>/dev/null) || continue; "
-            "echo \"$out\" | grep -q 'status: active' || continue; "
-            "mtu=$(echo \"$out\" | awk '/mtu/{print $NF; exit}'); "
-            "ll=$(echo \"$out\" | awk '/inet6 fe80::/{print $2; exit}' | cut -d% -f1); "
-            "[ -n \"$ll\" ] || continue; "
-            "echo \"IFACE:$i:$mtu:$ll\"; "
-            "ping6 -c 5 -i 0.03 \"ff02::1%$i\" 2>/dev/null | grep 'bytes from' | head -n 20 | sed \"s/^/PING:$i:/\"; "
-            "done"
-        )
+        cmd_script += r"""
+        echo "TB:$(system_profiler SPThunderboltDataType -json 2>/dev/null | tr -d '\n')"
+        networksetup -listallhardwareports | awk '
+            /^Hardware Port:/ {port=substr($0,16)}
+            /^Device:/ && port ~ /^(Thunderbolt|.*Ethernet)/ {print $2,port}
+        ' | while read -r i port; do
+            out=$(ifconfig "$i" 2>/dev/null) || continue
+            echo "$out" | grep -q 'status: active' || continue
+            mtu=$(echo "$out" | awk '/mtu/{print $NF; exit}')
+            ll=$(echo "$out" | awk '/inet6 fe80::/{print $2; exit}' | cut -d% -f1)
+            [ -n "$ll" ] || continue
+            media=$(echo "$out" | awk '/media:/{print; exit}')
+            echo "IFACE:$i:$mtu:$port:$media:$ll"
+            ping6 -c 5 -i 0.03 "ff02::1%$i" 2>/dev/null | grep 'bytes from' | sed "s/^/PING:$i:/"
+        done
+        """
     res = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", ssh_host, cmd_script],
         capture_output=True, text=True, check=False, timeout=18,
@@ -1043,6 +1057,7 @@ def _probe_apple_node_live(ssh_host: str, host_id: str, *, probe_tb_ip: bool) ->
     out: dict[str, Any] = {"host_id": host_id, "ssh_host": ssh_host, "ok": res.returncode == 0, "model": "", "stat": None, "ifaces": [], "pings": []}
     if res.returncode != 0:
         return out
+    ports: dict[str, int | None] = {}
     for ln in res.stdout.splitlines():
         if ln.startswith("MODEL:"):
             out["model"] = ln[6:].strip()
@@ -1055,10 +1070,21 @@ def _probe_apple_node_live(ssh_host: str, host_id: str, *, probe_tb_ip: bool) ->
                         out["stat"] = d
                 except Exception:
                     pass
+        elif ln.startswith("TB:"):
+            try:
+                buses = json.loads(ln[3:] or "{}").get("SPThunderboltDataType", ())
+            except json.JSONDecodeError:
+                buses = ()
+            for bus in buses:
+                for item in bus.values():
+                    if isinstance(item, dict) and "receptacle_id_key" in item:
+                        ports[str(item["receptacle_id_key"])] = _media_bps(str(item.get("current_speed_key", "")))
         elif ln.startswith("IFACE:"):
-            parts = ln.split(":", 3)
-            if len(parts) == 4:
-                out["ifaces"].append({"iface": parts[1], "mtu": int(parts[2] or 1500), "ll": parts[3].strip().lower()})
+            _, iface, mtu, port, media, ll = ln.replace("media:", "", 1).split(":", 5)
+            tb = port.startswith("Thunderbolt")
+            speed = ports.get(port.split()[-1]) if tb else _media_bps(media)
+            out["ifaces"].append({"iface": iface, "mtu": int(mtu) if mtu.isdigit() else None,
+                                  "transport": "ip" if tb else "tcp", "bandwidth_bps": speed, "ll": ll.strip().lower()})
         elif ln.startswith("PING:"):
             m_p = re.search(r"from\s+(fe80::[0-9a-fA-F:]+)%([^,\s]+)", ln)
             if m_p:
@@ -1066,27 +1092,66 @@ def _probe_apple_node_live(ssh_host: str, host_id: str, *, probe_tb_ip: bool) ->
     return out
 
 
+def _cuda_topology(info: dict[str, Any]) -> list[dict[str, Any]]:
+    matrix: dict[tuple[str, str], str] = {}
+    columns: list[str] = []
+    for line in re.sub(r"\x1b\[[\d;]*m", "", info.get("topo", "")).splitlines():
+        fields = line.split()
+        if not fields or not re.fullmatch(r"GPU\d+", fields[0]):
+            continue
+        if not columns:
+            columns = [f for f in fields if re.fullmatch(r"GPU\d+", f)]
+        else:
+            matrix.update({(fields[0], gpu): cell for gpu, cell in zip(columns, fields[1:])})
+    links = []
+    devices = info["devices"]
+    for i, j, ok in info["p2p"]:
+        if not ok:
+            continue
+        a, b = devices[i], devices[j]
+        cell = matrix.get((a.get("gpu"), b.get("gpu")), "")
+        nv = re.fullmatch(r"NV(\d+)", cell)
+        pcie = cell in ("SYS", "NODE", "PHB", "PXB", "PIX")
+        speed = min(a.get("bps", 0), b.get("bps", 0)) if pcie else 0
+        links.append({
+            "u": i + 1, "v": j + 1, "transport": "nvlink" if nv else "pcie_p2p" if pcie else "cuda_ipc",
+            "bandwidth_bps": speed or None, "topology_cell": cell or None, "allow_parallel": False,
+        })
+    return links
+
+
 def _probe_sm120_host_live(target: PoolTarget) -> dict[str, Any]:
-    py_probe = "\n".join([
-        "import ctypes, json, shutil, subprocess, torch",
-        "n = int(torch.cuda.device_count())",
-        "names = [torch.cuda.get_device_name(i) for i in range(n)]",
-        "p2p = []",
-        "for i in range(n):",
-        "    for j in range(i + 1, n):",
-        "        ok = True",
-        "        try:",
-        "            rt = ctypes.CDLL('libcudart.so')",
-        "            c = ctypes.c_int(0)",
-        "            rc = rt.cudaDeviceCanAccessPeer(ctypes.byref(c), i, j)",
-        "            ok = (rc == 0 and c.value != 0)",
-        "        except Exception:",
-        "            ok = True",
-        "        p2p.append([i, j, bool(ok)])",
-        "topo = subprocess.run(['nvidia-smi', 'topo', '-m'], capture_output=True, text=True).stdout if shutil.which('nvidia-smi') else ''",
-        "ibv = subprocess.run(['ibv_devinfo', '-l'], capture_output=True, text=True).stdout if shutil.which('ibv_devinfo') else ''",
-        "print(json.dumps({'gpu_count': n, 'names': names, 'p2p': p2p, 'topo': topo, 'ibv': ibv}))",
-    ])
+    py_probe = """
+import json, shutil, subprocess, torch
+from pathlib import Path
+
+def query(*cmd):
+    return subprocess.run(cmd, capture_output=True, text=True).stdout if shutil.which(cmd[0]) else ''
+
+n = torch.cuda.device_count()
+devices = {}
+for line in query('nvidia-smi', '--query-gpu=index,uuid,pci.bus_id', '--format=csv,noheader,nounits').splitlines():
+    index, uuid, bus = [f.strip() for f in line.split(',')]
+    port = Path('/sys/bus/pci/devices') / bus[-12:].lower()
+    device = devices[uuid.removeprefix('GPU-').lower()] = {'gpu': 'GPU'+index}
+    try:
+        gt = float((port/'current_link_speed').read_text().split()[0])
+        lanes = int((port/'current_link_width').read_text())
+        if gt > 0 and lanes > 0:
+            device['bps'] = int(gt * 1e9 * lanes)
+    except (OSError, ValueError, IndexError):
+        pass
+visible = [devices.get(str(getattr(torch.cuda.get_device_properties(i), 'uuid', '')).lower().removeprefix('gpu-'), {}) for i in range(n)]
+p2p = []
+for i in range(n):
+    for j in range(i + 1, n):
+        try:
+            ok = torch.cuda.can_device_access_peer(i,j) and torch.cuda.can_device_access_peer(j,i)
+        except RuntimeError:
+            ok = None
+        p2p.append([i,j,ok])
+print(json.dumps(dict(gpu_count=n, devices=visible, p2p=p2p, topo=query('nvidia-smi','topo','-m'), ibv=query('ibv_devinfo','-l'))))
+"""
     res = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", target.ssh_host, f"{target.python_bin} -c {shlex.quote(py_probe)}"],
         capture_output=True, text=True, check=False, timeout=20,
@@ -1095,24 +1160,15 @@ def _probe_sm120_host_live(target: PoolTarget) -> dict[str, Any]:
         return {"source": "live_cuda_probe_failed", "pool": "sm120", "stats": [], "extra_links": [], "node_models": {}, "local_nodes_by_host": {}}
     lines = [ln for ln in res.stdout.splitlines() if ln.strip().startswith("{")]
     info = json.loads(lines[-1]) if lines else {}
-    n_gpu = int(info.get("gpu_count", 1) or 1)
-    topo_txt = str(info.get("topo", ""))
-    extra_links: list[dict[str, Any]] = []
-    for i, j, can_p2p in info.get("p2p") or ():
-        if not can_p2p:
-            continue
-        is_nv = "NV" in topo_txt
-        extra_links.append({
-            "u": int(i) + 1, "v": int(j) + 1,
-            "transport": "nvlink" if is_nv else "pcie_gen5_x16",
-            "allow_parallel": False,
-        })
+    n_gpu = int(info["gpu_count"])
+    extra_links = _cuda_topology(info)
     ibv_txt = str(info.get("ibv", ""))
     has_ib = ("0 HCAs found" not in ibv_txt) and bool(ibv_txt.strip()) and ("hca" in ibv_txt.lower() or "mlx" in ibv_txt.lower())
     return {
         "source": "live_cuda_p2p+ibv",
         "pool": "sm120",
         "gpu_count": n_gpu,
+        "p2p": info["p2p"],
         "has_ib_hca": has_ib,
         "stats": [],
         "extra_links": extra_links,
@@ -1140,7 +1196,9 @@ def _probe_sm120_pool_live(targets: Sequence[PoolTarget]) -> dict[str, Any]:
     next_nid = 1
     has_ib = False
     for t, info in per_host:
-        n_g = max(1, int(info.get("gpu_count", t.gpus_per_host) or t.gpus_per_host))
+        n_g = int(info.get("gpu_count", 0))
+        if not n_g:
+            continue
         has_ib = has_ib or bool(info.get("has_ib_hca", False))
         gids = list(range(next_nid, next_nid + n_g))
         local_nodes_by_host[t.host_id] = gids[0]
@@ -1181,13 +1239,16 @@ def _probe_sm120_pool_live(targets: Sequence[PoolTarget]) -> dict[str, Any]:
                 if len(parts) == 4:
                     nic_rails_live.append((parts[1], parts[2], max(0, int(parts[3])) * 1_000_000))
         if nic_rails_live:
-            aggregate_bps = sum(r[2] for r in nic_rails_live)
-            for idx_g in range(min(len(gids0), len(gids1))):
+            aggregate_bps = sum(r[2] for r in nic_rails_live) if all(r[2] for r in nic_rails_live) else None
+            pairs = min(len(gids0), len(gids1))
+            for idx_g in range(pairs):
                 extra_links.append({
                     "u": gids0[idx_g],
                     "v": gids1[idx_g],
-                    "transport": "nic_rail_tcp_zerocopy",
-                    "bandwidth_bps": aggregate_bps,
+                    "transport": "nic_rail",
+                    "bandwidth_bps": aggregate_bps // pairs if aggregate_bps else None,
+                    "shared_capacity_bps": aggregate_bps,
+                    "shared_pairs": pairs,
                     "allow_parallel": True,
                 })
     return {
@@ -1195,7 +1256,7 @@ def _probe_sm120_pool_live(targets: Sequence[PoolTarget]) -> dict[str, Any]:
         "pool": "sm120",
         "gpu_count": next_nid - 1,
         "has_ib_hca": has_ib,
-        "nic_rails": [{"local_ip": r[0], "peer_ip": r[1], "bandwidth_bps": r[2]} for r in nic_rails_live],
+        "nic_rails": [{"local_ip": r[0], "peer_ip": r[1], "bandwidth_bps": r[2] or None} for r in nic_rails_live],
         "stats": [],
         "extra_links": extra_links,
         "node_models": node_models,
@@ -1247,7 +1308,7 @@ def _probe_live_pool_fabric(pool: PoolKind, targets: Sequence[PoolTarget], repo_
     node_models: dict[str, str] = {}
     local_nodes_by_host: dict[str, int] = {}
     ll_to_nid: dict[str, int] = {}
-    ll_to_mtu: dict[str, int] = {}
+    ll_to_iface: dict[str, dict[str, Any]] = {}
     for rec in records:
         if not rec.get("ok"):
             continue
@@ -1263,32 +1324,33 @@ def _probe_live_pool_fabric(pool: PoolKind, targets: Sequence[PoolTarget], repo_
                     node_models[str(int(nd["node"]))] = str(nd["model"])
         for ifc in rec.get("ifaces") or ():
             ll_to_nid[str(ifc["ll"])] = nid
-            ll_to_mtu[str(ifc["ll"])] = int(ifc.get("mtu", 1500))
+            ll_to_iface[str(ifc["ll"])] = ifc
 
-    pair_mtu: dict[tuple[int, int], int] = {}
+    ports: dict[tuple[str, str], dict[str, Any]] = {}
     for rec in records:
         u = local_nodes_by_host.get(str(rec["host_id"]), 0)
-        if u <= 0:
+        if not u:
             continue
-        own_lls = {str(ifc["ll"]): int(ifc.get("mtu", 1500)) for ifc in (rec.get("ifaces") or ())}
-        own_mtu_by_if = {str(ifc["iface"]): int(ifc.get("mtu", 1500)) for ifc in (rec.get("ifaces") or ())}
-        for pg in rec.get("pings") or ():
-            n_ll = str(pg["ll"])
-            if n_ll in own_lls:
+        local = {ifc["iface"]: ifc for ifc in rec["ifaces"]}
+        for pg in rec["pings"]:
+            a, b = local.get(pg["iface"]), ll_to_iface.get(pg["ll"])
+            v = ll_to_nid.get(pg["ll"])
+            if not a or not b or not v or u == v:
                 continue
-            v = ll_to_nid.get(n_ll, 0)
-            if v <= 0 or v == u:
+            pair = (a["ll"], b["ll"]) if u < v else (b["ll"], a["ll"])
+            if pair in ports:
                 continue
-            mtu = min(own_mtu_by_if.get(str(pg["iface"]), 1500), ll_to_mtu.get(n_ll, 1500))
-            pair = (min(u, v), max(u, v))
-            pair_mtu[pair] = max(pair_mtu.get(pair, 0), mtu)
+            rates = [i["bandwidth_bps"] for i in (a, b) if i["bandwidth_bps"]]
+            mtus = [i["mtu"] for i in (a, b) if i["mtu"]]
+            ports[pair] = {
+                "u": min(u, v), "v": max(u, v),
+                "transport": "ip" if a["transport"] == b["transport"] == "ip" else "tcp",
+                "mtu": min(mtus) if len(mtus) == 2 else None,
+                "bandwidth_bps": min(rates) if rates else None, "allow_parallel": False,
+            }
+    extra_links = [ports[key] for key in sorted(ports)]
 
-    extra_links = [
-        {"u": u, "v": v, "transport": "tb4_ip", "mtu": mtu, "allow_parallel": False}
-        for (u, v), mtu in sorted(pair_mtu.items())
-    ]
-
-    src_lbl = "live_mesh_stat+tb4_ping6" if (stats and extra_links) else ("live_mesh_stat" if stats else "live_tb4_ping6")
+    src_lbl = "live_mesh_stat+ip_ping6" if (stats and extra_links) else ("live_mesh_stat" if stats else "live_ip_ping6")
     return {
         "source": src_lbl,
         "pool": pool,
