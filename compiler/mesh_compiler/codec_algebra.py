@@ -21,7 +21,7 @@ from typing import Any, TypeVar
 _T = TypeVar("_T")
 
 from .abi_schema import (
-    ATOM_SPECS, ATOM_SPEC_BY_NAME, CODEC_DESC_MAGIC, DYADIC_LUT2_I8, SPARSE_DTYPE_SPECS,
+    ATOM_SPECS, ATOM_SPEC_BY_NAME, CODEC_DESC_MAGIC, DYADIC_LUT2_I8, STREAM_I8_LEVELS, SPARSE_DTYPE_SPECS,
     AtomId, BasisKind, CodecDescriptor, LutKind, ScaleFmt, SparseDtype,
     align_up_bytes, recover_walsh_row64, walsh_row_mask64,
 )
@@ -1180,6 +1180,21 @@ def effective_bpe(expr: CodecExpr, *, k_dim: int | None = None, rows: int | None
     return _bpe_of(expr, False, k_dim, rows)
 def bulk_bpe_of(expr: CodecExpr) -> float: return _bpe_of(expr, True)
 
+def digit_mse(radices, *, span, block_scaled, rotated, moments, scale_bits):
+    # ||x||∞² ≤ ||x||₂². Half-step error ≤ peak (1+u)/(radix-1).
+    # An even alphabet has no zero digit. A shared lane bound uses max, not mean.
+    def lane(radix):
+        if moments is not None and moments.is_measured:
+            key = MeasurementKey(RadixMeasurement(radix, block_scaled), rotated)
+            if (value := moments.lookup_measured_mse(key)) is not None:
+                return value
+        u = 2.0 ** -scale_bits
+        error = max(u, (1 + u) / (radix - 1))
+        bound = span * error**2
+        return min(1.0, bound) if radix % 2 else bound
+    return max(map(lane, set(radices)))
+
+
 def _scaled_int8_mse_bound(
     atom: CodecAtom, k_dim: int | None, tensor_moments: TensorMoments | None, *, rotated: bool,
     k_outliers: int, residual_qmax: int | None = None, coarse_qmax: int | None = None,
@@ -1227,6 +1242,11 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
             mk = MeasurementKey(expr, inside_basis)
             if (mm := tensor_moments.lookup_measured_mse(mk)) is not None:
                 return (0.0, mm, 0.0, 0.0)
+        if expr.native_i8_lookup:
+            levels = STREAM_I8_LEVELS[expr.bits_per_index]
+            gap = max(b - a for a, b in zip(levels, levels[1:]))
+            radius = (1 + 2**-11) * gap / (levels[-1] - levels[0])
+            return (0.0, expr.block_size * radius ** (2 * expr.stages), 0.0, 0.0)
         rate = max(0.5, float(expr.bits_per_index * expr.stages) / float(max(1, int(expr.group_dim))))
         q_lvl = max(0.5, 0.5 * ((2.0 ** rate) - 1.0))
         eps = min(1.0, _tm(inside_basis, inside_sparse_k) / (4.0 * q_lvl * q_lvl))
@@ -1257,20 +1277,11 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
         if tensor_moments is not None and tensor_moments.is_measured:
             if (mm := tensor_moments.lookup_measured_mse(MeasurementKey(expr, inside_basis))) is not None:
                 return (0.0, mm, 0.0, 0.0)
-            is_blk = (not expr.carry_free_mma) and expr.scale_fmt == ScaleFmt.BLK64_FP16
-            rads = expr.effective_radices
-            lane_mses = [tensor_moments.lookup_radix_mse(r, rotated=inside_basis, block_scaled=is_blk) for r in rads]
-            if all(v is not None for v in lane_mses):
-                mm = sum(float(v) for v in lane_mses if v is not None) / float(len(lane_mses))
-                return (0.0, mm, 0.0, 0.0)
-            if (mm := tensor_moments.lookup_measured_mse(MeasurementKey(RadixMeasurement(2 * expr.q_w_max + 1, False), inside_basis))) is not None:
-                return (0.0, mm, 0.0, 0.0)
-        rads = expr.effective_radices if (not expr.carry_free_mma and expr.lane_radices) else ()
-        if rads:
-            eps = min(1.0, _tm(inside_basis, inside_sparse_k) * sum(1.0 / (4.0 * max(1.0, 0.5 * (float(r) - 1.0)) ** 2) for r in rads) / float(len(rads)))
-        else:
-            q_lvl = max(1.0, float(expr.q_w_max))
-            eps = min(1.0, _tm(inside_basis, inside_sparse_k) / (4.0 * q_lvl * q_lvl))
+        block = not expr.carry_free_mma or expr.scale_fmt == ScaleFmt.BLK64_FP32
+        radices = expr.effective_radices if not expr.carry_free_mma else (2 * expr.q_w_max + 1,)
+        span = 64 if block else k_dim
+        eps = digit_mse(radices, span=span or math.inf, block_scaled=block, rotated=inside_basis,
+                        moments=tensor_moments, scale_bits=24 if expr.carry_free_mma else 11)
         return (0.0, eps, 0.0, 0.0)
     if isinstance(expr, DiagonalGauge):
         unw_in = unwrap_codec_transforms(expr.inner)
@@ -2939,7 +2950,7 @@ def solve_compositional_codec_dp(
     )
 
     def _score_expr(ex: CodecExpr) -> CodecFrontierPoint:
-        mom = evaluate_operator_moments(ex, channel_energies=channel_energies, tensor_moments=tensor_moments, partner_bases=partner_bases)
+        mom = evaluate_operator_moments(ex, channel_energies=channel_energies, tensor_moments=tensor_moments, partner_bases=partner_bases, k_dim=kt)
         bpe, snr, kl, tus = evaluate_codec_expr(ex, channel_energies=channel_energies, tensor_moments=tensor_moments, partner_bases=partner_bases, m=m, n=nt, k=kt, bw_gbs=bw_gbs, node_arch=arch, basis_hoisted=eff_bh, depth_L=depth_L, temperature=temperature, link=link_obj, moments=mom)
         if op_chain:
             tus = round(tus + price_chain_homomorphic_flow(ex, op_chain, node_arch=arch, num_elems=max(64, m * nt), link_gbs=link_gbs, channel_energies=channel_energies, total_width=kt).stay_encoded_us, 3)

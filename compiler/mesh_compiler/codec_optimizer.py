@@ -19,7 +19,7 @@ from . import codec_algebra as ca
 from .scaled_tiles import ScaledTiles
 from .abi_schema import (
     EDGE_BUFFER_ALIGN_BYTES, FP4_E2M1_LUT as _FP4_LUT, SYM_UNIFORM_16, SYM_UNIFORM_4,
-    STREAM_LUT2_I8_DEFAULT, align_up_bytes, ane_convolution_layout,
+    STREAM_I8_LEVELS, align_up_bytes, ane_convolution_layout,
 )
 from .codec_algebra import (
     RAD_FWHT64_BASIS, AtomId, AtomKind, BasisKind, CodecDescriptor, CodecExpr, DataDomain,
@@ -126,7 +126,7 @@ def _build_layer_frontier(
         cands = (RecurrentCarryCodec(base, carry) for base in tuple(cands) for carry in carries)
     pts, stable = [], []
     for ex in cands:
-        mom = ca.evaluate_operator_moments(ex, channel_energies=energies, tensor_moments=tm, partner_bases=spec.partner_bases)
+        mom = ca.evaluate_operator_moments(ex, channel_energies=energies, tensor_moments=tm, partner_bases=spec.partner_bases, k_dim=spec.k)
         bpe, snr, kl, tus = ca.evaluate_codec_expr(ex, channel_energies=energies, tensor_moments=tm, partner_bases=spec.partner_bases, m=int(spec.m), n=int(spec.n), k=int(spec.k), node_arch=node, basis_hoisted=True, depth_L=depth_L, temperature=temperature, link=wire_link, pipelined=bool(spec.pipelined), moments=mom)
         if spec.act_codec is not None and spec.domain == DataDomain.WEIGHT:
             bp = ca.evaluate_bilinear_pair(spec.act_codec, ex, node_arch=node, m=int(spec.m), n=int(spec.n), k=int(spec.k), channel_energies=energies, tensor_moments_a=spec.act_moments, tensor_moments_w=tm, depth_L=depth_L, temperature=temperature)
@@ -619,16 +619,10 @@ def _quantize_stream_lut_2d(
     """Single canonical 1-stage / multi-stage RVQ StreamLut quantizer shared by packers and moment calibration."""
     n, k = int(wf.shape[0]), int(wf.shape[1])
     nb, b, st_n = k // 64, int(bits_per_index), max(1, int(stages))
-    lut_max = float(SYM_UNIFORM_4[-1])
-    if b == 4 and is_i8:
-        lut_max = float(max(abs(v) for v in SYM_UNIFORM_16))
-        lut: torch.Tensor = torch.round(torch.tensor(list(SYM_UNIFORM_16)[:16], dtype=torch.float32, device=wf.device) / lut_max * 127.0).clamp(-127, 127).to(torch.int8)
-    elif b in (1, 2) and is_i8:
-        lut = torch.tensor([-127, 127] if b == 1 else list(STREAM_LUT2_I8_DEFAULT), dtype=torch.int8, device=wf.device)
-    else:
-        base_cb = SYM_UNIFORM_4 if b == 2 else SYM_UNIFORM_16
-        lut, is_i8 = torch.tensor(list(base_cb)[: max(2, min(16, 1 << b))], dtype=torch.float32, device=wf.device), False
-    mult = (1.0 / 127.0) if is_i8 else (1.0 / max(lut_max, 1e-8))
+    is_i8 = is_i8 and b in STREAM_I8_LEVELS
+    levels = STREAM_I8_LEVELS[b] if is_i8 else (SYM_UNIFORM_4 if b == 2 else SYM_UNIFORM_16[:1 << b])
+    lut = torch.tensor(levels, dtype=torch.int8 if is_i8 else torch.float32, device=wf.device)
+    mult = 1.0 / max(map(abs, levels))
     streams: dict[str, torch.Tensor] = {}
     wf_rem, wf_acc = wf.reshape(n, nb, 64).clone(), torch.zeros((n, nb, 64), dtype=torch.float32, device=wf.device)
     for st in range(st_n):

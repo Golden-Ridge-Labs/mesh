@@ -47,7 +47,7 @@ from .codec_algebra import (
     ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP16, ATOM_FP32, ATOM_INT4, ATOM_INT6, ATOM_INT8, ATOM_WIRE_BF16, ATOM_ZERO,
     IDENTITY_BASIS, AtomKind, BilinearPairSpec, BilinearTermExpr, BlockSplitSum, BlockStratum, CodecAtom, CodecExpr, DataDomain, ResidualCode, SubspaceSplitSum,
     DiagonalGauge, KVCacheCodec, MixedRadixPack, OrthoBasis, OrthoKind, OrthoWrap, OzakiCrtCode,
-    RAD_FWHT64_BASIS, MeasurementKey, RadixMeasurement, RadixSpec, RecurrentCarryCodec, SparseOutlierSplit,
+    RAD_FWHT64_BASIS, digit_mse, RadixSpec, RecurrentCarryCodec, SparseOutlierSplit,
     OutputRowSupport, StreamLutCode, TensorMoments, WaterfillingBreakpointTable, antithetic_fwht64_basis, calibrate_kl_from_mse, codec_expr_structure,
     recover_walsh_row64, resolve_k_axis_block_split_strata, walsh_row_mask64,
     effective_bpe, evaluate_bilinear_pair, evaluate_operator_moments, wire_codec_times_us,
@@ -442,22 +442,19 @@ class PhysicalEdgeRepr:
         return self.data_stream.q_max
 
     @property
-    def restricted_digit(self) -> bool:
+    def uses_digit_scale(self) -> bool:
         if not self.is_i8:
             return False
         leaf = _codec_leaf(self.codec)
-        return self.is_radix_packed or isinstance(leaf, MixedRadixPack) or self.q_max != _leaf_atom_and_scales(leaf)[1]
+        return (self.is_radix_packed or isinstance(leaf, MixedRadixPack)
+                or self.has_row_scale or self.has_blk64_scale
+                or self.q_max != _leaf_atom_and_scales(leaf)[1])
 
     def activation_mse(self, width, moments, energies):
-        if self.restricted_digit:
+        if self.uses_digit_scale:
             block = self.has_blk64_scale and not self.has_row_scale
-            if moments is not None:
-                key = MeasurementKey(RadixMeasurement(2 * self.q_max + 1, block), self.is_fwht64)
-                if (mse := moments.lookup_measured_mse(key)) is not None:
-                    return mse
-            # ||x-Qx||² / ||x||² ≤ min(1, span / (4q²)) for peak-scaled RTN.
-            span = min(width, 64) if block else width
-            return min(1.0, span / (4 * self.q_max**2))
+            return digit_mse((2 * self.q_max + 1,), span=min(64, width) if block else width,
+                             block_scaled=block, rotated=self.is_fwht64, moments=moments, scale_bits=24)
         return evaluate_operator_moments(self.codec, channel_energies=energies, tensor_moments=moments,
                                          k_dim=width).rel_mse()
 
@@ -2545,7 +2542,7 @@ def solve_graph_lowering_plan(
                 if ts.needs_stratum_encoder(sp_w.out_is_f32) and _staged_weight_gather(ts, node) is None:
                     activation_codec = wc_cand
             if budget_active_u and isinstance(wc_cand, CodecExpr):
-                wm_u = evaluate_operator_moments(wc_cand, channel_energies=ch_e_u, tensor_moments=tm_w_u)
+                wm_u = evaluate_operator_moments(wc_cand, channel_energies=ch_e_u, tensor_moments=tm_w_u, k_dim=sp.k)
                 w_rmse = math.sqrt(wm_u.rel_mse())
             for s_in in in_sts:
                 if budget_active_u:
@@ -2610,9 +2607,9 @@ def solve_graph_lowering_plan(
         name = next((x for x in ir_graph.nodes[u].inputs[1:] if x and _is_weight_value(ir_graph.values.get(x))),
                     f"{ch.node_id}:weight")
         trace = traces.get(name, curvature[u])
-        key = (name, wc, trace)
+        key = (name, wc, trace, sp.k)
         if key not in weight_errors:
-            weight_errors[key] = _codec_error(name, wc, error_budget.temperature, reps.get(name), trace)
+            weight_errors[key] = _codec_error(name, wc, error_budget.temperature, reps.get(name), trace, width=sp.k)
         return AllocationOption(ch, weight_errors[key], ep)
     domains = {u: tuple(allocation_option(u, ch, ep) for ch, ep in opts) for u, opts in node_opts.items()}
     FrontierCost = tuple[float, float, dict[str, float], dict[int, tuple[float, float, int, int]]]
@@ -2629,7 +2626,7 @@ def solve_graph_lowering_plan(
         for name in nd.inputs:
             if name is not None:
                 uses[name] = uses.get(name, 0) + 1
-    for (name, _, _), err in weight_errors.items():
+    for (name, *_), err in weight_errors.items():
         if uses.get(name, 0) > 1:
             shared_sources.update(err.sources)
     retained = set(retained_edge_names) | set(output_names or ()) | set(pinned_edge_states or ())
@@ -5037,13 +5034,13 @@ def _codec_error(name: str, expr: CodecExpr, temperature: float, rep: Any,
     rows = _extract_walsh_rows_for_codec(expr)
     src = ((name, expr),)
     witness = getattr(rep, "rel_mse", getattr(rep, "distortion_mse", None))
-    if physical is not None and physical.restricted_digit:
+    if physical is not None and physical.uses_digit_scale:
         assert width is not None
         mse = physical.activation_mse(width, None, None)
     elif getattr(rep, "codec", None) == expr and witness is not None:
         mse = float(witness() if callable(witness) else witness)
     else:
-        mse = evaluate_operator_moments(expr).rel_mse(depth_L=1)
+        mse = evaluate_operator_moments(expr, k_dim=width).rel_mse(depth_L=1)
     if mse == 0:
         return ErrorCertificate.identity()
     curvature = max(1e-6, float(trace if trace is not None else getattr(rep, "hessian_trace", 1.0)))
@@ -5063,12 +5060,12 @@ def _aggregate_error_certificate(
 ) -> ErrorCertificate:
     cert, seen, reps, excl = ErrorCertificate.identity(), set(), coded_edge_reps or {}, exclude_names or frozenset()
     h_map = hessian_traces or {}
-    def _add_codec(name: str, expr: CodecExpr, edge: SolvedTileEdge | None = None) -> None:
+    def _add_codec(name: str, expr: CodecExpr, edge: SolvedTileEdge | None = None, *, width=None) -> None:
         nonlocal cert
         if name in excl or (name, expr) in seen or _is_zero_codec_expr(expr): return
         seen.add((name, expr))
         cert = cert.compose(_codec_error(name, expr, temperature, reps.get(name), h_map.get(name),
-                                         physical=edge.state if edge else None, width=edge.shape[-1] if edge and edge.shape else None))
+                                         physical=edge.state if edge else None, width=edge.shape[-1] if edge and edge.shape else width))
     activation_images = {
         edge
         for op in final_ops if op.attrs.nax_activation_transducer is not None
@@ -5114,7 +5111,9 @@ def _aggregate_error_certificate(
             if image is not None:
                 _add_codec(image, op.bilinear_pair.a_expr)
         if op.tile_program is not None:
-            if isinstance(wc := op.tile_program.weight_codec, CodecExpr): _add_codec(next((e for e in op.in_edges[1:] if e in final_edges and final_edges[e].is_weight), f"{op.op_id}:weight"), wc)
+            if isinstance(wc := op.tile_program.weight_codec, CodecExpr):
+                name = next((e for e in op.in_edges[1:] if e in final_edges and final_edges[e].is_weight), f"{op.op_id}:weight")
+                _add_codec(name, wc, width=op.tile_program.k)
             if isinstance(kvc := op.tile_program.kv_codec, CodecExpr): _add_codec(f"{op.op_id}:kv", kvc)
     return cert
 

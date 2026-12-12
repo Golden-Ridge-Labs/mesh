@@ -4212,7 +4212,8 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
     def _flatten(k0: int, kl: int, ex: CodecExpr, s_nm: str, pfx: str, stage: int, gain_s: str, perms: tuple[TransducerPermutation, ...] = ()) -> None:
         nonlocal is_had_top, final_gain_path
         unw_e = ex.unwrap_transforms()
-        if any(b.is_hadamard for b in unw_e.ortho_bases):
+        had = any(b.is_hadamard for b in unw_e.ortho_bases)
+        if had:
             is_had_top = True
         ex_u = _unwrap(ex)
         if isinstance(ex_u, BlockSplitSum):
@@ -4235,16 +4236,16 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
                 spfx = f"{pfx}s{si}_" if len(active) > 1 or ks_res is not None else pfx
                 _flatten(k0 + sk0, skl, sc, f"{s_nm}:{sn}" if s_nm else sn, spfx, stage, gain_s, perms)
             return
-        if isinstance(ex_u, StreamLutCode) and ex_u.native_i8_lookup and ex_u.stages > 1 and ex is ex_u:
+        if isinstance(ex_u, StreamLutCode) and ex_u.native_i8_lookup and ex_u.stages > 1:
             first = len(strata_list)
             for i in range(ex_u.stages):
                 part = _build_stratum(k0, kl, replace(ex_u, stages=1), f"{s_nm}:rvq{i}", f"{pfx}s{i}_",
                                       stage+i, gain_s, perms)
-                strata_list.append(replace(part, shared_activation=first if i else None))
+                strata_list.append(replace(part, is_hadamard=had, shared_activation=first if i else None))
             return
-        if isinstance(ex_u, SparseOutlierSplit) and ex is ex_u and ex_u.native_i8_bulk:
+        if isinstance(ex_u, SparseOutlierSplit) and ex_u.native_i8_bulk:
             part = _build_stratum(k0, kl, ex_u.bulk, s_nm, f"{pfx}bulk_", stage, gain_s, perms)
-            strata_list.append(replace(part, sparse_count=ex_u.k_outliers, sparse_path=pfx))
+            strata_list.append(replace(part, is_hadamard=had or part.is_hadamard, sparse_count=ex_u.k_outliers, sparse_path=pfx))
             return
         if isinstance(ex_u, ResidualCode) and ex_u.is_bilinear_i8:
             sub_gain = f"{pfx}mmse_gain" if ex_u.mmse_gauge else gain_s
