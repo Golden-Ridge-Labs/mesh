@@ -47,6 +47,7 @@ from .fabric_flow_ir import (
     verify_disjoint_aliases, verify_linear_collective_tokens, verify_linear_tokens,
 )
 from .hardware_model import (
+    CODOMAIN_TO_HW_OPERAND as _CODOMAIN_TO_HW_OPERAND,
     air_cache,
     ComputeUnitArch, HwOperand, InterDieSyncContract, M5_MAX_NODE, M5_ULTRA_NODE, MmaUnitSpec,
     NODE_REGISTRY, NodeArch, RTX_5090_NODE, air_capability_for_node, get_node_arch, isa_engine_id, solve_inter_die_overlap,
@@ -1075,7 +1076,6 @@ def pass_elaborate_uniformity_and_lifetimes(prog: TileMonoidProgram, node: NodeA
 
 # 5. Reflective Multi-ISA Pareto Tile Plan Selector
 
-_CODOMAIN_TO_HW_OPERAND = {ExecCodomain.FP4: HwOperand.FP4, ExecCodomain.FP8: HwOperand.FP8, ExecCodomain.I8: HwOperand.I8, ExecCodomain.BF16: HwOperand.BF16, ExecCodomain.F16: HwOperand.F16, ExecCodomain.F32: HwOperand.F32}
 
 from .codec_algebra import CodecExpr, INT8_SCALE_LAYOUTS, RadixSpec as MixedRadixSpec
 from .codec_micro_ir import (

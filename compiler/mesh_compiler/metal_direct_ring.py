@@ -19,7 +19,7 @@ from .codec_algebra import CodecExpr, ATOM_WIRE_BF16, ATOM_FP32, codec_expr_tag,
 
 from collections.abc import Mapping, Sequence
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import struct
 from threading import Lock
@@ -464,9 +464,6 @@ class Mesh0AotSession:
             page_bytes=int(c.page_bytes), bulk_stride_pages=int(c.bulk_stride_pages),
             direct_ring_slots=int(self.num_slots), gpu_ring_slots=int(self.num_slots), gen_slots=int(self.gen_slots),
             lane_wr_depth=int(c.lane_wr_depth), max_row_strips=int(c.max_row_strips),
-            hop_alpha_us=max(0.1, float(c.hop_alpha_us)),
-            doorbell_alpha_us=max(0.001, float(c.doorbell_alpha_us)),
-            db_gather_alpha_us=max(0.5, float(c.db_gather_alpha_us)),
         )
         stat = probe_live_mesh0_stat()
         smap = (stat.get("map") or {}) if (isinstance(stat, dict) and stat.get("up")) else {}
@@ -479,6 +476,7 @@ class Mesh0AotSession:
                 tr = str(e[3]).strip().lower() if (len(e) > 3 and e[3] is not None and str(e[3]).strip()) else default_tr
                 pair_meta[(min(a, b), max(a, b))] = (bps, tr)
         default_bps = 80_000_000_000 if any(v[0] >= 60_000_000_000 for v in pair_meta.values()) else 40_000_000_000
+        profiles = []
         links, lid = [], 0
         for u in range(self.world_size):
             for v in range(u + 1, self.world_size):
@@ -487,7 +485,8 @@ class Mesh0AotSession:
                 nu, nv = int(self.rank_nodes[u]), int(self.rank_nodes[v])
                 bps, tr = pair_meta.get((min(nu, nv), max(nu, nv)), (default_bps, default_tr))
                 prof = resolve_transport_profile(bps, tr)
-                bw, lat = float(prof.rate_gbs), max(0.1, float(prof.latency_us))
+                profiles.append(prof)
+                bw, lat = prof.rate_gbs, prof.latency_us
                 for ci in range(nc):
                     for s_n, d_n in ((nu, nv), (nv, nu)):
                         links.append(InterconnectLink(f"aot_c{ci:02d}_n{s_n}_to_n{d_n}_{lid}", tr, bw, lat, True, 8, s_n, d_n, 0, 0, bw, bw, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT))
@@ -502,6 +501,8 @@ class Mesh0AotSession:
         if node_arch is not None:
             for nid in self.rank_nodes:
                 arches.setdefault(int(nid), node_arch)
+        modeled = DmaDriverCaps.from_transport_profiles(profiles, structural=live_caps)
+        live_caps = replace(modeled, lane_wr_depth=live_caps.lane_wr_depth)
         return InterconnectFabric("live_mesh0_aot", tuple(links), dma_caps=live_caps, node_arches=arches), live_caps, self.rank_nodes
 
     def register_crossing(

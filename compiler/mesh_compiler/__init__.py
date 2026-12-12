@@ -37,11 +37,11 @@ from .graph_lowering_dp import (
 from .hardware_model import (
     M4_PRO_NODE, M5_MAX_NODE, M5_ULTRA_NODE, NODE_REGISTRY, RTX_5090_NODE,
     ClusterGraph, CodecStructure, ComputeUnitArch, CutCommCost, DieArch, HwOperand,
-    LocalKernelCost, MmaUnitSpec, NodeArch, TilingFeasibility, calibrate_node_arch_from_points,
+    LocalKernelCost, MmaUnitSpec, NodeArch, TilingFeasibility,
     derive_active_die_bw, derive_codec_bw, derive_cut_comm_cost, derive_gemv_mma_crossover_m,
     derive_heterogeneous_shares, derive_local_linear_cost, derive_split_k,
     derive_tiling_and_occupancy, get_node_arch, load_node_registry_json,
-    query_host_wired_headroom_bytes, rebalance_cluster_from_observations, register_node_arch,
+    query_host_wired_headroom_bytes, rebalance_cluster, register_node_arch,
 )
 from .metal_solved_exec import CompiledMetalSolvedGraph
 from .no_numpy_guard import (
@@ -90,7 +90,7 @@ __all__ = [
     "SolverLedger", "SolverProperty", "SolverPropertyError", "SolverPropertyIgnoredError", "SolverPropertyLostError",
     "SparseOutlierSplit", "StreamLutCode", "SubspaceSplitSum", "TilingFeasibility",
     "allow_compiler_frontend", "antithetic_fwht64_basis", "assert_no_numpy_in_tensor_namespace",
-    "best_hw_operand_for_codec", "bulk_bpe_of", "calibrate_node_arch_from_points",
+    "best_hw_operand_for_codec", "bulk_bpe_of",
     "codec_expr_tag",
     "compile_to_solved_tile_graph",
     "derive_active_die_bw", "derive_codec_bw", "derive_cut_comm_cost", "derive_gemv_mma_crossover_m",
@@ -104,7 +104,7 @@ __all__ = [
     "lower_solved_tile_graph", "optimize_network_codecs",
     "pack_cooperative_page_table", "pack_node_page_table", "pack_residual_svd_mmse",
     "pack_weights_for_solved_graph", "probe_live_mesh0_stat",
-    "quantize_block64_ldlq", "query_host_wired_headroom_bytes", "rebalance_cluster_from_observations",
+    "quantize_block64_ldlq", "query_host_wired_headroom_bytes", "rebalance_cluster",
     "register_node_arch", "request_letter_by_letter_assent", "require_solver_ledger",
     "pareto_nondominated", "select_by_cost_vector", "solve_diagonal_gauge",
     "synthesize_codec_expr", "synthesize_codec_frontier", "walsh_row_mask64",

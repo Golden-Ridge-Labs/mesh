@@ -1060,9 +1060,9 @@ def _probe_apple_node_live(ssh_host: str, host_id: str, *, probe_tb_ip: bool) ->
             if len(parts) == 4:
                 out["ifaces"].append({"iface": parts[1], "mtu": int(parts[2] or 1500), "ll": parts[3].strip().lower()})
         elif ln.startswith("PING:"):
-            m_p = re.search(r"from\s+(fe80::[0-9a-fA-F:]+)%([^,\s]+).*time=([0-9.]+)\s*ms", ln)
+            m_p = re.search(r"from\s+(fe80::[0-9a-fA-F:]+)%([^,\s]+)", ln)
             if m_p:
-                out["pings"].append({"iface": m_p.group(2), "ll": m_p.group(1).lower(), "rtt_ms": float(m_p.group(3))})
+                out["pings"].append({"iface": m_p.group(2), "ll": m_p.group(1).lower()})
     return out
 
 
@@ -1105,8 +1105,6 @@ def _probe_sm120_host_live(target: PoolTarget) -> dict[str, Any]:
         extra_links.append({
             "u": int(i) + 1, "v": int(j) + 1,
             "transport": "nvlink" if is_nv else "pcie_gen5_x16",
-            "rate_gbs": 180.0 if is_nv else 48.0,
-            "latency_us": 0.9 if is_nv else 1.8,
             "allow_parallel": False,
         })
     ibv_txt = str(info.get("ibv", ""))
@@ -1160,16 +1158,17 @@ def _probe_sm120_pool_live(targets: Sequence[PoolTarget]) -> dict[str, Any]:
         next_nid += n_g
 
     # Probe live direct inter-host NIC rails between ws-1 (10.77.12.1 / 10.77.20.1) and ws-2 (10.77.12.2 / 10.77.20.2)
-    nic_rails_live: list[tuple[str, str, float, float]] = []
+    nic_rails_live: list[tuple[str, str, int]] = []
     if len(host_gpu_ids) >= 2:
         t0, gids0 = host_gpu_ids[0]
         t1, gids1 = host_gpu_ids[1]
         rail_probe_cmd = (
-            "for pair in '10.77.12.1:10.77.12.2:1.15' '10.77.20.1:10.77.20.2:2.20'; do "
-            "lip=${pair%%:*}; rest=${pair#*:}; pip=${rest%%:*}; bw=${rest##*:}; "
-            "ip -4 -o addr show | grep -q \"$lip\" || continue; "
-            "rtt=$(ping -c 2 -i 0.05 -W 1 \"$pip\" 2>/dev/null | awk -F'/' '/rtt|round-trip/{print $5; exit}'); "
-            "[ -n \"$rtt\" ] && echo \"RAIL:$lip:$pip:$bw:$rtt\"; "
+            "for pair in 10.77.12.1:10.77.12.2 10.77.20.1:10.77.20.2; do "
+            "lip=${pair%:*}; pip=${pair#*:}; "
+            "dev=$(ip -o -4 addr show | awk -v ip=\"$lip\" 'split($4,a,\"/\") && a[1]==ip {print $2; exit}'); "
+            "[ -n \"$dev\" ] || continue; "
+            "speed=$(cat /sys/class/net/\"$dev\"/speed 2>/dev/null || echo 0); "
+            "ping -I \"$lip\" -c 2 -i 0.05 -W 1 \"$pip\" >/dev/null 2>&1 && echo \"RAIL:$lip:$pip:$speed\"; "
             "done"
         )
         res = subprocess.run(
@@ -1179,18 +1178,16 @@ def _probe_sm120_pool_live(targets: Sequence[PoolTarget]) -> dict[str, Any]:
         for ln in res.stdout.splitlines():
             if ln.startswith("RAIL:"):
                 parts = ln.split(":")
-                if len(parts) == 5:
-                    nic_rails_live.append((parts[1], parts[2], float(parts[3]), max(12.0, float(parts[4]) * 500.0)))
+                if len(parts) == 4:
+                    nic_rails_live.append((parts[1], parts[2], max(0, int(parts[3])) * 1_000_000))
         if nic_rails_live:
-            agg_bw = sum(r[2] for r in nic_rails_live)
-            min_lat = min(r[3] for r in nic_rails_live)
+            aggregate_bps = sum(r[2] for r in nic_rails_live)
             for idx_g in range(min(len(gids0), len(gids1))):
                 extra_links.append({
                     "u": gids0[idx_g],
                     "v": gids1[idx_g],
                     "transport": "nic_rail_tcp_zerocopy",
-                    "rate_gbs": round(agg_bw, 3),
-                    "latency_us": round(min_lat, 2),
+                    "bandwidth_bps": aggregate_bps,
                     "allow_parallel": True,
                 })
     return {
@@ -1198,7 +1195,7 @@ def _probe_sm120_pool_live(targets: Sequence[PoolTarget]) -> dict[str, Any]:
         "pool": "sm120",
         "gpu_count": next_nid - 1,
         "has_ib_hca": has_ib,
-        "nic_rails": [{"local_ip": r[0], "peer_ip": r[1], "rate_gbs": r[2], "latency_us": r[3]} for r in nic_rails_live],
+        "nic_rails": [{"local_ip": r[0], "peer_ip": r[1], "bandwidth_bps": r[2]} for r in nic_rails_live],
         "stats": [],
         "extra_links": extra_links,
         "node_models": node_models,
@@ -1268,7 +1265,7 @@ def _probe_live_pool_fabric(pool: PoolKind, targets: Sequence[PoolTarget], repo_
             ll_to_nid[str(ifc["ll"])] = nid
             ll_to_mtu[str(ifc["ll"])] = int(ifc.get("mtu", 1500))
 
-    pair_rtts: dict[tuple[int, int], list[tuple[float, int]]] = {}
+    pair_mtu: dict[tuple[int, int], int] = {}
     for rec in records:
         u = local_nodes_by_host.get(str(rec["host_id"]), 0)
         if u <= 0:
@@ -1284,20 +1281,12 @@ def _probe_live_pool_fabric(pool: PoolKind, targets: Sequence[PoolTarget], repo_
                 continue
             mtu = min(own_mtu_by_if.get(str(pg["iface"]), 1500), ll_to_mtu.get(n_ll, 1500))
             pair = (min(u, v), max(u, v))
-            pair_rtts.setdefault(pair, []).append((float(pg["rtt_ms"]), mtu))
+            pair_mtu[pair] = max(pair_mtu.get(pair, 0), mtu)
 
-    extra_links: list[dict[str, Any]] = []
-    for (u, v), meas in sorted(pair_rtts.items()):
-        # Prefer high-MTU Thunderbolt bridge links when both TB and 1GbE paths exist; take min RTT to exclude first-packet NDP spikes.
-        max_mtu = max(m[1] for m in meas)
-        best_meas = [m for m in meas if m[1] == max_mtu]
-        min_rtt = min(m[0] for m in best_meas)
-        one_way_us = max(12.0, round(min_rtt * 500.0, 2))
-        rate_gbs = 2.65 if max_mtu >= 9000 else 1.45
-        extra_links.append({
-            "u": u, "v": v, "transport": "tb4_ip",
-            "rate_gbs": rate_gbs, "latency_us": one_way_us, "allow_parallel": False,
-        })
+    extra_links = [
+        {"u": u, "v": v, "transport": "tb4_ip", "mtu": mtu, "allow_parallel": False}
+        for (u, v), mtu in sorted(pair_mtu.items())
+    ]
 
     src_lbl = "live_mesh_stat+tb4_ping6" if (stats and extra_links) else ("live_mesh_stat" if stats else "live_tb4_ping6")
     return {

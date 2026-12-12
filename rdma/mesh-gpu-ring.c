@@ -4,10 +4,6 @@
 #include <string.h>
 #include <unistd.h>
 
-/* Deterministic transport capability query (SPEC-interconnect-capability-solver.md Sec 3.2).
-   Zero local EWMA reads: derives calibrated {TB4, TB5} x {ibv, direct-nhi} constants directly
-   from /mesh0 port transport_flags and negotiated link bandwidth, scoped to active peer_nodes
-   when provided (falling back to all serving ports for multi-hop relays). */
 void mesh_switch_query_dma_caps_for_peers(struct mesh_ctx *ctx,const uint32_t *peer_nodes,uint32_t n_peers,
                                           uint32_t gen_slots,uint32_t max_row_strips,
                                           uint32_t gpu_cores,uint32_t gpu_sram_bytes,
@@ -22,9 +18,7 @@ void mesh_switch_query_dma_caps_for_peers(struct mesh_ctx *ctx,const uint32_t *p
   out->max_wrs_per_desc=30u;
   out->lane_wr_depth=MESH_SWITCH_FLIGHT/(2u*MESH_LINK_STREAMS*8u);
   out->max_row_strips=max_row_strips?max_row_strips:16u;
-  out->hop_alpha_us=2.35f;
-  out->doorbell_alpha_us=0.015f;
-  out->db_gather_alpha_us=2.0f;
+  out->hop_alpha_us=out->doorbell_alpha_us=out->db_gather_alpha_us=0.0f;
   out->gpu_cores=gpu_cores?gpu_cores:12u;
   out->gpu_sram_bytes=gpu_sram_bytes?gpu_sram_bytes:32768u;
 
@@ -37,7 +31,6 @@ void mesh_switch_query_dma_caps_for_peers(struct mesh_ctx *ctx,const uint32_t *p
   for(int pass=0;pass<2;pass++){
     const int filter=(pass==0 && peer_nodes && n_peers>0u);
     uint32_t n_serving=0u,min_depth=UINT32_MAX;
-    float max_hop_us=0.0f,max_post_us=0.0f,max_db_gather_us=0.0f;
     for(uint32_t p=0u;p<MESH_PORTS;p++){
       if(mesh_port_state(line[p])!=CHILD_SERVING)continue;
       if(filter){
@@ -50,23 +43,12 @@ void mesh_switch_query_dma_caps_for_peers(struct mesh_ctx *ctx,const uint32_t *p
       const struct mesh_switch_cable *cb=sw->cable+p;
       const uint32_t tf=atomic_load_explicit(&cb->transport_flags,memory_order_acquire);
       const int is_nhi=(tf&MESH_CABLE_DIRECT_NHI)!=0u;
-      const uint64_t l_bps=atomic_load_explicit(&mesh_lanes_at(m,p*MESH_LINK_STREAMS)->bandwidth,memory_order_relaxed);
-      const int is_tb5=(l_bps>=60000000000ULL);
       const uint32_t d=atomic_load_explicit(&cb->lane_wr_depth,memory_order_acquire);
       const uint32_t depth=(d>0u)?d:(is_nhi?510u:256u);
-      const float hop_us=is_nhi?(is_tb5?2.35f:2.60f):(is_tb5?4.40f:4.92f);
-      const float post_us=is_nhi?0.015f:0.190f;
-      const float db_gather_us=is_nhi?2.0f:8.0f;
       if(depth<min_depth)min_depth=depth;
-      if(hop_us>max_hop_us)max_hop_us=hop_us;
-      if(post_us>max_post_us)max_post_us=post_us;
-      if(db_gather_us>max_db_gather_us)max_db_gather_us=db_gather_us;
     }
     if(n_serving>0u){
       out->lane_wr_depth=min_depth;
-      out->hop_alpha_us=max_hop_us;
-      out->doorbell_alpha_us=max_post_us;
-      out->db_gather_alpha_us=max_db_gather_us;
       return;
     }
     if(!filter)return;

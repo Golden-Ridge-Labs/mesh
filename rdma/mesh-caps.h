@@ -31,9 +31,9 @@ struct mesh_dma_caps {
   uint32_t max_wrs_per_desc;   /* max signaled WR batch per desc page (30) */
   uint32_t lane_wr_depth;      /* per-port RDMA send-lane bulk8 WR credit depth */
   uint32_t max_row_strips;     /* counter_buf strip-arrival slot capacity (16) */
-  float    hop_alpha_us;       /* deterministic 1-hop RDMA wire latency (us) */
-  float    doorbell_alpha_us;  /* deterministic per-strip doorbell/WR post overhead (us) */
-  float    db_gather_alpha_us; /* deterministic DB_GATHER orchestration overhead (us) */
+  float    hop_alpha_us;       /* reserved ABI slot, no timing input */
+  float    doorbell_alpha_us;  /* reserved ABI slot, no timing input */
+  float    db_gather_alpha_us; /* reserved ABI slot, no timing input */
   uint32_t gpu_cores;          /* physical GPU core count on local node */
   uint32_t gpu_sram_bytes;     /* usable threadgroup SRAM bytes per CU */
 };

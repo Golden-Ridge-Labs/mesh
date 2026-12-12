@@ -16,6 +16,7 @@ from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any
 
+from .codec_types import ExecCodomain
 from .operation_types import CollectiveAlgebra, TransportKind
 from .topology import DirectedLink, TopologyGraph
 
@@ -50,6 +51,8 @@ def _dc_from_dict(cls: type, data: Mapping[str, Any], extra: Mapping[str, Any] |
 
 class HwOperand(str, Enum):
     F32, F16, BF16, I8, FP8, FP4 = "f32", "f16", "bf16", "i8", "fp8", "fp4"
+
+CODOMAIN_TO_HW_OPERAND = {ExecCodomain(hw.value): hw for hw in HwOperand}
 
 @dataclass(frozen=True)
 class MmaUnitSpec:
@@ -456,7 +459,12 @@ class TransportProfile:
     effective_bw_gbs = property(lambda self: float(self.rate_gbs))
     post_alpha_us = property(lambda self: float(self.doorbell_alpha_us))
     @classmethod
-    def from_dict(cls, name: str, data: Mapping[str, Any]) -> TransportProfile: return _dc_from_dict(cls, data, extra={"name": str(name)})
+    def from_dict(cls, name: str, data: Mapping[str, Any]) -> TransportProfile:
+        if data.get("cost_basis") == "wire_capacity":
+            # Serialization lower bound. No independent startup bound is specified.
+            data = dict(data, rate_gbs=int(data["bandwidth_bps"]) / 8e9, latency_us=0.0,
+                        hop_alpha_us=0.0, doorbell_alpha_us=0.0, db_gather_alpha_us=0.0, fdx_rate_gbs=0.0)
+        return _dc_from_dict(cls, data, extra={"name": str(name)})
 
 NODE_REGISTRY: dict[str, NodeArch] = {}
 _MODEL_TO_NODE_ARCH: dict[str, NodeArch] = {}
@@ -887,20 +895,13 @@ def derive_heterogeneous_shares(
     tot = sum(fixed.values())
     return {u: fixed[u] / tot for u in sub} if tot > 0.0 else {u: 1.0 / len(sub) for u in sub}
 
-def calibrate_node_arch_from_points(arch: NodeArch, points: Any, *, bytes_per_unit: float, min_eff: float = 0.25, max_eff: float = 1.0) -> NodeArch:
-    raw_it = ((u, mv[0]) for u, mv in points.at.items()) if (hasattr(points, "at") and isinstance(points.at, dict)) else (points or ())
-    pairs = sorted((float(u), float(t)) for u, t in raw_it if float(u) > 0.0 and float(t) > 0.0)
-    if not pairs or bytes_per_unit <= 0.0: return arch
-    obs = (((pairs[-1][0] - pairs[0][0]) * float(bytes_per_unit)) / ((pairs[-1][1] - pairs[0][1]) * 1e9)) if (len(pairs) >= 2 and pairs[-1][0] > pairs[0][0] and pairs[-1][1] > pairs[0][1]) else ((pairs[-1][0] * float(bytes_per_unit)) / (pairs[-1][1] * 1e9))
-    return replace(arch, mem_bw_efficiency=round(max(float(min_eff), min(float(max_eff), obs / max(arch.total_dram_bw_gbs, 1e-6))), 4))
-
 def node_supports_codec_expr(node: NodeArch, codec: Any, k_dim: int = 0) -> bool:
     if codec is None:
         return True
     from .codec_micro_ir import lower_codec_to_transducer
     tspec = lower_codec_to_transducer(codec, int(k_dim), node)
-    cmap = {"bf16": HwOperand.BF16, "f16": HwOperand.F16, "f32": HwOperand.F32, "i8": HwOperand.I8, "fp8": HwOperand.FP8, "fp4": HwOperand.FP4}
-    return any(cd in cmap and node.supports_mma(cmap[cd]) for cd in tspec.legal_codomains)
+    return any(node.supports_mma(CODOMAIN_TO_HW_OPERAND[cd])
+               for cd in tspec.legal_codomains if cd in CODOMAIN_TO_HW_OPERAND)
 
 
 def allocate_heterogeneous_blocks_minmax(speeds: Sequence[float], caps: Sequence[int], total_blocks: int) -> list[int]:
@@ -920,19 +921,18 @@ def allocate_heterogeneous_blocks_minmax(speeds: Sequence[float], caps: Sequence
     return alloc
 
 
-def rebalance_cluster_from_observations(
-    cluster: ClusterGraph, measured_points: Mapping[Any, Any], codec_per_node: Mapping[Any, CodecStructure] | CodecStructure, *,
-    bytes_per_unit: float, m: int, n_total: int, k: int, subgroup: Sequence[Any] | None = None,
+def rebalance_cluster(
+    cluster: ClusterGraph, codec_per_node: Mapping[Any, CodecStructure] | CodecStructure, *,
+    m: int, n_total: int, k: int, subgroup: Sequence[Any] | None = None,
     grain: int = 64, total_resident_bytes: float = 0.0, vram_headroom_frac: float = 0.85,
 ) -> tuple[ClusterGraph, dict[Any, float], list[int]]:
     sub = tuple(cluster.node_ids if subgroup is None else subgroup)
-    cal = ClusterGraph(tuple((nid, calibrate_node_arch_from_points(arch, measured_points[nid], bytes_per_unit=bytes_per_unit) if nid in measured_points else arch) for nid, arch in cluster.nodes), cluster.topology)
-    shares = derive_heterogeneous_shares(cal, sub, codec_per_node, m=m, n_total=n_total, k=k, total_resident_bytes=total_resident_bytes, vram_headroom_frac=vram_headroom_frac)
+    shares = derive_heterogeneous_shares(cluster, sub, codec_per_node, m=m, n_total=n_total, k=k, total_resident_bytes=total_resident_bytes, vram_headroom_frac=vram_headroom_frac)
     g, tot_g = max(1, int(grain)), int(n_total) // max(1, int(grain))
-    caps_g = [max(0, int(math.floor(min(1.0, (cal.node_arch(u).total_dram_bytes * vram_headroom_frac) / total_resident_bytes) * tot_g))) if total_resident_bytes > 0.0 else tot_g for u in sub]
+    caps_g = [max(0, int(math.floor(min(1.0, (cluster.node_arch(u).total_dram_bytes * vram_headroom_frac) / total_resident_bytes) * tot_g))) if total_resident_bytes > 0.0 else tot_g for u in sub]
     speeds = [max(1e-9, float(shares[u])) for u in sub]
     alloc_g = allocate_heterogeneous_blocks_minmax(speeds, caps_g, tot_g)
-    return cal, shares, [c * g for c in alloc_g]
+    return cluster, shares, [c * g for c in alloc_g]
 
 TRANSPORT_DIRECT_RING = 2
 
@@ -985,6 +985,13 @@ def resolve_transport_profile(bandwidth_bps: int | float, transport: str = "ibv"
     kind = _TRANSPORT_ALIASES.get(tr_key) or TransportKind(tr_key)
     bw, bw_i = float(bandwidth_bps), max(0, int(round(float(bandwidth_bps))))
     nom_gbs, g_lbl = max(0.05, (bw / 8e9) * 0.948), max(1, int(round(bw / 1e9)))
+    if kind in (TransportKind.IBV, TransportKind.NHI_ALIAS):
+        wire_kind = TransportKind.POINT_TO_POINT_RDMA if kind == TransportKind.IBV else TransportKind.POINT_TO_POINT_EL0_NHI
+        profile = _match_fleet_profile((wire_kind,), bw) or _match_fleet_profile((wire_kind,), 0)
+        if profile is not None:
+            if not bw_i or profile.bandwidth_bps == bw_i:
+                return profile
+            return replace(profile, bandwidth_bps=bw_i, rate_gbs=bw_i / 8e9)
     if kind == TransportKind.ROCE_RDMA:
         if (m := _match_fleet_profile((TransportKind.ROCE_RDMA,), bw)) is not None: return m
         return TransportProfile(f"roce_{g_lbl}g", TransportKind.ROCE_RDMA, nom_gbs, 4.0, 0.090, 512, 128, 134217728, True, True, 1.0, bw_i, 4.0, 6.0)
@@ -1016,17 +1023,18 @@ def resolve_transport_profile(bandwidth_bps: int | float, transport: str = "ibv"
 class DmaDriverCaps:
     page_bytes: int = 4096; bulk_stride_pages: int = 8; direct_ring_slots: int = 1024; gpu_ring_slots: int = 1024
     gen_slots: int = 4; desc_flush_entries: int = 240; max_wrs_per_desc: int = 24; lane_wr_depth: int = 254
-    max_row_strips: int = 16; hop_alpha_us: float = 2.90; doorbell_alpha_us: float = 0.015; db_gather_alpha_us: float = 2.0
+    max_row_strips: int = 16; hop_alpha_us: float = 0.0; doorbell_alpha_us: float = 0.0; db_gather_alpha_us: float = 0.0
     to_dict = _dc_to_dict
     @classmethod
     def from_transport_profiles(cls, profiles: Sequence[TransportProfile], *, structural: DmaDriverCaps | None = None) -> DmaDriverCaps:
         base, profs = structural if structural is not None else cls(), tuple(profiles)
         if not profs: return replace(base)
-        return replace(base, lane_wr_depth=min(max(1, int(p.lane_wr_depth)) for p in profs), hop_alpha_us=max(max(0.05, float(p.eff_hop_alpha_us)) for p in profs), doorbell_alpha_us=max(max(0.001, float(p.doorbell_alpha_us)) for p in profs), db_gather_alpha_us=max(max(0.5, float(p.db_gather_alpha_us)) for p in profs))
+        return replace(base, lane_wr_depth=min(max(1, int(p.lane_wr_depth)) for p in profs), hop_alpha_us=max(p.eff_hop_alpha_us for p in profs), doorbell_alpha_us=max(p.doorbell_alpha_us for p in profs), db_gather_alpha_us=max(p.db_gather_alpha_us for p in profs))
     @classmethod
     def from_mesh_stat(cls, stat: Mapping[str, Any]) -> DmaDriverCaps:
         dc = stat.get("dma_caps")
-        structural = cls.from_dict(dc) if (isinstance(dc, Mapping) and dc) else cls()
+        structural = cls(**{f.name: int(dc[f.name]) for f in fields(cls)
+                            if isinstance(dc, Mapping) and f.name in dc and isinstance(f.default, int)})
         raw_links = stat.get("map", {}).get("links") if isinstance(stat.get("map"), Mapping) else None
         if isinstance(raw_links, Sequence) and any(isinstance(e, Sequence) and not isinstance(e, (str, bytes)) and len(e) >= 4 and e[3] is not None for e in raw_links):
             if (profs := [resolve_transport_profile(float(e[2]) if (e[2] is not None and float(e[2]) > 0.0) else 40e9, str(e[3]) if (len(e) >= 4 and e[3] is not None) else "ibv") for e in raw_links if isinstance(e, Sequence) and not isinstance(e, (str, bytes)) and len(e) >= 3]):
@@ -1216,11 +1224,11 @@ __all__ = [
     "EngineHandoffSpec", "EngineSpec", "ExecutionContract", "FLEET_TRANSPORT_PROFILES", "FabricLinkEnvelope", "HwOperand", "InterDieSyncContract",
     "LocalKernelCost", "M4_PRO_NODE", "M5_MAX_NODE", "M5_ULTRA_NODE", "M6_NODE", "MmaUnitSpec", "NODE_REGISTRY",
     "NodeArch", "RTX_5090_NODE", "SyncPrimitiveSpec", "TGPlacementLaw", "TRANSPORT_DIRECT_RING", "TilingFeasibility", "TransportProfile",
-    "air_capability_fingerprint", "air_capability_for_node", "air_toolchain_hash", "allocate_heterogeneous_blocks_minmax", "calibrate_node_arch_from_points",
+    "air_capability_fingerprint", "air_capability_for_node", "air_toolchain_hash", "allocate_heterogeneous_blocks_minmax",
     "derive_active_die_bw", "derive_codec_bw", "derive_cut_comm_cost", "derive_gemv_mma_crossover_m", "derive_heterogeneous_shares",
     "derive_local_linear_cost", "derive_split_k", "derive_tiling_and_occupancy", "estimate_wire_transfer_us",
     "extract_fabric_link_envelope", "extract_link_summary_from_cluster",
     "find_air_toolchain", "get_node_arch", "isa_engine_id", "load_capabilities_db", "load_node_capabilities",
-    "load_node_registry_json", "query_host_wired_headroom_bytes", "rebalance_cluster_from_observations", "register_node_arch",
+    "load_node_registry_json", "query_host_wired_headroom_bytes", "rebalance_cluster", "register_node_arch",
     "resolve_node_arch_from_model", "resolve_transport_profile", "solve_inter_die_overlap", "solve_multipath_flow",
 ]

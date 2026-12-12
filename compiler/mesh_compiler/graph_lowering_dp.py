@@ -60,6 +60,7 @@ from .fabric_flow_ir import (
     InterconnectFabric, OpConcurrencyPlan, OuterAxisFissionPlan, PersistentKernelPlan, TpRankCandidate, TriggerSource,
 )
 from .hardware_model import (
+    CODOMAIN_TO_HW_OPERAND as _CODOMAIN_TO_HW_OPERAND,
     air_cache, air_capability_fingerprint,
     ClusterGraph, DmaDriverCaps, HwOperand, NodeArch, TransportProfile,
     derive_codec_bw, estimate_wire_transfer_us, extract_fabric_link_envelope, isa_engine_id,
@@ -106,10 +107,6 @@ _TENSOR_ATOM_INFO: dict[TensorAtom, tuple[ExecCodomain, float]] = {
     TensorAtom.ZERO: (ExecCodomain.ZERO, 0.0), TensorAtom.FP32: (ExecCodomain.F32, 4.0), TensorAtom.BF16: (ExecCodomain.BF16, 2.0),
     TensorAtom.FP8_E4M3: (ExecCodomain.FP8, 1.0), TensorAtom.INT8_SYM: (ExecCodomain.I8, 1.0), TensorAtom.STREAM_LUT_I8: (ExecCodomain.I8, 1.0),
     TensorAtom.INT4_SYM: (ExecCodomain.I4, 0.5), TensorAtom.NVFP4_E2M1: (ExecCodomain.FP4, 0.5),
-}
-_CODOMAIN_TO_HW_OPERAND: dict[ExecCodomain, HwOperand] = {
-    ExecCodomain.F16: HwOperand.F16, ExecCodomain.BF16: HwOperand.BF16, ExecCodomain.F32: HwOperand.F32, ExecCodomain.FP8: HwOperand.FP8,
-    ExecCodomain.I8: HwOperand.I8, ExecCodomain.FP4: HwOperand.FP4,
 }
 
 def _iter_codec_children(core: CodecExpr) -> tuple[CodecExpr, ...]:

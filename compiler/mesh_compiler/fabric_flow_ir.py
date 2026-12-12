@@ -309,7 +309,6 @@ class InterconnectFabric:
         if not stats and not extra_links:
             raise ValueError("InterconnectFabric.from_live_cluster_stats requires at least one live mesh-stat record or live link")
         raw_s: Optional[DmaDriverCaps] = None
-        peer_meas: dict[tuple[int, int], list[tuple[str, float, float] | None]] = {}
         peer_tr: dict[tuple[int, int], str] = {}
         map_links_seen: dict[tuple[int, int], list[tuple[int, str]]] = {}
         arches: dict[int, NodeArch] = {}
@@ -319,8 +318,7 @@ class InterconnectFabric:
             elif fallback_node_arch is not None and int(nid_k) not in arches:
                 arches[int(nid_k)] = fallback_node_arch
         for st in stats:
-            dc = st.get("dma_caps")
-            cur_s = DmaDriverCaps.from_dict(dc) if (isinstance(dc, Mapping) and dc) else DmaDriverCaps.from_mesh_stat(st)
+            cur_s = DmaDriverCaps.from_mesh_stat(st)
             if raw_s is None or int(cur_s.lane_wr_depth) > int(raw_s.lane_wr_depth):
                 raw_s = cur_s
             lnode = int(st.get("node", 0))
@@ -338,10 +336,6 @@ class InterconnectFabric:
                 pair = (min(lnode, pn), max(lnode, pn))
                 if pair not in peer_tr or tn == "direct-nhi":
                     peer_tr[pair] = tn
-                r_gbs = float(pr.get("rate_gbs", 0.0) or 0.0)
-                h_us = float(pr.get("hop_alpha_us", 0.0) or 0.0)
-                measured = (tn, r_gbs, h_us) if r_gbs > 0.0 and h_us > 0.0 else None
-                peer_meas.setdefault((lnode, pn), []).append(measured)
             local_pair_links: dict[tuple[int, int], list[tuple[int, str]]] = {}
             for e in ((st.get("map") or {}).get("links") or ()):
                 if not (isinstance(e, Sequence) and not isinstance(e, (str, bytes)) and len(e) >= 2):
@@ -368,14 +362,11 @@ class InterconnectFabric:
         links: list[InterconnectLink] = []
         link_idx = 0
         for (u, v) in sorted(map_links_seen):
-            for ci, (bps, tr_e) in enumerate(map_links_seen[(u, v)]):
+            for bps, tr_e in map_links_seen[(u, v)]:
                 prof = resolve_transport_profile(bps, tr_e)
                 profs.append(prof)
                 for s, d in ((u, v), (v, u)):
-                    # The local port reports its transmit-side calibration.
-                    measured = peer_meas.get((s, d), ())
-                    calibration = measured[ci] if ci < len(measured) else None
-                    trn, bw, lat = calibration or (tr_e, float(prof.rate_gbs), float(prof.latency_us))
+                    trn, bw, lat = tr_e, prof.rate_gbs, prof.latency_us
                     links.append(InterconnectLink(
                         f"mesh0_c{link_idx}_n{s}_to_n{d}", trn, bw, lat, True,
                         int(num_virtual_channels), s, d, 0, 0, bw, bw,
@@ -389,9 +380,11 @@ class InterconnectFabric:
             pair = (min(u, v), max(u, v))
             if pair in map_links_seen and not bool(ex.get("allow_parallel", False)):
                 continue
-            bw = max(0.05, float(ex.get("rate_gbs", 0.0) or 0.0))
-            lat = max(0.1, float(ex.get("latency_us", 0.0) or 0.0))
             trn = str(ex.get("transport", "tb4_ip")).strip().lower()
+            profile = {"pcie_gen5_x16": "pcie5_p2p", "nic_rail_tcp_zerocopy": "tcp"}.get(trn, trn)
+            prof = resolve_transport_profile(int(ex.get("bandwidth_bps") or 0), profile)
+            profs.append(prof)
+            bw, lat = prof.rate_gbs, prof.latency_us
             mech = TransferMechanism.POSTED_P2P_WRITE if "pcie" in trn else TransferMechanism.TB5_MESH0_RDMA_WRITE
             links.extend(
                 InterconnectLink(
