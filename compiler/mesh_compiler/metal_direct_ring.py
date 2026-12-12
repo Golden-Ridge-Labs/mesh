@@ -675,6 +675,7 @@ class Mesh0AotSession:
         )
         slab = self.op_slabs.get(owner_op_id)
         req_bytes = int(pt_plan.total_page_table_bytes)
+        bound_slab_off: int | None = None
         if (
             slab is not None
             and self.page_table_buf is not None
