@@ -24,7 +24,7 @@
   1. Fast-forward `studio-2` (`m5_ultra`) to merged `origin/main` and measure live silicon across `bf16`, `fp16_row`, `fp16_bk128`, `int8_row`, `int8_bk512`, `int4_bk512`, `int2_bk512`, `ref_ridge_auto54_ht_m2048_4096`, `ref_ridge_auto54_flat_m2048_4096`, `dead50k_m2048_4096_auto54`, and the `ref_dead*` anchors — verifying `BN=128` recovery, `auto54_ht` Pareto-dominating BF16 on BOTH `weight_bpe` (`<= 5.0`) and throughput, `auto54_flat` beating BF16, and `dead50k_m2048_4096_auto54` beating `100%` of M5 Ultra's dense `209.72 TOP/s` native `INT8` peak!
   2. Run live 5-node TB5 fleet certification (`bin/mesh-pareto-certify.py fleet --pools tb5 --git-rev origin/main`) once `studio-1` is free.
 
-- [\] **T5 (Unbreak All P0/P1 Historical Regressions From Forensic Audit `01a26bf2` — Eliminate Register/Occupancy Guessers, Unlock `128×128` Direct INT8, Restore Native ABI-v2 Hardware `I4`, Fix 1-SG Row Activation Encoder, Unify SM120 Warp-Grid & SLC Capabilities):**
+- [X] **T5 (Unbreak All P0/P1 Historical Regressions From Forensic Audit `01a26bf2` — Eliminate Register/Occupancy Guessers, Unlock `128×128` Direct INT8, Restore Native ABI-v2 Hardware `I4`, Fix 1-SG Row Activation Encoder, Unify SM120 Warp-Grid & SLC Capabilities):**
   1. **Delete direct-accumulator double-charging (`d66f5c49d`/`e8c43b69a`), `max(1, ...)` residency floor, and megakernel/occupancy guessers:** Derive exact live registers directly from `ScheduledTileProgram` + `NodeArch` (`tile_monoid_ir.py:1413-1444`, `graph_lowering_dp.py:4508,4534,4546,4549,4562`) — charging ONE accumulator tile when `air_stratum_gemm.py` aliases direct native accumulation (unlocking `128×128` for `INT8_ROW` & `FP16_ROW`!), removing the `max(1, ...)` zero-residency floor, removing `mega_extra_regs = 32 + 4*min(4, len(live_ops))` and hardcoded `0.75` occupancy cap, sharing the exact SM120 warp-grid layout from `scheduled_tile_ir.py` (eliminating the 25% fragment-term discrepancy at `tile_monoid_ir.py:1246-1249`), and propagating `slc_bytes` from `NodeArch` into `air_emitter.py:2276` (deleting the hardcoded `32 MiB` fallback).
   2. **Restore native ABI-v2 hardware `I4` operand execution (`cd2348113` `+23.6%` / `143.86 TOP/s` on Ultra):** Wire `air_stratum_gemm.py` + `scheduled_tile_ir.py` + `tile_monoid_ir.py` so standalone `int4` strata on ABI-v2 nodes with compatible packing execute directly through hardware `I8 × I4` TensorOps (zero unpack loop, zero unpack SRAM, zero unpack barriers) while retaining vectorized `i32` TG unpack for non-ABI-v2 / `int2` / `lut` / `rvq` / residual strata.
   3. **Fix `nax_activation.py` + `solver_dispatch.py:454` single-row-scale 1-SG / 128-live-SSA bottleneck (`ff3b5bad1` / `86ed19987`):** Replace 1-SG 128-SSA-value row retention with multi-SG streaming row reduction sized from `NodeArch` (`warp_size`, `max_warps_per_cu`, `reg_file_bytes`), cutting `INT8_ROW`/`FP16_ROW` activation encoding from `~153 µs` down toward `~25–35 µs` on M5 Max!
@@ -34,6 +34,10 @@
   - Fresh read-only independent `gpt-6.3-astra` review (`author != reviewer`) reproducing the Review #10 counterexamples, SM120 carry-window MMA count, multi-op coupling frontier, `ScheduledTileProgram` single-source accounting, and live M5 Ultra silicon results, promoting `T1`–`T3` and Checklist 13 `Z1`–`Z4` to `[X]`.
 
 - [\] **T6 (Independent Review #11, session `01a26c2d` on `03746077d`)** Unify mixed SM120 staging (B1), admit cancelling K runs (B2), preserve compact N supports (B3) and size row activation against register residency (B4).
+
+- [ ] **T7 (Review #12)** Skip ZERO staging and CUDA pipelines (R12-1) and discover arbitrary cancelling K-block sets for joint codec assignment (R12-2).
+
+Independent Review #12 signed off T5 (Codex gpt-6.3-astra session 01a26c3e, b5a7ea29a, 2026-12-12, register accounting, native I4 lowering and row activation).
 
 ## Local implementation evidence, 2026-12-12
 
