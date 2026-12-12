@@ -50,7 +50,7 @@ from .codec_algebra import (
     RAD_FWHT64_BASIS, RadixSpec, RecurrentCarryCodec, SparseOutlierSplit,
     OutputRowSupport, StreamLutCode, TensorMoments, WaterfillingBreakpointTable, antithetic_fwht64_basis, calibrate_kl_from_mse, codec_expr_structure,
     recover_walsh_row64, resolve_k_axis_block_split_strata, walsh_row_mask64,
-    effective_bpe, evaluate_bilinear_pair, evaluate_codec_expr, evaluate_operator_moments,
+    effective_bpe, evaluate_bilinear_pair, evaluate_operator_moments, wire_codec_times_us,
     is_forbidden_dense_int8_codec, is_homomorphic_for_monoid, lower_expr_to_descriptor, LowRankSupport, price_chain_homomorphic_flow,
     solve_compositional_codec_dp, solve_operand_tuple_dp, synthesize_waterfilling_breakpoint_table, to_bilinear_terms,
     unwrap_codec_transforms,
@@ -611,7 +611,7 @@ class GraphLoweringPlan:
 
 
 def _eff_dram_bytes_per_us(node: NodeArch) -> float:
-    return max(1e-6, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency) * 1e3)
+    return max(1e-6, float(node.total_dram_bw_gbs) * 1e3)
 
 
 def _nax_activation_seam_us(
@@ -835,6 +835,7 @@ class _NodeSpec:
     index_map_preserves_last_axis: bool = False
     ir_node: IRNode | None = field(default=None, compare=False)
     index_pullback: LayoutMorphism | None = None
+    rhs_is_parameter: bool = False
 
 
 def _extract_mixed_radix_from_codec(wc: Any) -> MixedRadixPack | None:
@@ -1271,7 +1272,8 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
     w_sg = tuple(str(x) for x in raw_sg if str(x)) if isinstance(raw_sg, (tuple, list)) else ()
     im_pres_last = _index_map_preserves_last_axis(op, ir_node, fin, fout)
     eff_scalar_norm = bool((ad.scalar_norm_weight if ad.scalar_norm_weight is not None else False) or ad.egraph_uniform_factor_commutable)
-    return _NodeSpec(idx, nid, op_kind, op, batch, m_dim, n_dim, k_dim, out_elems, sup_ep, _infer_scan_gain_mode(ir_node, op), mk, eff_scalar_norm, causal, d_k, d_v, kv_len, tp, ec, sc, w_had, w_f32, w_zero, wc, eff_wc, w_bdom, kvc, in_f32, out_f32, wire_had, lidx, w_osplit, w_rp, w_qa, w_sg, im_pres_last, ir_node, pullback)
+    rhs_is_parameter = len(ir_node.inputs) > 1 and _is_weight_value(values.get(ir_node.inputs[1]))
+    return _NodeSpec(idx, nid, op_kind, op, batch, m_dim, n_dim, k_dim, out_elems, sup_ep, _infer_scan_gain_mode(ir_node, op), mk, eff_scalar_norm, causal, d_k, d_v, kv_len, tp, ec, sc, w_had, w_f32, w_zero, wc, eff_wc, w_bdom, kvc, in_f32, out_f32, wire_had, lidx, w_osplit, w_rp, w_qa, w_sg, im_pres_last, ir_node, pullback, rhs_is_parameter)
 
 
 def _infer_specs_for_graph(ir_graph: MeshIRGraph) -> list[_NodeSpec]:
@@ -1662,9 +1664,11 @@ def _price_tile_domain(
     *, ceiling_us: float = math.inf,
 ) -> TileMonoidProgram | None:
     req_cd = _linear_port_codomain(spec, in_state, node)
-    ckey = (air_capability_fingerprint(node), spec.idx, spec.eff_weight_codec, in_state, out_state, eff_dp_ep, eid, req_cd)
+    ckey = (air_capability_fingerprint(node), spec.idx, spec.rhs_is_parameter, spec.eff_weight_codec, in_state, out_state, eff_dp_ep, eid, req_cd)
     if (cached := plan_cache.get(ckey)) is None:
         built = _build_tile_program_for_node(spec, in_state, out_state, epilogue_ops=eff_dp_ep)
+        if built.rhs_is_parameter != spec.rhs_is_parameter:
+            built = dc_replace(built, rhs_is_parameter=spec.rhs_is_parameter)
         if (eid == "gpu" and in_state.is_bf16 and node.supports_isa(LoweringISA.APPLE_NAX)
                 and isinstance(built.op, ContractOp) and built.batch == 1 and not built.op.trans_a
                 and built.indirect_domain is None and isinstance(built.weight_codec, CodecExpr)
@@ -1739,11 +1743,7 @@ def compute_physical_wire_transfer_cost(
         n_pg = max(1, (max(1, (ne + 63) // 64) + bpp - 1) // bpp)
         wb = float(n_pg * pg_b)
         if codec_expr is not None and node is not None:
-            inf_link = DirectedLink(0, 1, 1, 1e9, 0.0)
-            _, _, _kl, c_enc_us = evaluate_codec_expr(
-                codec_expr, m=1, n=max(64, ne), k=64, node_arch=node,
-                basis_hoisted=bool(basis_hoisted), depth_L=1, link=inf_link, pipelined=True,
-            )
+            c_enc_us = sum(wire_codec_times_us(codec_expr, node, ne, basis_hoisted=basis_hoisted))
             eff_dbw = float(dram_bytes_per_us) if dram_bytes_per_us is not None else _eff_dram_bytes_per_us(node)
             t_codec_us = _transfer_codec_time_us(float(c_enc_us), ne, eff_dbw, is_fwht64_exit, is_fwht64_i8_exit)
         else:
@@ -1772,7 +1772,7 @@ def _evaluate_node_choices(
             cluster=cluster, fabric=fabric, transport_profile=transport_profile, dma_caps=caps,
             node=node, link_bw_hint_gbs=link_bw_hint_gbs, context=f"Transfer op {spec.node_id!r}",
         )
-        lbw, llat = max(0.1, env.bw_gbs), env.latency_us
+        lbw, llat = env.bw_gbs, env.latency_us
         ck, reduction_kind, max_wire_kl, raw_wc, raw_wce = _transfer_node_meta(spec)
         pinned_expr = _resolve_explicit_codec_pin(raw_wc, raw_wce)
         is_fwht64_i8_exit = out_state.is_fwht64 and out_state.is_i8 and (int(spec.n) == 64 or out_state.has_blk64_scale)
@@ -1789,7 +1789,7 @@ def _evaluate_node_choices(
                 cand_exprs.append(pinned_expr)
         elif can_comp and max_wire_kl > 0.0:
             for pt in solve_compositional_codec_dp(
-                DirectedLink(0, 1, 1, max(0.1, lbw), max(0.0, llat)),
+                DirectedLink(0, 1, 1, lbw, max(0.0, llat)),
                 depth_L=1, m=1, n=max(64, int(spec.out_elems)), k=64, op_chain=op_chain or None, node=node,
             ):
                 if float(pt.kl) > max_wire_kl + 1e-12 or codec_expr_structure(pt.expr).requires_aot:
@@ -1810,14 +1810,13 @@ def _evaluate_node_choices(
         dram_bw = _eff_dram_bytes_per_us(node)
         x_opts: list[tuple[OpNodeLoweringChoice, float]] = []
         seen_tags: set[CodecExpr] = set()
-        inf_link = DirectedLink(0, 1, 1, 1e9, 0.0)
         for c_expr in cand_exprs:
             cand_wc = c_expr
             if cand_wc in seen_tags:
                 continue
             seen_tags.add(cand_wc)
             if is_compressed_wire_codec(cand_wc):
-                _, _, c_kl, _ = evaluate_codec_expr(c_expr, m=1, n=max(64, spec.out_elems), k=64, node_arch=node, basis_hoisted=in_state.is_fwht64, depth_L=1, link=inf_link, pipelined=True)
+                c_kl = calibrate_kl_from_mse(evaluate_operator_moments(c_expr).rel_mse(depth_L=1), temperature=0.7, depth_L=1)
                 if pinned_expr is None and float(c_kl) > max_wire_kl + 1e-12: continue
             _, _, _, x_us = compute_physical_wire_transfer_cost(
                 spec.out_elems, cand_wc, codec_expr=c_expr, raw_bytes_per_elem=in_state.bytes_per_elem,
@@ -1859,11 +1858,6 @@ def _evaluate_node_choices(
     elif isinstance(op, Stream2COp) and op.is_standard_softmax and (out_state.basis != in_state.basis or out_state.bytes_per_elem < 2.0):
         fused_pack, ep_us = True, _fused_enc_us(out_state.basis == in_state.basis)
     ep_r = round(ep_us, 4)
-    ant_tie_us = (
-        -0.0001
-        if (isinstance(op, ContractOp) and spec.w_is_had and int(spec.layer_idx) > 0 and isinstance(in_state.basis, Fwht64Basis) and (int(in_state.basis.walsh_row) & 63) == (int(spec.layer_idx) & 63))
-        else 0.0
-    )
     out = []
     engines = ["gpu"]
     if isinstance(op, ContractOp):
@@ -1904,7 +1898,7 @@ def _evaluate_node_choices(
                 if act_codec not in pairs:
                     pairs[act_codec] = evaluate_bilinear_pair(act_codec, w_ce, node_arch=node, m=spec.m, n=spec.n, k=spec.k)
                 pair = pairs[act_codec]
-            duration = round(max(node.engine_spec(eid).launch_alpha_us, tile.est_us + extra + ep_us) + ant_tie_us, 4)
+            duration = round(max(node.engine_launch_us(eid), tile.est_us + extra + ep_us), 4)
             out.append((OpNodeLoweringChoice(spec.node_id, spec.op_kind, in_state, out_state, tile,
                         tile.lowering_isa, duration, fused_pack, prog, weight_codec=w_ce, bilinear_pair=pair,
                         activation=activation, epilogue=eff_dp_ep), ep_r))
@@ -3713,10 +3707,8 @@ def _solve_collective_plans_into_ledger(
         any_prod_fused_had = any(has_fused_prod and (cols % 64) == 0 and (p_tn % 64) == 0 for _, _, _, p_tn, _, _ in prod_cands)
         can_comp = _can_compress_transfer(ck, reduction_kind, shard_el, elem_b == 2 and (not bool(st_in.is_quantized) or any_prod_fused_had))
         dp_ex = op.attrs.dp_wire_codec
-        inter_lks = [lk for lk in eff_fab.links if not lk.is_intra_node] or list(eff_fab.links)
-        if not inter_lks: raise ValueError(f"InterconnectFabric {eff_fab.fabric_id!r} has no links for collective op {op.op_id!r}")
-        fab_bw = max(0.1, sum(float(lk.effective_bw_gbs()) for lk in inter_lks) / len(inter_lks))
-        fab_lat = max((float(lk.latency_us) for lk in inter_lks), default=float(eff_caps.hop_alpha_us))
+        envelope = extract_fabric_link_envelope(fabric=eff_fab, dma_caps=eff_caps, node=node, context=op.op_id)
+        fab_bw, fab_lat = envelope.bw_gbs, envelope.latency_us
         wire_had_ok_c = bool(ma.egraph_wire_hadamard_legal if ma.egraph_wire_hadamard_legal is not None else reduction_kind in (MonoidKind.SUM, MonoidKind.OVERWRITE))
         def _coll_codec_legal(cx: CodecExpr) -> bool:
             c_had = any(b.is_hadamard for b in unwrap_codec_transforms(cx).ortho_bases)
@@ -3766,7 +3758,6 @@ def _solve_collective_plans_into_ledger(
                 placements[cx] = subset, tuple(p for p in eff_parts if p.node_id in selected) or eff_parts
         best_cexec, best_wc, best_fused, best_prod_plan, best_key = None, dedup_cands[0], False, (prod_op.plan if prod_op is not None else None), (float("inf"), float("inf"))
         sram_cap_c = int(node.primary_cu.usable_sram_bytes)
-        inf_link_c = DirectedLink(0, 1, 1, 1e9, 0.0)
         for p_plan, p_us, p_tm, p_tn, p_grow, p_gcol in prod_cands:
             p_can_fused_had = bool(has_fused_prod and (cols % 64) == 0 and (p_tn % 64) == 0 and (p_tm * p_tn * 2 + (p_tm + p_tn) * 4 <= sram_cap_c))
             for cand_wc in dedup_cands:
@@ -3788,11 +3779,11 @@ def _solve_collective_plans_into_ledger(
                     )
                 t_codec_us, c_kl = 0.0, 0.0
                 if c_is_comp:
+                    c_kl = calibrate_kl_from_mse(evaluate_operator_moments(cand_wc).rel_mse(depth_L=1), temperature=0.7, depth_L=1)
                     for st in cand_plan.stages:
-                        st_el = max(64, int(st.shard_bytes) // elem_b)
-                        _, _, st_kl, st_enc_us = evaluate_codec_expr(cand_wc, m=1, n=st_el, k=64, node_arch=node, basis_hoisted=bool(st_in.is_fwht64), depth_L=1, link=inf_link_c, pipelined=True)
-                        t_codec_us += _transfer_codec_time_us(float(st_enc_us), st_el, dram_bw_c, out_is_fwht64_exit, out_is_fwht64_i8)
-                        c_kl = max(c_kl, float(st_kl))
+                        st_el = int(st.shard_bytes) // elem_b
+                        st_enc_us = sum(wire_codec_times_us(cand_wc, node, st_el, basis_hoisted=bool(st_in.is_fwht64)))
+                        t_codec_us += _transfer_codec_time_us(st_enc_us, st_el, dram_bw_c, out_is_fwht64_exit, out_is_fwht64_i8)
                     if pinned_expr is None and not out_is_fwht64_exit and c_kl > max_wire_kl + 1e-12: continue
                     if c_fused:
                         t_codec_us = max(0.0, t_codec_us - float(node.launch_alpha_us) - (2.0 * float(shard_el) * 2.0) / dram_bw_c)
@@ -3848,7 +3839,7 @@ def solve_cache_bounded_outer_fission(
     """Law 3: Cache-bounded outer-axis fission & software pipelining for ANY (Compute_t, AsyncOp_t) DAG."""
     cache_cap = sum(max(int(d.slc_bytes), int(d.l2_bytes)) for d in node.dies)
     cache_bw = sum(float(d.slc_bw_gbs if (d.slc_bytes > 0 and d.slc_bw_gbs > 0.0) else d.l2_bw_gbs) for d in node.dies)
-    dram_bw = max(1.0, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency))
+    dram_bw = max(1.0, float(node.total_dram_bw_gbs))
     launch_us = float(node.launch_alpha_us)
     xfers = [op for op in final_ops if isinstance(_solved_op_tile_op(op), TransferOp)]
     outer_ext = 0
@@ -4201,7 +4192,7 @@ def solve_dag_execution_schedule(
         dur_op = (
             float(cex_m.est_us)
             if (cex_m is not None and float(cex_m.est_us) > 0.0)
-            else max(0.05, float(op.est_us) - float(node.launch_alpha_us))
+            else max(0.0, float(op.est_us) - float(node.launch_alpha_us))
         )
         # Charge real physical engine capacity (fraction of CUs occupied by this op's grid):
         # low-occupancy independent streams overlap on shared CUs, while full-GPU ops serialize.
@@ -4211,7 +4202,7 @@ def solve_dag_execution_schedule(
             bm_u = max(1, int(op.plan.bm))
             bn_u = max(1, int(op.plan.bn))
             g_tgs = max(1, ((max(1, int(op.tile_program.m)) + bm_u - 1) // bm_u) * ((max(1, int(op.tile_program.n)) + bn_u - 1) // bn_u) * max(1, int(op.plan.split_factor)))
-            op_utils[op.op_id] = min(1.0, max(0.05, float(g_tgs) / float(total_cus)))
+            op_utils[op.op_id] = min(1.0, float(g_tgs) / float(total_cus))
         else:
             op_utils[op.op_id] = 1.0
         deps_op = tuple(dict.fromkeys(edge_prod_op[e] for e in op.in_edges if e in edge_prod_op and edge_prod_op[e] != op.op_id))
@@ -4279,12 +4270,12 @@ def _persistent_barrier_us(node: NodeArch, grid_tgs: int, *, cross_domain: bool 
     is_xd = (df.active_domain_count(grid_tgs) > 1) if cross_domain is None else bool(cross_domain)
     if is_xd:
         dev_sync = df.sync_primitive("device")
-        xdie_us = float(dev_sync.latency_us) if dev_sync is not None else float(df.cross_die_fence_us)
+        xdie_us = node.sync_us(dev_sync)
         dom_counts = df.domain_tg_counts(grid_tgs)
         part_tgs = sum(dom_counts)
     else:
         dom_sync = df.sync_primitive("domain")
-        xdie_us = float(dom_sync.latency_us) if dom_sync is not None else 0.0
+        xdie_us = node.sync_us(dom_sync)
         part_tgs = int(grid_tgs)
     l2_rt_us = 2.0 * (float(node.primary_die.l2_latency_ns) * 1e-3 if not is_xd else float(node.primary_die.dram_latency_ns) * 1e-3)
     return 2.0 * wg_us + l2_rt_us + xdie_us + (4.0 / (max(0.5, float(node.primary_cu.clock_ghz)) * 1e3)) * float(part_tgs)
@@ -4373,6 +4364,7 @@ def _estimate_cross_domain_exchange_us(
     *,
     in_bytes: int,
     domain_split_mode: DomainSplitMode,
+    split_partial_bytes: int = 0,
     input_names: Sequence[str] = (),
 ) -> float:
     if active_doms <= 1:
@@ -4390,14 +4382,16 @@ def _estimate_cross_domain_exchange_us(
         coh_r_bw = max(1.0, float(coh_ap.read_bw_gbs))
         alpha_fab_us = float(coh_ap.latency_ns) * 1e-3
     else:
-        coh_w_bw = max(1.0, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency))
+        coh_w_bw = max(1.0, float(node.total_dram_bw_gbs))
         coh_r_bw = coh_w_bw
-        alpha_fab_us = float(df.cross_die_fence_us)
+        alpha_fab_us = node.cross_die_fence_us
     l2_dom_bw = max(1.0, float(node.primary_die.l2_bw_gbs))
     l2_dom_cap = max(1, int(node.primary_die.l2_bytes))
-    dram_dom_bw = max(1.0, float(node.primary_die.dram_bw_gbs) * float(node.mem_bw_efficiency))
+    dram_dom_bw = max(1.0, float(node.primary_die.memory_ceiling_gbs))
     intra_inv = df.intra_dispatch_invalidates_remote_l2()
     total_xd_us = 0.0
+    if split_partial_bytes and not intra_inv and domain_split_mode == DomainSplitMode.TILE_REPLICATED:
+        total_xd_us += split_partial_bytes * (1 / min(dram_dom_bw, coh_w_bw) + 1 / min(dram_dom_bw, coh_r_bw)) * 1e-3
     line_b = max(1, int(df.coherence_line_bytes))
     rep_in_bytes = 0
     if not intra_inv:
@@ -4476,7 +4470,7 @@ def solve_persistent_kernel_plan(
     ws = max(1, int(cu.warp_schedulers))
     max_nsg = min(ws, max(1, int(cu.max_threads_per_tg) // warp_sz))
     min_tile = 16
-    dram_bw = max(1.0, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency))
+    dram_bw = max(1.0, float(node.total_dram_bw_gbs))
     l2_bw = max(1.0, sum(float(d.l2_bw_gbs) for d in node.dies))
     in_bytes = sum(int(edges[nm].nbytes) for nm in input_names if nm in edges)
     out_bytes = sum(int(edges[nm].nbytes) for nm in output_names if nm in edges)
@@ -4506,7 +4500,6 @@ def solve_persistent_kernel_plan(
         default=1,
     )
     mega_extra_regs = 32 + 4 * min(4, len(live_ops)) + (28 * (n_nax_ops - 1) if (has_split_k and n_nax_ops >= 2) else 0)
-    alpha_db = 0.65
 
     best_plan: PersistentKernelPlan | None = None
     best_cost = math.inf
@@ -4562,11 +4555,11 @@ def solve_persistent_kernel_plan(
                             continue
                         safe_occ = max(1, min(int(p0.active_tgs_per_cu), coop_occ_cap))
                         n_tiles = max(1, int(prog.batch)) * math.ceil(M / bm) * math.ceil(N / bn) * op_sf
-                        body_us = max(0.05, (float(p0.est_us) - float(node.launch_alpha_us)) * s1_share)
+                        body_us = max(0.0, (float(p0.est_us) - float(node.launch_alpha_us)) * s1_share)
                         cands_i.append((bm, bn, op_bk, n_tiles, safe_occ, body_us, safe_occ, int(p0.sram_bytes), (prog, op_mode, op_cd, op_sf, s1_share)))
             elif op.attrs.split_stage == SplitStage.FINAL:
                 numel = max(1, int(prog.batch) * int(prog.m) * int(prog.n))
-                body_us = max(0.05, float(op.est_us) - float(node.launch_alpha_us))
+                body_us = max(0.0, float(op.est_us) - float(node.launch_alpha_us))
                 safe_occ = max(1, min(max(1, int(cu.max_warps_per_cu) // nsg), coop_occ_cap))
                 n_tiles = max(1, math.ceil(numel / max(1, threads)))
                 cands_i.append((0, 0, 0, n_tiles, safe_occ, body_us, safe_occ, 0, None))
@@ -4577,7 +4570,7 @@ def solve_persistent_kernel_plan(
                     1, nsg, False, split_override=1, exec_mode=ExecutionMode.VECTOR, lowering_isa=LoweringISA.APPLE_SIMT,
                     extra_regs=mega_extra_regs,
                 )
-                body_us = max(0.05, (float(p.est_us) - float(node.launch_alpha_us)) if p is not None else ((float(numel) * 4.0 / (l2_bw * 1e9)) * 1e6))
+                body_us = max(0.0, (float(p.est_us) - float(node.launch_alpha_us)) if p is not None else ((float(numel) * 4.0 / (l2_bw * 1e9)) * 1e6))
                 safe_occ = max(1, min(int(p.active_tgs_per_cu) if p is not None else max(1, int(cu.max_warps_per_cu) // nsg), coop_occ_cap))
                 n_tiles = max(1, math.ceil(numel / max(1, threads))) if isinstance(top, PointwiseOp) else max(1, int(prog.batch) * int(prog.m))
                 cands_i.append((0, 0, 0, n_tiles, safe_occ, body_us, safe_occ, int(p.sram_bytes) if p is not None else 0, None))
@@ -4646,7 +4639,7 @@ def solve_persistent_kernel_plan(
                 )
                 eval_cus = max(1, int(eval_node.total_cus))
                 if eval_node is not node:
-                    act_dram = max(1.0, float(eval_node.total_dram_bw_gbs) * float(eval_node.mem_bw_efficiency))
+                    act_dram = max(1.0, float(eval_node.total_dram_bw_gbs))
                     act_l2 = max(1.0, float(sum(d.l2_bw_gbs for d in eval_node.dies)))
                     eff_t_io = ((2.0 * float(in_bytes + out_bytes) / (act_dram * 1e9)) + (float(in_bytes + wb_bytes * 2) / (act_l2 * 1e9))) * 1e6
                 else:
@@ -4688,7 +4681,7 @@ def solve_persistent_kernel_plan(
                                         lowering_isa=LoweringISA.APPLE_NAX, exec_codomain_override=c_cd,
                                         extra_regs=mega_extra_regs, max_occ_per_cu=min(occ_g_cap, safe_occ),
                                     )
-                                    cached_b = max(0.05, (float(p_g.est_us) - float(eval_node.launch_alpha_us)) * c_s1_sh) if p_g is not None else body_us
+                                    cached_b = max(0.0, (float(p_g.est_us) - float(eval_node.launch_alpha_us)) * c_s1_sh) if p_g is not None else body_us
                                     occ_body_cache[ck] = cached_b
                                 eff_body = cached_b
                             elif eval_node is not node:
@@ -4729,7 +4722,7 @@ def solve_persistent_kernel_plan(
                         bar_us = _persistent_barrier_us(node, G, cross_domain=False)
                         n_bars = n_op_bars + (1 if in_bytes > 0 else 0) + (1 if wb_bytes > 0 else 0)
                         cand_modes: list[tuple[KernelExecutionMode, bool, str, tuple[str, ...], str, float, float, float, bool]] = [
-                            (KernelExecutionMode.SINGLE_DOMAIN, False, "none", (), "domain", float(n_bars) * bar_us, 0.0, alpha_db, False),
+                            (KernelExecutionMode.SINGLE_DOMAIN, False, "none", (), "domain", float(n_bars) * bar_us, 0.0, 0.0, False),
                         ]
                     else:
                         row_local = (not has_split_k) and _can_row_partition_across_domains(
@@ -4757,18 +4750,18 @@ def solve_persistent_kernel_plan(
                         )
                         t_xd_us = _estimate_cross_domain_exchange_us(
                             xd_edges, live_ops, edges, chosen_tiles, node, active_doms,
-                            in_bytes=in_bytes, domain_split_mode=dom_split, input_names=input_names,
+                            in_bytes=in_bytes, domain_split_mode=dom_split, input_names=input_names, split_partial_bytes=split_partial_bytes,
                         )
                         if split_partial_bytes > 0 and dom_split == DomainSplitMode.TILE_REPLICATED and not df.intra_dispatch_invalidates_remote_l2():
                             # Uncached system_coherent.volatile FP32 partial-sum write+read + cross-die drain/invalidate per split slice
-                            t_xd_us += (2.0 * float(split_partial_bytes) / (max(1.0, dram_bw * 0.15) * 1e9)) * 1e6 + 2.0 * float(max_split_factor) * bar_xd_us
+                            t_bar_common += 2.0 * float(max_split_factor) * bar_xd_us
                         cand_modes = []
                         if geom_kind == "unpinned" and ec.single_dispatch_spans_domains:
                             needs_prb = pl.mapping_kind == MappingKind.HARDWARE_PROBE
-                            probe_tax = (0.05 * bar_xd_us) if needs_prb else 0.0
-                            cand_modes.append((KernelExecutionMode.DIE_PARTITIONED, True, dom_split, xd_edges, sync_mode, t_bar_common + probe_tax, t_xd_us, alpha_db, needs_prb))
+                            probe_tax = node.primary_die.l2_latency_ns * 1e-3 if needs_prb else 0.0
+                            cand_modes.append((KernelExecutionMode.DIE_PARTITIONED, True, dom_split, xd_edges, sync_mode, t_bar_common + probe_tax, t_xd_us, 0.0, needs_prb))
                         elif geom_kind == "multi_dispatch" and ec.supports_independent_domain_megakernels:
-                            alpha_md = alpha_db + float(active_doms) * (float(node.launch_alpha_us) / 256.0)
+                            alpha_md = float(active_doms) * node.launch_alpha_us
                             cand_modes.append((KernelExecutionMode.MULTI_DISPATCH_DOMAIN, True, dom_split, xd_edges, sync_mode, t_bar_common, t_xd_us, alpha_md, False))
 
                     for exec_mode, dom_part, dom_split, xd_edges, sync_mode, t_bar_us, t_xd_us, eff_alpha, req_probe in cand_modes:
@@ -4780,7 +4773,7 @@ def solve_persistent_kernel_plan(
                                 num_subgroups=nsg,
                                 threads_per_tg=threads,
                                 op_tile_shapes=tuple(chosen_tiles),
-                                est_total_us=round(total_us, 4),
+                                est_total_us=total_us, synchronization_us=t_bar_us + eff_alpha,
                                 max_coresident_tgs=max_g_nsg,
                                 active_domains=active_doms,
                                 domain_tg_counts=dom_counts,
@@ -4836,20 +4829,20 @@ def solve_execution_lowering_plan(
         else None
     )
     est_comp = (
-        max(0.05, float(est_makespan_us))
+        max(0.0, float(est_makespan_us))
         if (est_makespan_us is not None and float(est_makespan_us) > 0.0)
-        else sum(max(0.05, float(op.est_us) - float(node.launch_alpha_us)) for op in live_ops)
+        else sum(max(0.0, float(op.est_us) - float(node.launch_alpha_us)) for op in live_ops)
     )
     in_b = sum(int(edges_m[nm].nbytes) for nm in in_names if nm in edges_m)
     out_b = sum(int(edges_m[nm].nbytes) for nm in out_names if nm in edges_m)
     wb_b = sum(int(sz) for s, d, sz in writeback_pairs if sz > 0 and s != d)
-    dram_bw_icb = max(1.0, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency))
+    dram_bw_icb = max(1.0, float(node.total_dram_bw_gbs))
     wb_icb_us = (2.0 * float(wb_b) / (dram_bw_icb * 1e9)) * 1e6 if wb_b > 0 else 0.0
     inv_sync = node.die_fabric.invalidating_sync_primitive()
-    icb_stage_alpha = (float(inv_sync.latency_us) + float(inv_sync.host_alpha_us)) if inv_sync is not None else float(node.launch_alpha_us)
+    icb_stage_alpha = node.sync_us(inv_sync) if inv_sync is not None else float(node.launch_alpha_us)
     n_icb_stages = len(live_ops) + (1 if in_b > 0 else 0) + (1 if out_b > 0 else 0) + (1 if wb_b > 0 else 0) + 1
     icb_disp_us = icb_stage_alpha * float(n_icb_stages)
-    t_icb_est = 0.65 + est_comp + wb_icb_us + icb_disp_us
+    t_icb_est = est_comp + wb_icb_us + icb_disp_us
     # Persistent megakernel vs persistent ICB vs direct CB selected strictly by modeled cost
     # (zero num_streams > 1 transport gates!).
     use_mega = mega_plan is not None and float(mega_plan.est_total_us) <= t_icb_est
@@ -4858,12 +4851,12 @@ def solve_execution_lowering_plan(
     trigger = TriggerSource.RDMA_EPOCH if first_is_xfer else TriggerSource.CPU_SLC_DOORBELL
     watchdog_budget_us = 2_000_000.0
     if transport is ExecutionTransport.PERSISTENT_MEGAKERNEL and mega_plan is not None:
-        disp_ov = _persistent_barrier_us(node, mega_plan.grid_tgs, cross_domain=(mega_plan.active_domains > 1)) * float(len(live_ops))
-        eff_comp = max(0.0, float(mega_plan.est_total_us) - disp_ov - 0.65)
+        disp_ov = mega_plan.synchronization_us
+        eff_comp = mega_plan.est_total_us - disp_ov
     else:
         disp_ov = icb_disp_us
-        eff_comp = est_comp
-    trig_ov = 0.0 if trigger is TriggerSource.RDMA_EPOCH else (0.65 if transport in (ExecutionTransport.PERSISTENT_MEGAKERNEL, ExecutionTransport.PERSISTENT_ICB) else 32.0)
+        eff_comp = est_comp + wb_icb_us
+    trig_ov = 0.0 if trigger is TriggerSource.RDMA_EPOCH else node.primary_die.slc_latency_ns * 1e-3
     win = max(64, min(2048, int(watchdog_budget_us / max(eff_comp + disp_ov + trig_ov, 10.0))))
     bar_mask = tuple(bool(op_plans[op.op_id].barrier_before) for op in live_ops if op.op_id in op_plans)
     return ExecutionLoweringPlan(

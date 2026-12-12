@@ -28,7 +28,7 @@ from .codec_algebra import (
 )
 from .eager_guard import allow_compiler_frontend
 from .codec_micro_ir import lower_codec_expr
-from .hardware_model import ClusterGraph, HwOperand, M5_ULTRA_NODE, NodeArch, derive_cut_comm_cost
+from .hardware_model import ClusterGraph, HwOperand, M5_ULTRA_NODE, NodeArch, derive_cut_comm_cost, extract_fabric_link_envelope
 
 if TYPE_CHECKING:
     from .graph_lowering_dp import SolvedTileGraph
@@ -43,7 +43,7 @@ class LayerCodecSpec:
     is_recurrent: bool = False
     domain: DataDomain = DataDomain.WEIGHT; seq_len: int = 4096; hot_window: int = 128; key_value_tied: bool = False
     kv_mode: str = "standard"; kv_storage_factor: float | None = None; window_len: int = 0; basis_hoisted_qk: bool = True
-    comm_cut_left: tuple[Any, ...] = (); comm_cut_right: tuple[Any, ...] = (); link_gbs: float = 10.0; link_latency_us: float = 1.5
+    comm_cut_left: tuple[Any, ...] = (); comm_cut_right: tuple[Any, ...] = (); link_gbs: float | None = None
     pipelined: bool = True; in_switch_reduce: bool = False; error_feedback: bool = False; has_hessian: bool = False; hessian_64: Any = None
     act_moments: TensorMoments | None = None
     act_codec: CodecExpr | None = None
@@ -96,7 +96,7 @@ def _build_layer_frontier(
     cost_fn: Callable[[LayerCodecCandidate], Sequence[float]] | None = None,
     resource_fn: Callable[[LayerCodecCandidate], float] | None = None,
 ) -> list[LayerCodecCandidate]:
-    eff_bw, n_el, energies, rr, use_cut = max(node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e9, 1.0), _spec_elems(spec), None, "rtn", False
+    eff_bw, n_el, energies, rr, use_cut = max(node.total_dram_bw_gbs * 1e9, 1.0), _spec_elems(spec), None, "rtn", False
     cands: list[CodecExpr]
     wire_link: ca.DirectedLink | None = None
     if spec.domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
@@ -121,8 +121,10 @@ def _build_layer_frontier(
             if (lgbs := cluster.cut_capacity_gbs(spec.comm_cut_left, spec.comm_cut_right)) <= 0.0:
                 raise NoFeasiblePlanError(f"Disconnected cut for wire spec {spec.name!r}: {spec.comm_cut_left} -> {spec.comm_cut_right}")
             llat = cluster.subgroup_diameter_us(tuple(dict.fromkeys((*spec.comm_cut_left, *spec.comm_cut_right))))
-        else: lgbs, llat = float(spec.link_gbs), float(spec.link_latency_us)
-        wire_link = ca.DirectedLink(0, 1, 1, max(0.1, float(lgbs)), max(0.0, float(llat)))
+        else:
+            env = extract_fabric_link_envelope(cluster=cluster, node=node, link_bw_hint_gbs=spec.link_gbs, context=spec.name)
+            lgbs, llat = env.bw_gbs, env.latency_us
+        wire_link = ca.DirectedLink(0, 1, 1, float(lgbs), max(0.0, float(llat)))
         wire_pts = ca.solve_compositional_codec_dp(
             wire_link, tensor_moments=spec.tensor_moments, partner_bases=partner_bases,
             depth_L=1, depth_idx=depth_idx, temperature=temperature, m=max(1, int(spec.m)), n=max(64, int(spec.n)), k=64,

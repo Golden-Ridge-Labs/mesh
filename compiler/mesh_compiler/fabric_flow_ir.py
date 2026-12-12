@@ -25,7 +25,7 @@ from .codec_algebra import (
 )
 from .hardware_model import (
     TRANSPORT_DIRECT_RING, ClusterGraph, CodecStructure, CrossingLinkSummary, DieFabricCaps,
-    DmaDriverCaps, InterDieSyncContract, NodeArch, derive_local_linear_cost, extract_link_summary_from_cluster,
+    DmaDriverCaps, InterDieSyncContract, NodeArch, derive_local_linear_cost, extract_fabric_link_envelope, extract_link_summary_from_cluster,
     resolve_node_arch_from_model, resolve_transport_profile, solve_inter_die_overlap, solve_multipath_flow,
 )
 from .topology import DirectedLink, TopologyGraph
@@ -96,14 +96,13 @@ class InterconnectLink:
     src_domain: int = 0; dst_domain: int = 0
     def effective_bw_gbs(self, mechanism: Optional[TransferMechanism] = None) -> float:
         mech = mechanism or self.preferred_mechanism
-        if mech == TransferMechanism.PULL_P2P_READ:
-            if self.read_bw_gbs is not None: return max(0.05, float(self.read_bw_gbs))
-            if self.transport == TransportKind.PCIE_P2P: return max(0.05, float(self.bandwidth_gbs) * 0.40)
-        return max(0.05, float(self.write_bw_gbs if self.write_bw_gbs is not None else self.bandwidth_gbs))
+        capacity = self.read_bw_gbs if mech == TransferMechanism.PULL_P2P_READ else self.write_bw_gbs
+        return float(capacity if capacity is not None else self.bandwidth_gbs)
     is_intra_node = property(lambda self: self.src_node == self.dst_node)
     is_intra_device = property(lambda self: self.src_node == self.dst_node and self.src_device == self.dst_device)
     is_inter_die = property(lambda self: self.is_intra_device and self.src_domain != self.dst_domain)
-PCIE5_X16_P2P_LINK = InterconnectLink("pcie5_p2p_0", "pcie_p2p", 56.0, 2.5, True, 8, write_bw_gbs=56.0, read_bw_gbs=22.0, preferred_mechanism=TransferMechanism.POSTED_P2P_WRITE, sync_domain=SyncDomain.SYS_RELEASE_ACQUIRE)
+_PCIE5_PROF = resolve_transport_profile(0, "pcie5_p2p")
+PCIE5_X16_P2P_LINK = InterconnectLink("pcie5_p2p_0", "pcie_p2p", _PCIE5_PROF.rate_gbs, _PCIE5_PROF.latency_us, True, 8, preferred_mechanism=TransferMechanism.POSTED_P2P_WRITE, sync_domain=SyncDomain.SYS_RELEASE_ACQUIRE)
 _TB5_PROF = resolve_transport_profile(80_000_000_000, "direct-nhi")
 TB5_MESH0_RDMA_LINK = InterconnectLink("mesh0_one_sided_0", getattr(_TB5_PROF, "transport", "direct-nhi"), _TB5_PROF.rate_gbs, _TB5_PROF.latency_us, True, 8, write_bw_gbs=_TB5_PROF.rate_gbs, read_bw_gbs=_TB5_PROF.rate_gbs, preferred_mechanism=TransferMechanism.TB5_MESH0_RDMA_WRITE, sync_domain=SyncDomain.MTL_SHARED_EVENT)
 
@@ -212,7 +211,6 @@ class InterconnectFabric:
         arch = self.node_arches.get(int(node_id))
         if arch is None or not arch.inter_die_links:
             return tuple(existing)
-        eff = float(arch.inter_die_bw_efficiency)
         coh = arch.die_fabric.coherent_access_path()
         out: list[InterconnectLink] = list(existing)
         for lk in arch.inter_die_links:
@@ -220,7 +218,7 @@ class InterconnectFabric:
             if (s_dom, d_dom) in existing_pairs:
                 continue
             existing_pairs.add((s_dom, d_dom))
-            raw_bw = max(0.05, float(lk.rate_gbs) * eff)
+            raw_bw = float(lk.rate_gbs)
             w_bw = min(raw_bw, float(coh.write_bw_gbs)) if coh is not None else raw_bw
             r_bw = min(raw_bw, float(coh.read_bw_gbs)) if coh is not None else raw_bw
             out.append(InterconnectLink(
@@ -490,7 +488,7 @@ class ClusterCollectiveSpec:
         object.__setattr__(self, "transport", TransportKind(self.transport))
 
     world_size: int; rank: int; group_name: str; transport: TransportKind; alg_op: PureMonoid
-    codec: CodecExpr = DEFAULT_TRANSFER_CODEC; link_bw_gbs: float = 56.0; link_latency_us: float = 2.5; pipeline_tiles: int = 0
+    codec: CodecExpr = DEFAULT_TRANSFER_CODEC; pipeline_tiles: int = 0
 @dataclass(frozen=True)
 class CollectiveStageToken:
     token_id: str; group_name: str; tile_id: int; slot_id: int; codec: CodecExpr
@@ -666,6 +664,7 @@ class PersistentKernelPlan:
     domain_binding_ids: tuple[int, ...] = ()
     coherent_access_volatile: bool = True
     entry_probe_required: bool = False
+    synchronization_us: float = 0.0
 
 @dataclass(frozen=True)
 class ExecutionLoweringPlan:
@@ -1310,9 +1309,9 @@ def solve_collective_execution_plan(
             mp_s, _ = (0, 0.0) if full_tensor_stages else solve_multipath_flow(caps, max(1, ep_s // s), min_h, min_mh, min_mp, max_emp)
             cw_s = cw * (fb_s / max(1.0, fb))
             wus = max(fb_s / (max(1e-6, min_mp if mp_s else min_mh) * 1e3), cw_s if mp_s else cw_s * (min_mp / max(1e-6, min_mh)))
-            doms, die_fence_us = max(1, int(my_df.coherence_domains)), float(my_df.cross_die_fence_us)
+            doms, die_fence_us = max(1, int(my_df.coherence_domains)), (my_arch.cross_die_fence_us if my_arch else 0.0)
             die_pen = (s * die_fence_us + (die_fence_us if (s > 1 and (s % doms) != 0) else 0.0)) if doms > 1 else 0.0
-            return (max(sc + wus / s, sc / s + wus) if (sc > 0.0 and s > 1) else (sc + wus)) + (max_h + (max_emp if mp_s else 0)) * float(caps.hop_alpha_us) + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1) + die_pen, int(mp_s)
+            return (max(sc + wus / s, sc / s + wus) if (sc > 0.0 and s > 1) else (sc + wus)) + (max_h + (max_emp if mp_s else 0)) * float(caps.hop_alpha_us) + s * float(caps.doorbell_alpha_us) + die_pen, int(mp_s)
         bu, bmp = _eval_s(1, "row"); bm, bs, bsl, baxis = TRANSPORT_DIRECT_RING, 1, gslots if asl >= gslots else 0, "row"
         if bye or asl < gslots or (is_packed_wire and not is_comp_wc): return (bm, bs, bmp, round(bu, 4), bsl, baxis)
         cand_pairs: list[tuple[int, str]] = [(1, "row")]
@@ -1526,7 +1525,7 @@ def solve_collective_execution_plan(
             if arch is None:
                 return arrivals[dst]
             n_inputs = inputs[dst] + int(own[dst])
-            mem_us = (n_inputs + 1) * tensor_bytes / (arch.total_dram_bw_gbs * arch.mem_bw_efficiency * 1e3)
+            mem_us = (n_inputs + 1) * tensor_bytes / (arch.total_dram_bw_gbs * 1e3)
             alu_us = ((n_inputs - 1) * rows * cols / (arch.alu_f32_tflops * 1e6)
                       if arch.alu_f32_tflops > 0.0 else 0.0)
             return arrivals[dst] + max(mem_us, alu_us)
@@ -1661,7 +1660,7 @@ def solve_collective_execution_plan(
                 cand_s_r.extend(s for s in range(2, min(mstrips, int(grid_row), int(rows)) + 1) if int(grid_row) % s == 0 and int(rows) % s == 0 and gslots * s <= rem_sl0)
             best_r_us, best_r_s = float("inf"), 1
             for s in cand_s_r:
-                ev_r = (max(comp_us + t_ring_comm / s, comp_us / s + t_ring_comm) if (comp_us > 0.0 and s > 1) else (comp_us + t_ring_comm)) + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1)
+                ev_r = (max(comp_us + t_ring_comm / s, comp_us / s + t_ring_comm) if (comp_us > 0.0 and s > 1) else (comp_us + t_ring_comm)) + s * float(caps.doorbell_alpha_us)
                 if ev_r < best_r_us - 1e-9:
                     best_r_us, best_r_s = ev_r, int(s)
             if ws == 2:
@@ -1897,7 +1896,7 @@ def solve_collective_execution_plan(
                     best_t_us, best_t_s = float("inf"), 1
                     for s in cand_s_t:
                         t_pipe_lat = t_tree_lat + (t_tree_bw / float(s)) * float(max(0, best_root_hops - 1)) * 0.25 if s > 1 else t_tree_lat
-                        ev_t = (max(comp_us + t_tree_bw / s, comp_us / s + t_tree_bw) if (comp_us > 0.0 and s > 1) else (comp_us + t_tree_bw)) + t_pipe_lat + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1)
+                        ev_t = (max(comp_us + t_tree_bw / s, comp_us / s + t_tree_bw) if (comp_us > 0.0 and s > 1) else (comp_us + t_tree_bw)) + t_pipe_lat + s * float(caps.doorbell_alpha_us)
                         if ev_t < best_t_us - 1e-9:
                             best_t_us, best_t_s = ev_t, int(s)
                 t_stages: list[CollectiveStagePlan] = []
@@ -1965,7 +1964,7 @@ def solve_collective_execution_plan(
                 cand_s_2d.extend(s for s in range(2, min(mstrips, int(grid_row), int(rows)) + 1) if int(grid_row) % s == 0 and int(rows) % s == 0 and gslots * s <= rem_sl0)
             best_2d_us, best_2d_s = float("inf"), 1
             for s in cand_s_2d:
-                ev_2d = (max(comp_us + t_2d_comm / s, comp_us / s + t_2d_comm) if (comp_us > 0.0 and s > 1) else (comp_us + t_2d_comm)) + s * float(caps.doorbell_alpha_us) + 0.05 * (s - 1)
+                ev_2d = (max(comp_us + t_2d_comm / s, comp_us / s + t_2d_comm) if (comp_us > 0.0 and s > 1) else (comp_us + t_2d_comm)) + s * float(caps.doorbell_alpha_us)
                 if ev_2d < best_2d_us - 1e-9:
                     best_2d_us, best_2d_s = ev_2d, int(s)
             pm_2d = [1 << u for u in range(ws)]
@@ -2096,11 +2095,8 @@ def solve_mixed_stratum_tp_plan(
     ref_arch = next((arches[nid] for nid in pn if nid in arches), None)
     if ref_arch is None:
         raise ValueError(f"solve_mixed_stratum_tp_plan requires NodeArch in fabric.node_arches or node_arches for participants={pn!r}")
-    inter_lks = [lk for lk in fabric.links if not lk.is_intra_node] or list(fabric.links)
-    if not inter_lks:
-        raise ValueError(f"solve_mixed_stratum_tp_plan requires at least one link in InterconnectFabric {fabric.fabric_id!r}")
-    link_bw = max(0.1, sum(float(lk.effective_bw_gbs()) for lk in inter_lks) / len(inter_lks))
-    link_lat = max(float(lk.latency_us) for lk in inter_lks)
+    envelope = extract_fabric_link_envelope(fabric=fabric, node=ref_arch, context="mixed stratum TP")
+    link_bw, link_lat = envelope.bw_gbs, envelope.latency_us
     unwrapped = expr.unwrap_transforms()
     core = unwrapped.core
     perm = core.k_permutation(k) if isinstance(core, BlockSplitSum) else ()

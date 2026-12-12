@@ -32,7 +32,7 @@ from .algebra import (
     classify_monoid_algebra,
 )
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis, OrthoKind
-from .hardware_model import air_cache, air_capability_fingerprint, CodecStructure, HwOperand, M5_ULTRA_NODE, NodeArch, derive_codec_bw, derive_local_linear_cost, get_node_arch
+from .hardware_model import air_cache, air_capability_fingerprint, CodecStructure, HwOperand, M5_ULTRA_NODE, NodeArch, derive_codec_bw, derive_local_linear_cost, get_node_arch, wire_serialization_us
 from .ozaki_cyclotomic import (
     OzakiModulusPlan,
     build_ozaki_modulus_plans,
@@ -272,7 +272,7 @@ class StreamLutCode(_MicroIRMixin):
         lut_b = self.lut_entries * self.group_dim * self.stages * (1 if self.codebook_codomain == ExecCodomain.I8 else 4)
         is_online_dyadic = bool(self.dyadic_default) and int(self.group_dim) == 1 and self.lattice_coset is None and self.entropy_wrap is None
         pk_ops = (1.5 * float(self.bits_per_index) + 2.0) * float(self.stages) if is_online_dyadic else 14000.0
-        return CodecStructure(self.effective_rate_bpe, self.block_size, self.block_size, 0.0, ((HwOperand.I8, ui8), (HwOperand.BF16, ui8 + 2.0), (HwOperand.F16, ui8 + 2.0)), pk_ops, 0.0, max(4, lut_b), not is_online_dyadic, True, None, 0.97, 0.85)
+        return CodecStructure(self.effective_rate_bpe, self.block_size, self.block_size, 0.0, ((HwOperand.I8, ui8), (HwOperand.BF16, ui8 + 2.0), (HwOperand.F16, ui8 + 2.0)), pk_ops, 0.0, max(4, lut_b), not is_online_dyadic, True)
     def label(self) -> str:
         return f"stream_lut{self.bits_per_index}b{f'x{self.stages}' if self.stages > 1 else ''}{f'v{self.group_dim}' if self.group_dim > 1 else ''}_{self.codebook_codomain}{f'+{self.lattice_coset}' if self.lattice_coset else ''}{f'+{self.entropy_wrap}' if self.entropy_wrap else ''}{'^T' if self.is_adjoint else ''}"
 
@@ -546,17 +546,17 @@ def _radix_codec(inner: CodecExpr, spec: RadixSpec) -> MixedRadixPack:
 
 def synthesize_dense_radix_configs(
     *, container_bits: Sequence[int] = (8, 16, 32), max_lanes: int = 8,
-    min_efficiency: float = 0.89, include_heterogeneous: bool = True,
+    min_efficiency: float | None = None, include_heterogeneous: bool = True,
 ) -> tuple[MixedRadixPack, ...]:
     """Synthesize dense non-power-of-2 integer-base and heterogeneous mixed-radix storage packings ``prod(B_i) <= 2^C``."""
     out: list[MixedRadixPack] = []
     seen_b: set[tuple[int, int, tuple[int, ...]]] = set()
     # 1. Homogeneous maximal non-power-of-2 integer bases B = floor(2^(C/P))
-    best_by_bpe_bucket: dict[int, tuple[float, MixedRadixPack]] = {}
+    digit_limit = (1 << (ATOM_SPEC_BY_NAME[AtomKind.INT8.value].bitwidth - 1)) - 1
     for c_bits in container_bits:
         cb = int(c_bits)
         cap = 1 << cb
-        for p in range(2, max(2, int(max_lanes)) + 1):
+        for p in range(2, int(max_lanes) + 1):
             b_max = int(cap ** (1.0 / float(p)))
             while (b_max + 1) ** p <= cap:
                 b_max += 1
@@ -564,13 +564,13 @@ def synthesize_dense_radix_configs(
                 b_max -= 1
             if b_max < 3:
                 continue
-            # Prefer symmetric odd base when efficiency stays high; allow even base when B_max is even & strictly denser
+            b_max = min(b_max, 2 * digit_limit + 1)
             for b_cand in sorted({b_max, b_max - (1 if (b_max % 2 == 0 and b_max > 3) else 0)}):
                 if b_cand < 3 or (b_cand & (b_cand - 1)) == 0:
                     continue
                 bpe_p = float(cb) / float(p)
                 eff = math.log2(float(b_cand)) / bpe_p
-                if eff < float(min_efficiency) or bpe_p > 7.5:
+                if min_efficiency is not None and eff < min_efficiency:
                     continue
                 key = (cb, p, (b_cand,) * p)
                 if key in seen_b:
@@ -582,11 +582,7 @@ def synthesize_dense_radix_configs(
                     active_fraction=1.0, q_a_max=127, q_w_max=qw, hw_a_bits=8, hw_w_bits=cb,
                     carry_free_mma=False, lane_radices=(), scale_fmt=ScaleFmt.BLK64_FP16,
                 )
-                # Keep highest-alphabet representative per 0.125-bpe bucket so DP stays compact
-                bkt = int(round(bpe_p * 8.0))
-                if bkt not in best_by_bpe_bucket or (math.log2(float(b_cand)), -cb) > (best_by_bpe_bucket[bkt][0], -best_by_bpe_bucket[bkt][1].hw_w_bits):
-                    best_by_bpe_bucket[bkt] = (math.log2(float(b_cand)), mr)
-    out.extend(mr for _, mr in sorted(best_by_bpe_bucket.values(), key=lambda x: x[1].hw_w_bits / float(x[1].col_pack)))
+                out.append(mr)
     # 2. Heterogeneous mixed-radix lane tuples (B_0, ..., B_{P-1}) with prod(B_i) <= 2^C for skewed-variance lanes
     if include_heterogeneous:
         for cb, radices in (
@@ -602,7 +598,8 @@ def synthesize_dense_radix_configs(
             prod_r = 1
             for r_v in radices:
                 prod_r *= int(r_v)
-            if prod_r <= (1 << cb):
+            if (cb in container_bits and len(radices) <= max_lanes and prod_r <= (1 << cb)
+                    and (min_efficiency is None or math.log2(prod_r) / cb >= min_efficiency)):
                 p = len(radices)
                 qw_max = max(1, (max(radices) - 1) // 2)
                 out.append(MixedRadixPack(
@@ -1519,7 +1516,7 @@ def codec_expr_structure(expr: CodecExpr) -> CodecStructure:
         return replace(b, basis_ops_per_elem=18.0 if expr.basis.is_hadamard else b.basis_ops_per_elem, supports_had_passthrough=expr.basis.is_hadamard or b.supports_had_passthrough)
     if isinstance(expr, SparseOutlierSplit):
         b, ex_dec, ex_pk = codec_expr_structure(expr.bulk), 2.5 * float(expr.k_outliers), 12.0 * float(expr.k_outliers)
-        return replace(b, bpe_payload=effective_bpe(expr), block_elems=expr.block_size, k_align=expr.block_size, unpack_ops_by_operand=tuple((op, ops + ex_dec) for op, ops in b.unpack_ops_by_operand), pack_ops_per_elem=b.pack_ops_per_elem + ex_pk, load_efficiency=max(0.80, b.load_efficiency - 0.04), store_efficiency=max(0.78, b.store_efficiency - 0.05))
+        return replace(b, bpe_payload=effective_bpe(expr), block_elems=expr.block_size, k_align=expr.block_size, unpack_ops_by_operand=tuple((op, ops + ex_dec) for op, ops in b.unpack_ops_by_operand), pack_ops_per_elem=b.pack_ops_per_elem + ex_pk)
     if isinstance(expr, BlockSplitSum):
         if (active := [s for s in expr.strata if s.width > 0]):
             tot_w = float(sum(s.width for s in active))
@@ -1537,7 +1534,6 @@ def codec_expr_structure(expr: CodecExpr) -> CodecStructure:
                 unpack_ops_by_operand=tuple(unp_map.items()) or b.unpack_ops_by_operand,
                 sram_lut_bytes=max(st.sram_lut_bytes for _, st in sts),
                 requires_aot=any(st.requires_aot for _, st in sts),
-                load_efficiency=max(0.85, sum(wf * st.load_efficiency for wf, st in sts) - 0.02),
                 macs_per_hw_op=m, acc_guard_k=gk, active_fraction=af,
             )
     if isinstance(expr, ResidualCode):
@@ -1560,7 +1556,7 @@ def codec_expr_structure(expr: CodecExpr) -> CodecStructure:
             b, bpe_payload=effective_bpe(expr), unpack_ops_by_operand=res_unp,
             pack_ops_per_elem=b.pack_ops_per_elem + r.pack_ops_per_elem + 2.5,
             sram_lut_bytes=max(b.sram_lut_bytes, r.sram_lut_bytes),
-            requires_aot=b.requires_aot or r.requires_aot, load_efficiency=max(0.82, b.load_efficiency - 0.04),
+            requires_aot=b.requires_aot or r.requires_aot,
         )
     if isinstance(expr, SubspaceSplitSum):
         m, af, gk = codec_roofline_factors(expr)
@@ -1612,6 +1608,15 @@ def calibrate_kl_from_mse(
     return 0.5 * (h / (t * t)) * m * depth_scale
 
 
+def wire_codec_times_us(expr: CodecExpr, node: NodeArch, elements: int, *, basis_hoisted: bool) -> tuple[float, float]:
+    if isinstance(expr, CodecAtom) and expr.kind in (AtomKind.BF16, AtomKind.FP32):
+        return 0.0, 0.0
+    enc, dec = derive_codec_bw(node, codec_expr_structure(expr), basis_hoisted=basis_hoisted)
+    def phase_us(rate: float) -> float:
+        return node.launch_alpha_us + 2.0 * elements / (rate * 1e3) if rate > 0 else 0.0
+    return phase_us(enc), phase_us(dec)
+
+
 def evaluate_codec_expr(
     expr: CodecExpr, *, channel_energies: Sequence[float] | None = None, tensor_moments: TensorMoments | None = None,
     partner_bases: Sequence[OrthoBasis] | None = None, m: int = 8, n: int = 4096, k: int = 4096,
@@ -1622,15 +1627,11 @@ def evaluate_codec_expr(
     node = resolve_target_node(node_arch)
     mom = moments if moments is not None else evaluate_operator_moments(expr, channel_energies=channel_energies, tensor_moments=tensor_moments, partner_bases=partner_bases)
     kl_val = calibrate_kl_from_mse(mom.rel_mse(depth_L=depth_L), temperature=temperature, depth_L=depth_L)
-    eff_bw = max((bw_gbs if bw_gbs is not None else node.total_dram_bw_gbs) * node.mem_bw_efficiency, 1.0)
+    eff_bw = max((bw_gbs if bw_gbs is not None else node.total_dram_bw_gbs), 1.0)
     if link is not None:
-        ps, bf16_b = codec_expr_structure(expr), float(m) * float(n) * 2.0
-        tx_b = ps.header_bytes_fixed + float(m) * float(n) * (mom.bpe / 8.0)
-        enc_g, dec_g = derive_codec_bw(node, ps, basis_hoisted=basis_hoisted)
-        is_raw_passthrough = isinstance(expr, CodecAtom) and expr.kind in (AtomKind.BF16, AtomKind.FP32)
-        t_enc = 0.0 if is_raw_passthrough else (node.launch_alpha_us + (bf16_b / (max(enc_g, 1.0) * 1e9)) * 1e6)
-        t_dec = 0.0 if is_raw_passthrough else (node.launch_alpha_us + (bf16_b / (max(dec_g, 1.0) * 1e9)) * 1e6)
-        t_link = (tx_b / (max(float(link.rate_gbs), 0.1) * 1e9)) * 1e6
+        tx_b = codec_expr_structure(expr).header_bytes_fixed + m * n * (mom.bpe / 8.0)
+        t_enc, t_dec = wire_codec_times_us(expr, node, m * n, basis_hoisted=basis_hoisted)
+        t_link = wire_serialization_us(tx_b, link.rate_gbs)
         t_us = float(link.latency_us) + t_enc + (max(t_link, t_dec) if pipelined else (t_link + t_dec))
         return (round(mom.bpe, 3), round(mom.snr_db, 2), kl_val, round(t_us, 3))
     def _sub_t(sub: CodecExpr, *, ce: Sequence[float] | None = None, k_val: int = k, bh: bool = basis_hoisted, wo: bool = write_output) -> float:
@@ -2144,7 +2145,7 @@ def price_chain_homomorphic_flow(
     num_elems: int = 256 * 4096, link_gbs: float = 0.0, channel_energies: Sequence[float] | None = None, total_width: int = 4096,
 ) -> ChainHomomorphicCost:
     node, n_el = resolve_target_node(node_arch), max(1, int(num_elems))
-    dram_b_us = max(1e-6, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency) * 1e3)
+    dram_b_us = max(1e-6, float(node.total_dram_bw_gbs) * 1e3)
     link_b_us = max(1e-6, float(link_gbs) * 1e3) if link_gbs > 0.0 else 0.0
     stay_us, prem_us, dec_steps_out, hom_ratios_out = 0.0, 0.0, [], []
     for t in to_bilinear_terms(expr, total_width=total_width, channel_energies=channel_energies).terms:
@@ -3357,7 +3358,7 @@ def _solve_nax_contraction_frontier(
     # Nonidentity permutation requires a separate encoding launch, at
     # least one read per source element and the packed activation writes.
     permuted = bool(tm.contraction_permutation) and tm.contraction_permutation != tuple(range(k))
-    bandwidth = node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e3
+    bandwidth = node.total_dram_bw_gbs * 1e3
 
     @cache
     def packed_minimum(ci, length):

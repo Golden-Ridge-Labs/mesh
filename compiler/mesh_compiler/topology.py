@@ -31,20 +31,21 @@ class TopologyGraph:
             self.adj.setdefault(lk.dst, {})
 
     @classmethod
-    def cluster_5node(cls) -> "TopologyGraph":
-        specs = [
-            ("A", "B", 3, 29.5, 1.5), ("B", "A", 3, 29.5, 1.5),
-            ("C", "D", 4, 38.0, 1.5), ("D", "C", 4, 38.0, 1.5),
-            ("B", "D", 2, 19.0, 1.5), ("D", "B", 2, 19.0, 1.5),
-            ("A", "C", 1, 9.5, 1.5),  ("C", "A", 1, 9.5, 1.5),
-            ("A", "M", 1, 8.8, 1.5),  ("M", "A", 1, 8.8, 1.5),
-            ("B", "M", 1, 8.8, 1.5),  ("M", "B", 1, 8.8, 1.5),
-            ("C", "M", 1, 9.2, 1.5),  ("M", "C", 1, 9.2, 1.5),
-        ]
-        return cls(("A", "B", "C", "D", "M"), [DirectedLink(*s) for s in specs])
+    def cluster_5node(cls, *, cable_bps: int | None = None) -> "TopologyGraph":
+        from .hardware_model import resolve_transport_profile
+        cable = resolve_transport_profile(cable_bps or 0, "tb5_direct_nhi")
+        pairs = (("A", "B", 3), ("C", "D", 4), ("B", "D", 2), ("A", "C", 1),
+                 ("A", "M", 1), ("B", "M", 1), ("C", "M", 1))
+        return cls(("A", "B", "C", "D", "M"), [
+            DirectedLink(src, dst, count, count * cable.rate_gbs, cable.latency_us)
+            for u, v, count in pairs for src, dst in ((u, v), (v, u))
+        ])
 
     @classmethod
-    def torus(cls, rows: int, cols: int, *, twisted: bool = True, cable_gbs: float = 10.0, latency_us: float = 1.5):
+    def torus(cls, rows: int, cols: int, *, twisted: bool = True, cable_gbs: float | None = None):
+        from .hardware_model import resolve_transport_profile
+        cable = resolve_transport_profile(0 if cable_gbs is None else cable_gbs * 8e9, "tb5_direct_nhi")
+        cable_gbs, latency_us = cable.rate_gbs, cable.latency_us
         nodes = tuple((r, c) for r in range(rows) for c in range(cols))
         edges = set()
         for r, c in nodes:
@@ -62,9 +63,13 @@ class TopologyGraph:
     @classmethod
     def rtx5090_cluster(
         cls, nodes: int = 2, gpus_per_node: int = 2, *,
-        pcie_gbs: float = 50.0, pcie_latency_us: float = 3.5,
-        fabric_gbs: float = 3.04, fabric_latency_us: float = 12.0,
+        pcie_gbs: float | None = None, fabric_gbs: float | None = None,
     ) -> "TopologyGraph":
+        from .hardware_model import resolve_transport_profile
+        pcie = resolve_transport_profile(0 if pcie_gbs is None else pcie_gbs * 8e9, "pcie5_p2p")
+        fabric = resolve_transport_profile(0 if fabric_gbs is None else fabric_gbs * 8e9, "roce_50g")
+        pcie_gbs, pcie_latency_us = pcie.rate_gbs, pcie.latency_us
+        fabric_gbs, fabric_latency_us = fabric.rate_gbs, fabric.latency_us
         ranks = tuple(range(nodes * gpus_per_node))
         links = [
             DirectedLink(n * gpus_per_node + i, n * gpus_per_node + j, 1, pcie_gbs, pcie_latency_us)

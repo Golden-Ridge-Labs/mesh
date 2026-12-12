@@ -48,7 +48,7 @@ from .fabric_flow_ir import (
 )
 from .hardware_model import (
     CODOMAIN_TO_HW_OPERAND as _CODOMAIN_TO_HW_OPERAND,
-    air_cache,
+    air_cache, derive_active_die_bw, grid_wave_utilization,
     ComputeUnitArch, HwOperand, InterDieSyncContract, M5_MAX_NODE, M5_ULTRA_NODE, MmaUnitSpec,
     NODE_REGISTRY, NodeArch, RTX_5090_NODE, air_capability_for_node, get_node_arch, isa_engine_id, solve_inter_die_overlap,
 )
@@ -516,6 +516,7 @@ class TileMonoidProgram:
     ad_phase: ADPhase | None = None
     cta_traversal: CtaTraversalSpec | None = None
     epilogue_op_kinds: tuple[PointwiseKind, ...] = ()
+    rhs_is_parameter: bool = False
     monoid = property(lambda self: self.fold.monoid)
     outputs = property(lambda self: (self.epilogue.out_type,) if self.epilogue.out_type is not None else ())
     contracts = property(lambda self: tuple(n for n in self.fold.body if isinstance(n, ContractNode)))
@@ -1340,8 +1341,7 @@ def _evaluate_candidate_plan(
         else:
             n_ops = 2.0 * float(prog.batch * prog.m * prog.n * prog.k)
             n_syncs = float(max(1, prog.batch * prog.m * prog.n))
-        trap_us = max(1.0, float(node.os_dispatch_trap_us))
-        py_est_us = trap_us + n_ops * 1.0 + n_syncs * trap_us
+        py_est_us = n_ops / (node.primary_die.cpu_clock_ghz * 1e3) + n_syncs * node.primary_die.dram_latency_ns * 1e-3
         return ParetoTilePlan(
             f"python_ref_f32_{bm}x{bn}x{bk}_s1_sg1_sk1", bm, bn, bk, 1, 1, 1, False, 0, 0, 0, 0, 0, 1, 1, 0.0,
             round(py_est_us, 3), False, 1, "python_ref", LoweringISA.PYTHON_REF, "f32", 0, (1, 1), 0, False,
@@ -1469,13 +1469,12 @@ def _evaluate_candidate_plan(
             total_tgs = prog.batch * act_g_t * math.ceil(avg_mg_t / lm_t) * math.ceil(prog.n / ln_t) * sp
         else:
             total_tgs = prog.batch * math.ceil(prog.m / lm_t) * math.ceil(prog.n / ln_t) * sp
-    cu_slots = max(1, math.ceil(total_tgs / max(1, node.total_cus)) * node.total_cus)
-    wave_eff = float(total_tgs) / float(cu_slots)
+    wave_eff = grid_wave_utilization(node, total_tgs)
     chip_bw_frac = min(1.0, float(total_tgs) / max(1.0, float(node.total_cus)))
     active_tgs_eff = min(float(active_tgs), max(1.0, float(total_tgs) / max(1.0, float(node.total_cus))))
     actual_warps, pdie = active_tgs_eff * float(num_subgroups), node.primary_die
     cu_waves = max(1.0, float(total_tgs) / max(1.0, float(node.total_cus) * active_tgs_eff))
-    mem_req_warps = (float(pdie.dram_bw_gbs) / max(1.0, float(pdie.cus_per_die))) * float(pdie.dram_latency_ns) / max(1.0, float(cu.cacheline_bytes) * float(max(1, stages)))
+    mem_req_warps = (float(pdie.memory_ceiling_gbs) / max(1.0, float(pdie.cus_per_die))) * float(pdie.dram_latency_ns) / max(1.0, float(cu.cacheline_bytes) * float(max(1, stages)))
     if is_mma_exec and has_c and not is_offload and ref is not None:
         cu_issue_cyc = (2.0 * float(ref.tile_m * ref.tile_n * ref.tile_k)) / max(1.0, float(ref.ops_per_cycle))
         comp_req_warps = max(float(cu.warp_schedulers), float(cu.mma_latency_cycles + cu.sram_latency_cycles) / max(1.0, cu_issue_cyc))
@@ -1695,8 +1694,8 @@ def _evaluate_candidate_plan(
     if is_offload:
         es_off = node.engine_spec("ane" if is_ane else "sme2")
         if es_off is None: return None
-        eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * float(es_off.dram_bw_eff)), float(es_off.launch_alpha_us)
-    else: eff_bw, l_us = max(1.0, node.total_dram_bw_gbs * node.mem_bw_efficiency * chip_bw_frac * mem_occ_eff), node.launch_alpha_us
+        eff_bw, l_us = max(1.0, node.total_dram_bw_gbs), node.control_us(es_off.dispatch_cycles)
+    else: eff_bw, l_us = max(1.0, derive_active_die_bw(node, total_tgs)[0] * mem_occ_eff), node.launch_alpha_us
     t_mem = (tot_b / (eff_bw * 1e9)) * 1e6
     t_tg_setup_us = 0.0 if is_offload else ((float(total_tgs) / max(1.0, float(node.total_cus))) * float(cu.barrier_latency_cycles) / (max(0.5, float(cu.clock_ghz)) * 1e3))
     t_l2_ov = (min(t_comp, t_dep_us) / max(1.0, float(cu.warp_schedulers))) if ((not pdie.l2_compute_overlap) and is_mma_exec and has_c and not is_2c and not is_offload) else 0.0
@@ -1769,6 +1768,7 @@ def _isa_offload_ok(prog: TileMonoidProgram, tspec: CodecTransducerSpec | None, 
     ep_c = resolve_canonical_epilogue(prog)
     c0_ok = (
         prog.batch == 1 and isinstance(prog.op, ContractOp)
+        and prog.rhs_is_parameter and not prog.op.trans_a and prog.op.trans_b
         and classify_monoid_algebra(prog.monoid.resolved_combine_ir).is_sum_like
         and len(prog.contracts) == 1 and len(prog.inputs) >= 2
     )
@@ -1989,7 +1989,7 @@ def nax_codec_roofline_us(
 ) -> float:
     ts = lower_codec_to_transducer(codec, k, node)
     cu = node.primary_cu
-    dram_bytes_per_us = node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e3
+    dram_bytes_per_us = node.total_dram_bw_gbs * 1e3
     out_bytes = m * n * output_bytes_per_elem if include_output else 0
     launch = node.launch_alpha_us if include_launch else 0.0
     if not ts.products:
@@ -2056,7 +2056,7 @@ def nax_activation_seam_cost_us(
     compulsory = rows * live * source_bytes_per_elem + min(index_bytes, live * STREAM_BYTES[ExecCodomain.I32]) + packed_bytes
     total_io = reads * source_bytes_per_elem + index_reads * STREAM_BYTES[ExecCodomain.I32] + packed_bytes
     dram_io = compulsory if compulsory <= min(d.l2_bytes for d in node.dies) else total_io
-    dram_us = dram_io / (node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e3)
+    dram_us = dram_io / (node.total_dram_bw_gbs * 1e3)
     l2_us = total_io / (sum(d.l2_bw_gbs for d in node.dies) * 1e3)
     compute_us = (scalar_ops + reads * producer_alu_ops) / (node.alu_f32_tflops * 1e6)
     if producer_sfu_ops:
