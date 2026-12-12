@@ -74,3 +74,16 @@ Runtime bindings may describe a current resource, layout, operand, topology or r
 * Local two-trial M5 Max execution through the certification driver's ordinary compiler gave 50.82 dB for the M16 linear anchor, 50.33 and 49.58 dB for linear backward, and 44.04 and 44.03 dB for SwiGLU backward. The last pair had reached 0 dB before the binding correction. No observed duration was used to select an engine.
 
 The 84 retained latency entries, other capacity declarations, instruction counts, remaining candidate bounds and terminal equivalence still require independent review. Fleet measurement 991c5536a3a9460c92f9c1ee22d372ec began on ca8a68062. It overlaps an older M6 run. Avoid attributing a timing change to these edits from those runs alone.
+
+### Terminal follow-up on aa101a9fc
+
+In fleet run 991c5536a3a9460c92f9c1ee22d372ec, four additional mismatches surfaced. The two-trial reruns below used the committed main branch through the same single-program driver with the fleet rank counts. They are separate observations and do not replace the original ledger outcomes.
+
+| Program | Mismatch and correction | Rerun |
+|---|---|---|
+| ref_slice_linear | A scalar address calculation inherited a packed INT4 outlier representation with independent index, value and scale streams. The materialized pullback now requests a scalar port. A full packed pullback needs a coordinate map for each stream. | 51.04 dB on both SM120 hosts, Studio and M6. 50.95 dB on M4. |
+| rand_00 | A conversion selected a Python callable where CUDA source was required. Conversion selection carries the target engine. | Both SM120 hosts executed at 14.77 dB. Numerical quality remains open. |
+| ref_ridge_autosynth_4096 | Direct NAX pricing admitted FP32 operands that its emitter could not bind. Pricing and emission now share the direct operand map. | M4 executed at **−3.94 dB**. This is a numerical failure. The default auto path uses a 0.05 relative RMSE objective, but the driver only collects operand-specific contraction moments and records budget satisfaction for explicit per-case requests. The cause of the discrepancy still needs isolation. |
+| ref_lin_bf16_m16 | The ANE call returned −2. Its model omitted two serial IOSurface transposes. Their resource estimate now counts vector loads, three transpose stages, stores, worker counts and memory traffic, assuming one vector issue per worker cycle. | M6 executed at 50.82 dB. The updated plan uses NAX. The ANE evaluation failure itself remains unresolved. |
+
+The seven local M5 Max executions include slice at 51.04 dB and transpose at 51.00 dB. Whole-fleet statistics for the follow-up revision are pending. No timed result from these executions enters pricing.
