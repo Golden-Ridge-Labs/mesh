@@ -17,6 +17,7 @@
       "apple_silicon_capability": "apple_m5_ultra",
       "gpu_arch": "applegpu_g17s",
       "gpu_cores": 64,
+      "nax_geometry": {"simdgroups": [1, 2, 4, 8], "direct_tiles": {"8": [[128, 128]]}},
       "sme_units": 4,
       "ane_cores": 32,
       "air_version": [2, 8, 0],

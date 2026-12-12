@@ -1977,6 +1977,20 @@ def measure_nax_contraction_moments(
     perm = energy.argsort(descending=True, stable=True)
     identity = torch.equal(perm, torch.arange(k, device=perm.device))
     order = {codec: i for i, codec in enumerate(pool)}
+
+    # Q_A = Q(x, q_a, fmt), Q_W = Q(w, q_w, fmt, affine).
+    representatives = {}
+    factors_by_side = ({}, {})
+    equivalent = {}
+    for codec in pool:
+        if isinstance(codec, ca.MixedRadixPack):
+            fmt = codec.scale_fmt, codec.unsigned_intra_block, codec.phase_bits
+            equivalent[codec] = representatives.setdefault((codec.q_a_max, codec.q_w_max, fmt), codec)
+            for side, limit in enumerate((codec.q_a_max, codec.q_w_max)):
+                factors_by_side[side].setdefault((limit, fmt), codec)
+        else:
+            equivalent[codec] = codec
+
     def rel_mse(error_energy):
         if not math.isfinite(error_energy):
             raise ScaleRepresentabilityError("Nonfinite contraction error on calibration operands")
@@ -2088,26 +2102,46 @@ def measure_nax_contraction_moments(
                    and (not isinstance(c, ca.MixedRadixPack) or c.scale_fmt == ScaleFmt.BLK64_FP32))
 
     @cache
-    def activation_codec(codec):
+    def operand_codec(side, codec):
+        if isinstance(codec, ca.MixedRadixPack):
+            limit = codec.q_w_max if side else codec.q_a_max
+            return factors_by_side[side][limit, (codec.scale_fmt, codec.unsigned_intra_block, codec.phase_bits)]
+        if side:
+            return codec
         leaf = codec.bulk if isinstance(codec, ca.SparseOutlierSplit) else codec
         if isinstance(leaf, ca.StreamLutCode) or (isinstance(leaf, ca.CodecAtom)
                 and leaf.kind in (AtomKind.INT2, AtomKind.INT4, AtomKind.INT8) and leaf.scale_fmt):
             return replace(ca.ATOM_INT8, scale_fmt=leaf.scale_fmt)
         return codec
 
-    def covariance(left, right, sorted_k, region=None, requests=None):
+    live = w.any(dim=0).index_select(0, perm).nonzero()
+    suffix = math.ceil((int(live[-1, 0]) + 1) / block) if len(live) else 0
+    zero_tail = set()
+    shared = [set(), set()]
+    for side in range(2):
+        seen = set()
+        for codec in set(equivalent.values()):
+            key = operand_codec(side, codec)
+            if key in seen:
+                shared[side].add(key)
+            seen.add(key)
+
+    def covariance(left, right, sorted_k, region=None, requests=None, *, diagonal=False):
         start = time.perf_counter()
         try:
-            return gram_table(left, right, sorted_k, region, requests)
+            return gram_table(left, right, sorted_k, region, requests, diagonal)
         finally:
             if left is not None and record_deferred_ms is not None:
                 record_deferred_ms((time.perf_counter() - start) * 1e3)
 
-    def gram_table(left, right, sorted_k, region, requests):
+    def gram_table(left, right, sorted_k, region, requests, diagonal):
         bounds = region or ((0, k), (0, k))
         same = left == right and bounds[0] == bounds[1]
         result = torch.zeros((nb, nb+3), device=device)
         table = result[:, :nb]
+        prior = diagonals.get((left, sorted_k)) if same and not diagonal else None
+        if prior is not None:
+            table.copy_(prior)
         def factors(activation, codec, span, row, rows):
             start, end = span
             count = math.ceil((end - start) / block)
@@ -2130,12 +2164,15 @@ def measure_nax_contraction_moments(
         si, sj = max(1, edge // di), max(1, edge // dj)
         resident = max(sizes) <= rows and sum(sizes)*(ni*di + (0 if same else nj*dj)) <= workspace
         full = same and bounds[0] == (0, k)
+        stream = (diagonal and not resident and isinstance(left, ca.MixedRadixPack)
+                  and ca.INT8_SCALE_LAYOUTS[left.scale_fmt][0] == block)
 
         def panels(side, codec, span, count, width, step):
-            if side == 0:
-                codec = activation_codec(codec)
+            codec = operand_codec(side, codec)
             size = sizes[side]
             batch = max(1, workspace // (16 * count * width))
+            if not resident and isinstance(codec, (ca.MixedRadixPack, ca.ResidualCode)):
+                batch = max(1, workspace // (16 * count * block))
             if resident or (snapshots and size*count*width <= workspace):
                 key = side, codec, sorted_k
                 if key in offsets:
@@ -2178,20 +2215,35 @@ def measure_nax_contraction_moments(
             return tuple(fetch(key, (size, min(step, count-col)*width), size*col*width)
                          for col in range(0, count, step))
 
-        lhs = [panels(s, left, bounds[0], ni, di, si) for s in range(2)]
+        lhs = None if stream else [panels(s, left, bounds[0], ni, di, si) for s in range(2)]
         rhs = lhs if same else [panels(s, right, bounds[1], nj, dj, sj) for s in range(2)]
+        if full and not stream and (sorted_k or identity) and suffix < nb and left not in zero_tail:
+            # W_factor[:, suffix:] = 0 => G_W[suffix:, :] = 0.
+            if all(not bool(panel[:, max(0, suffix-col)*di:].any())
+                   for col, panel in zip(range(0, nb, si), lhs[1]) if col+si > suffix):
+                zero_tail.add(left)
+        left_end = suffix if left in zero_tail and (sorted_k or identity) else nb
+        right_end = suffix if right in zero_tail and (sorted_k or identity) else nb
         mi, mj = min(nb, si)*di, min(nb, sj)*dj
         buffers = torch.empty((2, mi*mj), device=device)
         height = min(rows, max(sizes))
-        stage = None if resident else torch.empty((height*(mi+mj),), device=device)
+        stage = None if resident or stream else torch.empty((height*(mi+mj),), device=device)
         partial_gram = None if resident else torch.empty(mi*mj, device=device)
         i = 0
-        for ii, panel_i in enumerate(lhs[0]):
+        panel_widths = (tuple(min(si, ni-col) for col in range(0, ni, si)) if stream
+                        else tuple(panel.size(1)//di for panel in lhs[0]))
+        for ii, panel_width in enumerate(panel_widths):
             j = i if same else 0
-            for jj in range(ii if same else 0, len(rhs[0])):
+            for jj in range(ii if same else 0, ii+1 if diagonal else len(rhs[0])):
+                if prior is not None and ii == jj:
+                    j += rhs[0][jj].size(1)//dj
+                    continue
+                if not (full and ii == jj) and (bounds[0][0]//block+i >= left_end or bounds[1][0]//block+j >= right_end):
+                    j += rhs[0][jj].size(1)//dj
+                    continue
                 if requests:
                     x0, y0 = bounds[0][0] + i*block, bounds[1][0] + j*block
-                    x1 = x0 + panel_i.size(1)//di*block
+                    x1 = x0 + panel_width*block
                     y1 = y0 + rhs[0][jj].size(1)//dj*block
                     if not any(a < x1 and b > x0 and c < y1 and d > y0
                                for (a, b), (c, d) in requests):
@@ -2199,27 +2251,44 @@ def measure_nax_contraction_moments(
                         continue
 
                 def gram(side):
-                    u, v = lhs[side][ii], rhs[side][jj]
-                    p, q = u.size(1), v.size(1)
+                    if stream:
+                        p = q = panel_width * di
+                    else:
+                        u, v = lhs[side][ii], rhs[side][jj]
+                        p, q = u.size(1), v.size(1)
                     acc = buffers[side, :p*q].view(p, q)
+                    factor = operand_codec(side, left)
+                    reuse = diagonal and factor in shared[side] and not resident
+                    if reuse:
+                        gram_key = "gram", side, factor, sorted_k, i, p
+                        if gram_key in offsets:
+                            return acc.copy_(fetch(gram_key, (p, p)), non_blocking=True)
                     if resident:
                         return acc.addmm_(u.T, v, beta=0)
-                    for row in range(0, len(u), rows):
-                        nr = min(rows, len(u)-row)
-                        x = stage[:nr*p].view(nr, p)
-                        x.copy_(u[row:row+nr], non_blocking=True)
-                        y = x
-                        if u is not v:
-                            y = stage[nr*p:nr*(p+q)].view(nr, q)
-                            y.copy_(v[row:row+nr], non_blocking=True)
+                    for row in range(0, sizes[side], rows):
+                        nr = min(rows, sizes[side]-row)
+                        if stream:
+                            span = i*block, min(k, (i+panel_width)*block)
+                            x = y = factors(side == 0, factor, span, row, nr).flatten(1)
+                        else:
+                            x = stage[:nr*p].view(nr, p)
+                            x.copy_(u[row:row+nr], non_blocking=True)
+                            y = x
+                            if u is not v:
+                                y = stage[nr*p:nr*(p+q)].view(nr, q)
+                                y.copy_(v[row:row+nr], non_blocking=True)
                         out = partial_gram[:p*q].view(p, q) if row else acc
                         torch.mm(x.T, y, out=out)
                         if row:
                             acc.add_(out)
+                    if reuse:
+                        pos = reserve(acc.nbytes)
+                        write(pos, memoryview(acc.cpu().numpy()).cast("B"))
+                        offsets[gram_key] = pos
                     return acc
 
                 g, h = gram(0), gram(1)
-                if full and i == j:
+                if (full or diagonal) and i == j:
                     ga, gw = g.diagonal().view(-1, di), h.diagonal().view(-1, di)
                     result[i:i+len(ga), nb:] = torch.stack(((ga.sqrt()*gw.sqrt()).sum(1), ga.amax(1), gw.amax(1)), 1)
                 g.mul_(h)
@@ -2236,14 +2305,14 @@ def measure_nax_contraction_moments(
                 if same and i != j:
                     table[v:v+width, u:u+height] = cell.T
                 j += width
-            i += panel_i.size(1)//di
+            i += panel_width
         result = result.cpu()
-        if full and bool(result[:, nb:].isfinite().all()):
+        if (full or diagonal) and prior is None and bool(result[:, nb:].isfinite().all()):
             stats = result[:, nb:].tolist()
             mass = [0]
             for value, _, _ in stats:
                 mass.append(mass[-1] + int(math.ldexp(value, 149)))
-            key = left, sorted_k
+            key = (left, sorted_k) if full else (left, sorted_k, ni)
             envelopes[key] = di, mass, max(v[1] for v in stats), max(v[2] for v in stats)
         host = result[:, :nb]
         if not bool(host.isfinite().all()):
@@ -2287,6 +2356,7 @@ def measure_nax_contraction_moments(
             return int.from_bytes(page[start:start+size], "little", signed=True)
         return math.ldexp(at(j, s) - at(i, s) - at(j, r) + at(i, r), -149)
 
+    diagonals = {}
     envelopes = {}
     exact_zero = not bool(a.any()) or not bool(w.any())
     signal_table = covariance(None, None, not identity)
@@ -2334,7 +2404,7 @@ def measure_nax_contraction_moments(
         if exact_zero:
             return 0.0, 0.0
         ds = radius((None, not identity), 0, nb)
-        key = codec, ordered and not identity
+        key = equivalent.get(codec, codec), ordered and not identity
         de = radius(key, start//block, math.ceil((start+length)/block))
         low_signal = down(signal_energy - ds)
         if not math.isfinite(de) or low_signal <= 0 or not math.isfinite(mse):
@@ -2349,6 +2419,7 @@ def measure_nax_contraction_moments(
     @allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments")
     def self_gram(codec, sorted_k):
         table = signal_table if codec == ca.ATOM_ZERO else covariance(codec, codec, sorted_k)
+        diagonals.pop((codec, sorted_k), None)
         if sorted_k or identity:
             tables[codec, codec] = store_table(table)
         return rel_mse(math.fsum(table.flatten().tolist())), tuple(map(rel_mse, table.diag().tolist()))
@@ -2373,11 +2444,50 @@ def measure_nax_contraction_moments(
         mse += rounding * (1 + math.sqrt(mse))**2
         return mse + TensorMoments.output_codec_mse(output) * (1 + math.sqrt(mse))**2
 
+    @cache
+    @allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments")
+    def diagonal_mse(codec, ordered):
+        if codec == ca.ATOM_ZERO or nb*block <= edge//4 or (codec, codec) in tables:
+            return self_gram(codec, ordered)[1]
+        table = covariance(codec, codec, ordered, diagonal=True)
+        diagonals[codec, ordered] = table
+        return tuple(map(rel_mse, table.diag().tolist()))
+
     def block_mse(codec):
-        return self_gram(codec, not identity)[1]
+        return diagonal_mse(equivalent[codec], not identity)
+
+    @cache
+    @allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments")
+    def prefix_radius(c):
+        # m(prefix) <= m(K), n(prefix) <= n(K), max(prefix) <= max(K).
+        count = edge // (2*block)
+        stop = count*block
+        if not 0 < stop < k or identity:
+            return None
+        if isinstance(c, (ca.MixedRadixPack, ca.StreamLutCode, ca.SparseOutlierSplit)):
+            if stop % ca._contraction_block_alignment(c, k, block) == 0:
+                covariance(c, c, False, ((0, stop), (0, stop)), diagonal=True)
+                key = c, False, count
+                if key in envelopes:
+                    return radius(key, 0, count)
+        return None
+
+    # R_i <= R_joint by monotonicity in width, count, mass and peaks.
+    # R_i/S_lo <= min((max(0,E)+R_joint)/S_lo, (sum hi_j)^2).
+    @cache
+    def certificate_floor(codec, start, length, ordered):
+        if exact_zero or lower_signal <= 0:
+            return 0.0
+        c = equivalent[codec]
+        layout = ordered and not identity
+        de = None if ordered else prefix_radius(c)
+        if de is None:
+            diagonal_mse(c, layout)
+            de = radius((c, layout), start//block, math.ceil((start+length)/block))
+        return max(0.0, down(math.sqrt(max(0.0, down(de / lower_signal)))))
 
     from .plan_residency import measurement_snapshot
-    deferred = tuple((codec, measurement_snapshot(lambda c=codec: self_gram(c, False)[0])) for codec in pool)
+    deferred = tuple((codec, measurement_snapshot(lambda c=equivalent[codec]: self_gram(c, False)[0])) for codec in pool)
     planned, coverage = {}, {}
 
     def plan_splits(splits):
@@ -2386,23 +2496,31 @@ def measure_nax_contraction_moments(
             previous = []
             start = 0
             for st in split:
+                codec = equivalent[st.codec]
                 end = start + st.width
                 for other, interval in previous:
-                    if other == st.codec:
+                    if other == codec:
                         continue
-                    key = other, st.codec
+                    key = other, codec
                     region = interval, (start, end)
-                    if order[other] > order[st.codec]:
+                    if order[other] > order[codec]:
                         key, region = key[::-1], region[::-1]
                     planned.setdefault(key, set()).add(region)
-                previous.append((st.codec, (start, end)))
+                previous.append((codec, (start, end)))
                 start = end
 
     def interval_covariance(left, right, i, j, r, s):
+        if (i >= suffix and left in zero_tail) or (r >= suffix and right in zero_tail):
+            return 0.0
         if order[left] > order[right]:
             left, right, i, j, r, s = right, left, r, s, i, j
         key = left, right
         if left == right:
+            prior = diagonals.get((left, not identity))
+            if prior is not None and (left, not identity) in envelopes:
+                step = max(1, edge // envelopes[left, not identity][0])
+                if min(i, r)//step == (max(j, s)-1)//step:
+                    return math.fsum(prior[i:j, r:s].flatten().tolist())
             self_gram(left, not identity)
             return rectangle(tables[key], i, j, r, s)
         requested = ((i*block, min(k, j*block)), (r*block, min(k, s*block)))
@@ -2425,7 +2543,7 @@ def measure_nax_contraction_moments(
     @lru_cache(maxsize=nb*len(pool))
     def measure_split(intervals):
         with allow_compiler_frontend("codec_optimizer.measure_nax_contraction_split"):
-            blocks = tuple((codec, start // block, math.ceil((start + length) / block))
+            blocks = tuple((equivalent[codec], start // block, math.ceil((start + length) / block))
                            for start, length, codec in intervals)
             if exact_zero:
                 return 0.0
@@ -2442,7 +2560,6 @@ def measure_nax_contraction_moments(
             width = count = mass = 0
             peak_a = peak_w = 0.0
             for codec, lo, hi in blocks:
-                self_gram(codec, not identity)
                 key = codec, not identity
                 if key not in envelopes:
                     return math.inf
@@ -2486,9 +2603,10 @@ def measure_nax_contraction_moments(
         row_omission_bounds=tuple(row_bounds), contraction_source_bytes=activation.element_size(),
         coprocessor_mse=measurement_snapshot(coprocessor_mse),
         contraction_norm_interval=measurement_snapshot(norm_interval),
-        contraction_uniform_interval=measurement_snapshot(lambda c: norm_interval(c, 0, k, self_gram(c, False)[0], ordered=False)),
+        contraction_uniform_interval=measurement_snapshot(lambda c: norm_interval(c, 0, k, self_gram(equivalent[c], False)[0], ordered=False)),
         contraction_strata=strata, contraction_blocks=measurement_snapshot(block_mse),
         measure_contraction_split=measurement_snapshot(measure_split),
+        contraction_certificate_floor=measurement_snapshot(certificate_floor),
         plan_contraction_splits=measurement_snapshot(plan_splits), deferred_contraction_mse=deferred,
     )
 

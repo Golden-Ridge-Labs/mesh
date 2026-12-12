@@ -923,6 +923,7 @@ class TensorMoments:
         default=None, repr=False, compare=False,
     )
 
+    contraction_certificate_floor: Callable | None = field(default=None, repr=False, compare=False)
     plan_contraction_splits: Callable[[Iterable[tuple[BlockStratum, ...]]], None] | None = field(
         default=None, repr=False, compare=False,
     )
@@ -3265,12 +3266,21 @@ def _solve_nax_contraction_frontier(
             witnesses[:] = [p for p in witnesses if not dominates(point, *p)]
             witnesses.append(point)
 
+    def outside_certificate(codec, start, length, ordered):
+        if tm.contraction_certificate_floor is None:
+            return False
+        floor = tm.contraction_certificate_floor(codec, start, length, ordered)
+        mse, kl = envelope(floor, -math.inf)
+        return mse > max_rel_rmse**2 or kl > max_kl
+
     available = {c for c, _ in tm.measured_contraction_mse} | {c for c, _ in tm.deferred_contraction_mse}
     prices = [item for item in _nax_prices(node, m, n, k, output_bytes, tm.contraction_source_bytes) if item[2] in available]
     for t, b, c in prices:
         if dominated(t, b, rounding_mse):
             continue
         try:
+            if outside_certificate(c, 0, k, False):
+                continue
             if score(c, time_us=t) and cost_fn is None:
                 point = points[-1]
                 certify(*coordinates(point))
@@ -3325,6 +3335,8 @@ def _solve_nax_contraction_frontier(
         if tm.measure_contraction_split is None:
             return 0.0, math.inf
         try:
+            if outside_certificate(strata[ci], start, length, True):
+                return None
             mse = tm.measure_contraction_split(((start, length, strata[ci]),))
             if tm.contraction_norm_interval:
                 return tm.contraction_norm_interval(strata[ci], start, length, mse)
@@ -3341,9 +3353,13 @@ def _solve_nax_contraction_frontier(
     sram_bw = _nax_sram_bytes_per_us(node)
 
     @cache
+    def transducer(ci):
+        return lower_codec_to_transducer(strata[ci], k, node)
+
+    @cache
     def minimum_work(ci, length):
         codec = strata[ci]
-        ts = lower_codec_to_transducer(codec, k, node)
+        ts = transducer(ci)
         # Packed products have no native accumulator owner. They always
         # exchange, regardless of which owner wins the joint fold.
         products = tuple(_nax_product_work(
@@ -3369,7 +3385,7 @@ def _solve_nax_contraction_frontier(
 
     @cache
     def packed_minimum(ci, length):
-        ts = lower_codec_to_transducer(strata[ci], k, node)
+        ts = transducer(ci)
         return sum(math.ceil(m / (st.activation_radix_spec.row_pack if st.activation_radix_spec else 1))
                    * math.ceil(length * (16 if st.stratum_kind in (StratumKind.BF16, StratumKind.FP16) else st.residual_bits) / 8) for st in ts.strata if st.stratum_kind != StratumKind.ZERO and st.shared_activation is None)
 
