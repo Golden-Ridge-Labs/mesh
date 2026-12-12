@@ -1981,7 +1981,9 @@ def measure_nax_contraction_moments(
         if not math.isfinite(error_energy):
             raise ScaleRepresentabilityError("Nonfinite contraction error on calibration operands")
         error_energy = max(0.0, error_energy)
-        return error_energy / signal_energy if signal_energy else (math.inf if error_energy else 0.0)
+        if exact_zero:
+            return 0.0
+        return error_energy / signal_energy if lower_signal > 0 else math.inf
 
     from .tile_monoid_ir import LoweringISA
 
@@ -2286,10 +2288,11 @@ def measure_nax_contraction_moments(
         return math.ldexp(at(j, s) - at(i, s) - at(j, r) + at(i, r), -149)
 
     envelopes = {}
+    exact_zero = not bool(a.any()) or not bool(w.any())
     signal_table = covariance(None, None, not identity)
     signal_energy = max(0.0, math.fsum(signal_table.flatten().tolist()))
     if (None, not identity) in envelopes:
-        envelopes[ca.ATOM_ZERO, not identity] = envelopes[None, not identity]
+        envelopes[ca.ATOM_ZERO, False] = envelopes[ca.ATOM_ZERO, not identity] = envelopes[None, not identity]
     tables = {}
 
     def up(x):
@@ -2303,13 +2306,15 @@ def measure_nax_contraction_moments(
         if key not in envelopes:
             return math.inf
         width, prefix, peak_a, peak_w = envelopes[key]
+        return gram_radius(width, width * (hi-lo), prefix[hi] - prefix[lo], peak_a, peak_w)
+
+    def gram_radius(width, count, mass_units, peak_a, peak_w):
         depth = sum(min(n, rows) + math.ceil(n/rows) for n in sizes) + 2*width + 8
         if depth >= 2**23:
             return math.inf
         gamma = up(depth / (2**24 - depth))
         keep = down(1 - gamma)
         eta = math.ldexp(1.0, -126)
-        count = width * (hi-lo)
         # A flushed input costs at most eta times the other operand.
         # 2|x| <= 1+x² absorbs this loss into the relative term and
         # one absolute eta. Charge both inputs, product and addition.
@@ -2318,13 +2323,16 @@ def measure_nax_contraction_moments(
         w2 = up(up(peak_w + slack) / keep)
         # sqrt(x+s) <= sqrt(x)+sqrt(s), including zero diagonals.
         extra = up(up(math.sqrt(slack)) * up(up(math.sqrt(a2)) + up(math.sqrt(w2))))
-        mass = up(up(math.ldexp(prefix[hi] - prefix[lo], -149)) + up(count * up(extra + slack)))
+        mass = up(up(math.ldexp(mass_units, -149)) + up(count * up(extra + slack)))
         mass = up(mass / down(keep * keep))
         relative = up(gamma * up(mass * mass))
         absolute = up(slack * up(1 + up(a2 + w2)))
         return up(relative + up(count*count * up(absolute / down(keep * keep))))
 
+    @cache
     def norm_interval(codec, start, length, mse, *, ordered=True):
+        if exact_zero:
+            return 0.0, 0.0
         ds = radius((None, not identity), 0, nb)
         key = codec, ordered and not identity
         de = radius(key, start//block, math.ceil((start+length)/block))
@@ -2350,8 +2358,9 @@ def measure_nax_contraction_moments(
     def coprocessor_mse(isa, codomain, output):
         mode = Offload(isa, codomain)
         mse = self_gram(mode, False)[0]
-        if not signal_energy:
+        if exact_zero or not math.isfinite(mse):
             return mse
+        mse = up(norm_interval(mode, 0, k, mse, ordered=False)[1] ** 2)
         # rdma/mesh-as4-ane.mm#emit_quant_proj_mil, rdma/mesh-sme2.c#mesh_sme2_gemm_bf16
         if isa is LoweringISA.APPLE_ANE:
             tile_k, _, _ = ane_convolution_layout()
@@ -2418,11 +2427,40 @@ def measure_nax_contraction_moments(
         with allow_compiler_frontend("codec_optimizer.measure_nax_contraction_split"):
             blocks = tuple((codec, start // block, math.ceil((start + length) / block))
                            for start, length, codec in intervals)
-            return rel_mse(math.fsum(
+            if exact_zero:
+                return 0.0
+            if lower_signal <= 0:
+                return math.inf
+            energy = math.fsum(
                 (1 if i == j else 2) * interval_covariance(c, d, start, end, ds, de)
                 for i, (c, start, end) in enumerate(blocks)
                 for j, (d, ds, de) in enumerate(blocks[:i + 1])
+            )
+            if len(blocks) == 1 and intervals[0][1] < k:
+                return rel_mse(energy)
+            # mass([F_i]) = sum_i mass(F_i), depth(i,j) <= depth(max(d_i,d_j)).
+            width = count = mass = 0
+            peak_a = peak_w = 0.0
+            for codec, lo, hi in blocks:
+                self_gram(codec, not identity)
+                key = codec, not identity
+                if key not in envelopes:
+                    return math.inf
+                d, prefix, pa, pw = envelopes[key]
+                width = max(width, d)
+                count += d * (hi - lo)
+                mass += prefix[hi] - prefix[lo]
+                peak_a, peak_w = max(peak_a, pa), max(peak_w, pw)
+            uncertainty = gram_radius(width, count, mass, peak_a, peak_w)
+            joint = up(up(max(0.0, up(energy)) + uncertainty) / lower_signal)
+            # ||sum_i E_i||² <= min(joint, (sum_i hi(E_i))²).
+            if len(blocks) == 1:
+                return joint
+            triangle = up(math.fsum(
+                norm_interval(c, start, length, measure_split(((start, length, c),)))[1]
+                for start, length, c in intervals
             ))
+            return min(joint, up(triangle * triangle))
 
     # tr(G_A G_row) <= tr(G_A) tr(G_row) for positive semidefinite Grams.
     # Bound FP32 reduction roundoff and flush-to-zero before taking the ratio.
@@ -2444,6 +2482,7 @@ def measure_nax_contraction_moments(
     return TensorMoments(
         is_measured=True, block_size=block, channel_product_energy=tuple(energy.tolist()),
         contraction_permutation=tuple(perm.tolist()), signal_energy=signal_energy,
+        unresolved_signal=not exact_zero and lower_signal <= 0,
         row_omission_bounds=tuple(row_bounds), contraction_source_bytes=activation.element_size(),
         coprocessor_mse=measurement_snapshot(coprocessor_mse),
         contraction_norm_interval=measurement_snapshot(norm_interval),

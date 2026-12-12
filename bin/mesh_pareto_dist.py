@@ -480,8 +480,8 @@ def run_metal_dist_worker(
             **({
                 "K_r": k_r,
                 "transient_bytes": out_b_n + (gemm.arena_bytes if gemm is not None else in_b_n),
-                **(scheduled_work(gemm.solved_tile_graph, node) if gemm is not None else {}),
-                "weight_bytes": gemm.resident_weight_bytes if gemm is not None else 0,
+                **({"encoded_act_bpe": 0.0} if is_relay else scheduled_work(gemm.solved_tile_graph, node)),
+                "weight_bytes": 0 if is_relay else gemm.resident_weight_bytes,
                 "payload_bytes": (gemm.resident_weight_bytes
                                   + rows * (k_r + cols) * elem_b) if gemm is not None else 0,
             } if tp else {}),
@@ -1689,6 +1689,12 @@ def _entry_from_tp_results(
     peak_native_tf: float, peak_bf16_tf: float, peak_bw_gbs: float, standalone_gpu_us: float | None,
 ) -> ProgramCertEntry:
     from mesh_compiler.operation_types import TransportKind
+    for rank in ranks:
+        if rank.get("ok"):
+            for key in ("weight_bytes", "encoded_act_bpe"):
+                value = rank.get(key)
+                if type(value) not in (int, float) or value < 0 or not math.isfinite(value):
+                    raise ValueError(f"Successful TP rank {rank.get('node_id')} has missing or invalid {key}: {value!r}")
     expected = tuple(zip(candidate.participants, candidate.rank_shard_counts))
     actual = tuple((r.get("node_id"), r.get("K_r")) for r in ranks)
     n_trials = len(ranks[0].get("gpu_us", ())) if ranks else 0
@@ -1720,7 +1726,7 @@ def _entry_from_tp_results(
     utilization = realized / available_cluster_ranks
     flops = 2 * spec.m * spec.d_in * spec.d_out
     payload_bytes = sum(int(r.get("payload_bytes", 0)) for r in ranks)
-    weight_bpe = 8 * sum(r.get("weight_bytes", 0) for r in ranks) / (spec.d_in * spec.d_out)
+    weight_bpe = 8 * sum(r["weight_bytes"] for r in ranks) / (spec.d_in * spec.d_out) if ok else None
     engines = [r.get("selected_engine_peaks", {}) for r in contributors]
     peak = sum(sum(e.values()) for e in engines)
     physical = sum(r["physical_macs"] for r in contributors) if all(r.get("physical_macs") is not None for r in contributors) else None
@@ -1747,7 +1753,7 @@ def _entry_from_tp_results(
         moments, status="OK" if ok else "ERROR", error=" | ".join(problems),
         extra={
             **asdict(candidate), "weight_bpe": weight_bpe, "effective_bpe": weight_bpe, "requested_world_size": spec.world_size,
-            "encoded_act_bpe": sum(r.get("encoded_act_bpe", 0) * r["K_r"] for r in contributors) / spec.d_in,
+            "encoded_act_bpe": sum(r["encoded_act_bpe"] * r["K_r"] for r in contributors) / spec.d_in if ok else None,
             "physical_macs": physical,
             "physical_mma_util": -moments.mean[2] * 2 * physical / (flops * peak) if ok and peak and physical is not None else None,
             "pct_bf16_ref": -moments.mean[2] / peak_bf16_tf if ok and peak_bf16_tf else None,

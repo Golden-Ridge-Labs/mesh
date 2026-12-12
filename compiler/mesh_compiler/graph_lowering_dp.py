@@ -2335,7 +2335,8 @@ def _weight_codec_candidates_for_node(
     if (moments := _nax_contraction_moments(sp, ir_graph, node)) is not None:
         pts = solve_compositional_codec_dp(
             node, tensor_moments=moments, m=sp.m, n=sp.n, k=sp.k,
-            pareto_axes=("time", "bpe"), max_rel_rmse=max_rmse_op, max_kl=max_kl_op / hessian_trace, output_codec=output_codec or (ATOM_FP32 if sp.out_is_f32 else None),
+            pareto_axes=("time", "bpe", "error") if n_contracts > 1 or len(ir_graph.nodes) > 1 else ("time", "bpe"),
+            max_rel_rmse=max_rmse_op, max_kl=max_kl_op / hessian_trace, output_codec=output_codec or (ATOM_FP32 if sp.out_is_f32 else None),
             temperature=error_budget.temperature,
         )
         # The GPU frontier cannot dominate a different engine's schedule.
@@ -2644,6 +2645,9 @@ def solve_graph_lowering_plan(
                             else:
                                 mse = evaluate_operator_moments(wc_cand, tensor_moments=joint_moments,
                                                                 k_dim=sp.k, output_codec=s_out.codec).rel_mse()
+                            if not math.isfinite(mse):
+                                continue
+                            variants = [(choice, mse)]
                             if (choice.plan.exec_mode == ExecutionMode.PER_STRATUM_NAX and sp.weight_codec is None
                                     and wc_cand != ATOM_ZERO and joint_moments.row_omission_bounds):
                                 kl_scale = calibrate_kl_from_mse(1.0, temperature=error_budget.temperature,
@@ -2651,17 +2655,19 @@ def solve_graph_lowering_plan(
                                 limit = min(max_rmse_u**2, error_budget.max_total_kl / kl_scale)
                                 if mse not in row_supports:
                                     row_supports[mse] = joint_moments.row_support_within(mse, limit)
-                                support, mse = row_supports[mse]
-                                choice = dc_replace(choice, output_row_support=support)
-                            kl = calibrate_kl_from_mse(mse, temperature=error_budget.temperature,
-                                                       hessian_trace=curvature[sp.idx])
-                            if mse > max_rmse_u ** 2 or kl > error_budget.max_total_kl:
-                                continue
-                            pair = choice.bilinear_pair or evaluate_bilinear_pair(
-                                s_in.codec, wc_cand, node_arch=node, m=sp.m, n=sp.n, k=sp.k)
-                            bpair = dc_replace(pair, coupled_mse=mse, coupled_snr_db=-10*math.log10(max(mse, 1e-30)),
-                                               coupled_kl=kl, measured_contraction=True, hessian_trace=curvature[sp.idx])
-                            opts_u.append((dc_replace(choice, bilinear_pair=bpair), ep))
+                                support, compact_mse = row_supports[mse]
+                                if support is not None:
+                                    variants.append((dc_replace(choice, output_row_support=support), compact_mse))
+                            for variant, mse in variants:
+                                kl = calibrate_kl_from_mse(mse, temperature=error_budget.temperature,
+                                                           hessian_trace=curvature[sp.idx])
+                                if mse > max_rmse_u ** 2 or kl > error_budget.max_total_kl:
+                                    continue
+                                pair = choice.bilinear_pair or evaluate_bilinear_pair(
+                                    s_in.codec, wc_cand, node_arch=node, m=sp.m, n=sp.n, k=sp.k)
+                                bpair = dc_replace(pair, coupled_mse=mse, coupled_snr_db=-10*math.log10(max(mse, 1e-30)),
+                                                   coupled_kl=kl, measured_contraction=True, hessian_trace=curvature[sp.idx])
+                                opts_u.append((dc_replace(variant, bilinear_pair=bpair), ep))
                 continue
             w_rmse = 0.0
             activation_codec = None
@@ -2704,19 +2710,20 @@ def solve_graph_lowering_plan(
         for choice, ep in opts_u:
             tile = choice.plan
             interface = (choice.input_state, choice.output_state, choice.weight_codec,
+                         choice.output_row_support, choice.bilinear_pair.coupled_mse if choice.bilinear_pair else None,
                          choice.isa, choice.wire_codec, tile.exec_mode,
                          tile.exec_codomain, tile.split_factor, (tile.bm, tile.bn) if strips else None)
             if interface not in interfaces or choice.node_est_us < interfaces[interface][0].node_est_us:
                 interfaces[interface] = choice, ep
-        compact = [option for option in interfaces.values() if option[0].output_row_support is not None]
-        node_opts[u] = compact or list(interfaces.values())
+        node_opts[u] = list(interfaces.values())
         if not node_opts[u]:
             raise ValueError(f"No feasible lowering option for node {sp.node_id!r} ({sp.op_kind}) on {node.sku_id!r}")
     SourceRef = tuple[str, int | None]
     SeamKey = tuple[SourceRef, PhysicalEdgeRepr, CodecTransducerSpec, int, tuple[int, int, int]]
     Conversion = tuple[str, PhysicalEdgeRepr, bool]
-    FrontierKey = tuple[tuple[tuple[int, PhysicalEdgeRepr, str], ...], frozenset[SeamKey | Conversion],
-                        tuple[tuple[int, int], ...], tuple, ErrorCertificate]
+    LiveEdge = tuple[int, PhysicalEdgeRepr, str, OutputRowSupport | None]
+    FrontierKey = tuple[tuple[LiveEdge, ...], frozenset[SeamKey | Conversion],
+                        tuple[tuple[int, int], ...], tuple, float, ErrorCertificate]
     identity = ErrorCertificate.identity()
     reps = ir_graph.metadata.get("coded_edge_reps") or {}
     traces = ir_graph.metadata.get("hessian_traces") or {}
@@ -2798,7 +2805,7 @@ def solve_graph_lowering_plan(
                         if uses.get(name, 0) > 1:
                             shared_sources.update(err.sources)
     timed_producers = set(fuseable) | {e.src_idx for e in edges if isinstance(specs[e.dst_idx].op, TransferOp)}
-    dp_state: dict[FrontierKey, FrontierCost] = {((), frozenset(), (), (), identity): (0.0, 0.0, {}, {})}
+    dp_state: dict[FrontierKey, FrontierCost] = {((), frozenset(), (), (), 0.0, identity): (0.0, 0.0, {}, {})}
     backptrs: list[dict[FrontierKey, Backpointer]] = []
     max_row_strips = max(1, int((edma or DmaDriverCaps()).max_row_strips))
     dram_bw_dp = _eff_dram_bytes_per_us(node)
@@ -2806,13 +2813,12 @@ def solve_graph_lowering_plan(
         sp_u, inc, ein, eout = specs[u], in_by_dst[u], ext_in_map.get(u), ext_out_map.get(u)
         compression_first = (len(topo) == 1 and error_budget is not None
                              and _nax_contraction_moments(sp_u, ir_graph, node) is not None)
-        best_bits = math.inf
         nstate: dict[FrontierKey, FrontierCost] = {}
         sbp: dict[FrontierKey, Backpointer] = {}
         for fkey, (cur_ms, cur_work, eng_avail, pred_times) in dp_state.items():
-            live_edges, encoded, pending, _, spent = fkey
-            fmap = {p: (s, eng) for p, s, eng in live_edges}
-            kept = [(p, s, eng) for p, s, eng in live_edges if last_cons[p] > step]
+            live_edges, encoded, pending, _, weight_bits, spent = fkey
+            fmap = {p: (s, eng) for p, s, eng, _ in live_edges}
+            kept = [edge for edge in live_edges if last_cons[edge[0]] > step]
             still_encoded = frozenset(key for key in encoded if last_seam_use[key] > step)
             producers = dict(pending)
             still_pending = tuple(pair for pair in pending if pos_topo[fuseable[pair[0]]] > step)
@@ -2833,15 +2839,11 @@ def solve_graph_lowering_plan(
                             total = total.compose(loss)
                 if error_budget is not None and total is not spent and not total.is_within_budget(error_budget):
                     continue
-                if compression_first and chu.weight_codec is not None:
+                bits = weight_bits
+                if chu.weight_codec is not None and (compression_first or (
+                        chu.bilinear_pair and chu.bilinear_pair.measured_contraction)):
                     rows = chu.output_row_support.n_active if chu.output_row_support else sp_u.n
-                    bits = rows * effective_bpe(chu.weight_codec, k_dim=sp_u.k, rows=rows)
-                    if bits > best_bits:
-                        continue
-                    if bits < best_bits:
-                        best_bits = bits
-                        nstate.clear()
-                        sbp.clear()
+                    bits += rows * sp_u.k * effective_bpe(chu.weight_codec, k_dim=sp_u.k, rows=rows)
                 u_eng, t_dur = ("dma_nhi" if isinstance(sp_u.op, TransferOp) else isa_engine_id(chu.isa)), float(chu.node_est_us)
                 t_start, ssum, pipelined_end = float(eng_avail.get(u_eng, 0.0)), 0.0, None
                 next_encoded, activation_savings, fused_duration = still_encoded, 0.0, None
@@ -2918,9 +2920,9 @@ def solve_graph_lowering_plan(
                 ssum += ext_tail
                 n_eng = dict(eng_avail); n_eng[u_eng] = max(float(n_eng.get(u_eng, 0.0)), t_end)
                 n_ms, n_work = max(cur_ms, t_end + ext_tail), cur_work + t_dur + ssum - fused_producer_us
-                n_pt = {p: pred_times[p] for p, _, _ in kept if p in pred_times}
+                n_pt = {p: pred_times[p] for p, *_ in kept if p in pred_times}
                 if last_cons[u] > step: n_pt[u] = (t_start, t_end, int(getattr(chu.plan, "bm", 32) or 32) if chu.plan is not None else 32, int(getattr(chu.plan, "bn", 64) or 64) if chu.plan is not None else 64)
-                next_edges = tuple(sorted([*kept, (u, chu.output_state, u_eng)], key=lambda x: x[0])) if last_cons[u] > step else tuple(kept)
+                next_edges = tuple(sorted([*kept, (u, chu.output_state, u_eng, chu.output_row_support)], key=lambda x: x[0])) if last_cons[u] > step else tuple(kept)
                 if ir_graph.nodes[u].effects.mutates:
                     next_encoded = frozenset()
                 next_pending = (*still_pending, (u, oi)) if u in fuseable else still_pending
@@ -2929,7 +2931,7 @@ def solve_graph_lowering_plan(
                 timing = tuple((p, n_pt[p]) for p in sorted(n_pt) if p in timed_producers)
                 if len(n_eng) > 1 or next_pending:
                     timing += tuple(sorted(n_eng.items()))
-                nkey = (next_edges, next_encoded, next_pending, timing, total)
+                nkey = (next_edges, next_encoded, next_pending, timing, bits, total)
                 prev = nstate.get(nkey)
                 if prev is None or (n_ms, n_work) < (prev[0] - 1e-9, prev[1]) or (abs(n_ms - prev[0]) <= 1e-9 and n_work < prev[1] - 1e-9):
                     nstate[nkey], sbp[nkey] = (n_ms, n_work, n_eng, n_pt), (fkey, oi, activation_savings, fused_duration, t_start, t_end)
@@ -2943,7 +2945,7 @@ def solve_graph_lowering_plan(
             groups = {}
             for key, (_, _, engines, times) in nstate.items():
                 err = key[-1]
-                signature = (key[:-1], tuple(sorted(engines)), tuple(sorted(times.items())),
+                signature = (key[:-2], tuple(sorted(engines)), tuple(sorted(times.items())),
                              err.witness_tier, err.min_acc_bits, err.row_rmse_buckets,
                              tuple(x for x in err.sources if x in shared_sources))
                 groups.setdefault(signature, []).append(key)
@@ -2952,12 +2954,15 @@ def solve_graph_lowering_plan(
                     continue
                 def costs(k):
                     ms, work, engines, _ = nstate[k]
-                    return (ms, work, k[-1].kl_divergence, k[-1].rel_rmse_bound,
+                    return (ms, work, k[-2], k[-1].kl_divergence, k[-1].rel_rmse_bound,
                             *(engines[e] for e in sorted(engines)))
                 keep = set(survivor_indices((costs(k) for k in keys), 0.0))
                 for i, key in enumerate(keys):
                     if i not in keep:
                         del nstate[key], sbp[key]
+        if compression_first:
+            best_bits = min(key[-2] for key in nstate)
+            nstate = {key: value for key, value in nstate.items() if key[-2] == best_bits}
         dp_state = nstate; backptrs.append(sbp)
     ch_idx, ep_idx, policies, allocated_error, seam_savings = _select_allocation(
         dp_state, backptrs, topo, ir_graph, domains,
