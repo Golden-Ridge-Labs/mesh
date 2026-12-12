@@ -18,10 +18,14 @@ from .physical_types import BufferRole
 from .page_table_ir import BufferLifetime, ProgramPageTableEntry, pack_cooperative_page_table
 
 
+def binary_source():
+    return Path(__file__).with_name("csrc") / "binary_tiles.h"
+
+
 @cache
 def _kernel():
     src = Path(__file__).with_name("csrc") / "pareto.cpp"
-    digest = hashlib.sha256(src.read_bytes() + src.with_suffix(".hpp").read_bytes()).hexdigest()
+    digest = hashlib.sha256(src.read_bytes() + src.with_suffix(".hpp").read_bytes() + binary_source().read_bytes()).hexdigest()
     root = Path.home() / ".cache" / "mesh" / platform.system() / platform.machine()
     root.mkdir(parents=True, exist_ok=True)
     lib = root / f"pareto-{digest}.so"
@@ -35,6 +39,10 @@ def _kernel():
             out.replace(lib)
     lib = ct.CDLL(str(lib))
     ptr, size = ct.c_void_p, ct.c_size_t
+    lib.mesh_binary_bind.argtypes = [ptr, ct.c_uint, ct.c_uint, ct.c_uint] + [ptr]*2
+    lib.mesh_binary_bind.restype = ct.c_uint
+    lib.mesh_binary_pack.argtypes = [ptr, ptr, ptr, ptr, ct.c_uint]
+    lib.mesh_binary_pack.restype = None
     lib.mesh_skyline.argtypes = [ptr, size, ptr]
     lib.mesh_skyline.restype = size
     lib.mesh_allocate.argtypes = [ptr, ptr, size, ct.c_double, ct.c_double, ptr]
@@ -50,6 +58,8 @@ def _kernel():
     lib.mesh_select.argtypes = [ptr, size, ptr]
     lib.mesh_select.restype = size
     if platform.system() == "Darwin":
+        lib.mesh_binary_pipeline.argtypes = [ptr, ct.c_char_p, ct.c_char_p]
+        lib.mesh_binary_pipeline.restype = ptr
         lib.mesh_query_pipeline.argtypes = [ptr]
         lib.mesh_query_pipeline.restype = ptr
         lib.mesh_limits.argtypes = [ptr, size, size, size, ct.c_double, ptr, ptr]
@@ -234,15 +244,19 @@ def survivor_indices(rows, eps):
 
 
 def allocate_frontiers(fronts, resource, byte_cap, kl_cap):
+    return allocate_costs(fronts, lambda item: (item.total_bytes, item.weighted_kl, resource(item)), byte_cap, kl_cap)
+
+
+def allocate_costs(fronts, axes, byte_cap, error_cap):
     rows, ends = array("d"), array("Q")
     for front in fronts:
         for item in front:
-            row = item.total_bytes, item.weighted_kl, resource(item)
+            row = axes(item)
             if not all(map(math.isfinite, row)) or min(row[:2]) < 0:
                 raise ValueError(f"Invalid allocation costs {row}")
             rows.extend(row)
         ends.append(len(rows) // 3)
     path = (ct.c_size_t * len(ends))()
-    if _kernel().mesh_allocate(rows.buffer_info()[0], ends.buffer_info()[0], len(ends), byte_cap, kl_cap, path):
+    if _kernel().mesh_allocate(rows.buffer_info()[0], ends.buffer_info()[0], len(ends), byte_cap, error_cap, path):
         return list(path)
     return None

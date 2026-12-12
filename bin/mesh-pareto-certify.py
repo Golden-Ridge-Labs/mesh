@@ -1944,7 +1944,7 @@ def _certify_single_program(
             "verification_mode": "same_representation_autobisection",
             "refinement_ms": refinement_ms,
             "refinement": scores, "refinement_codec": "dyadic_q50_i128",
-            "requested_max_rel_rmse": rmse_limit,
+            "requested_max_rel_rmse": spec.max_rel_rmse, "effective_max_rel_rmse": rmse_limit,
             "certified_rel_rmse_bound": bound,
             "budget_satisfied": None if rmse_limit is None else bound <= rmse_limit,
         }
@@ -2003,7 +2003,7 @@ def _certify_single_program(
             moments=zero_m,
             status="ERROR",
             error=f"{type(exc).__name__}: {exc}",
-            extra={"requested_max_rel_rmse": rmse_limit, "solved_codec_label": ", ".join(solved_codec_labels.values()), "solved_codec_labels": solved_codec_labels},
+            extra={"requested_max_rel_rmse": spec.max_rel_rmse, "effective_max_rel_rmse": rmse_limit, "solved_codec_label": ", ".join(solved_codec_labels.values()), "solved_codec_labels": solved_codec_labels},
         )
 
 

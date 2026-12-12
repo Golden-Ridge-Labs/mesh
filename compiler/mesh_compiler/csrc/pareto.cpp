@@ -1,4 +1,5 @@
 #include "pareto.hpp"
+#include "binary_tiles.h"
 
 extern "C" Index mesh_l1() {
     Index smallest = 0;
@@ -79,6 +80,15 @@ extern "C" void mesh_limits(const double *costs, Index n, Index dims, Index coun
     });
 }
 
+static void *mesh_make_pipeline(id<MTLDevice> dev, NSString *src, NSString *name) {
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+    if (!lib) { NSLog(@"%@", err); return nullptr; }
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!p) NSLog(@"%@", err);
+    return (__bridge_retained void *)p;
+}
 extern "C" void *mesh_query_pipeline(void *device) {
     id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
     NSString *src = @R"(
@@ -125,13 +135,10 @@ kernel void query(device const ulong *cost [[buffer(0)]],
     if (lane < 4 && gid / 8 + lane < cfg[4]) part[gid / 8 + lane] = uchar(word >> (8 * lane));
 }
 )";
-    NSError *err = nil;
-    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
-    if (!lib) { NSLog(@"%@", err); return nullptr; }
-    id<MTLFunction> fn = [lib newFunctionWithName:@"query"];
-    id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (!p) NSLog(@"%@", err);
-    return (__bridge_retained void *)p;
+    return mesh_make_pipeline(dev, src, @"query");
+}
+extern "C" void *mesh_binary_pipeline(void *device, const char *source, const char *name) {
+    return mesh_make_pipeline((__bridge id<MTLDevice>)device, [NSString stringWithUTF8String:source], [NSString stringWithUTF8String:name]);
 }
 #endif
 

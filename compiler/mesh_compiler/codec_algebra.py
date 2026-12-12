@@ -34,7 +34,7 @@ from .algebra import (
 from .basis_gauge_types import IDENTITY_BASIS, RAD_FWHT64_BASIS, OrthoBasis, OrthoKind
 from .hardware_model import air_cache, air_capability_fingerprint, CodecStructure, HwOperand, M5_ULTRA_NODE, NodeArch, derive_codec_bw, derive_local_linear_cost, get_node_arch, wire_serialization_us
 from .ozaki_cyclotomic import (
-    OzakiModulusPlan,
+    LatticeImage, OzakiModulusPlan,
     build_ozaki_modulus_plans,
     crt_garner_constants,
     ozaki_effective_block_size,
@@ -676,6 +676,15 @@ class OzakiLayout:
     affine: bool
 
     @property
+    def lattice_rel_mse_bound(self):
+        # Centering is an orthogonal projection. At least one lane hits the
+        # peak exactly and all other rounding errors are <= peak_value/(2Q).
+        return min(1.0, (self.channels*self.block-1) / (4*self.peak**2)) if self.peak else math.inf
+
+    def lattice_image(self, lanes) -> LatticeImage:
+        return LatticeImage.quantize(lanes, self)
+
+    @property
     def row_bits(self) -> int:
         return (8 * len(self.moduli) * self.channels * self.width
                 + 32 * ozaki_scale_stride(self.affine) * (self.width // self.block))
@@ -1195,7 +1204,7 @@ def digit_mse(radices, *, span, block_scaled, rotated, moments, scale_bits):
     return max(map(lane, set(radices)))
 
 
-def _scaled_int8_mse_bound(
+def _scaled_integer_mse_bound(
     atom: CodecAtom, k_dim: int | None, tensor_moments: TensorMoments | None, *, rotated: bool,
     k_outliers: int, residual_qmax: int | None = None, coarse_qmax: int | None = None,
 ) -> float:
@@ -1205,7 +1214,7 @@ def _scaled_int8_mse_bound(
     if tensor_moments is not None and tensor_moments.is_measured and block == tensor_moments.block_size:
         peak_ratio = tensor_moments.lookup(rotated=rotated, k_outliers=k_outliers)[0]
     scale_error = 2.0 ** (-11 if dtype == ExecCodomain.F16 else -24)
-    qmax = ATOM_SPEC_BY_NAME[AtomKind.INT8.value].quant_max_level
+    qmax = ATOM_SPEC_BY_NAME[atom.kind.value].quant_max_level
     peak_error = (1 + scale_error) / (2 * (coarse_qmax or qmax))
     if residual_qmax is None and coarse_qmax is None:
         peak_error += scale_error
@@ -1232,7 +1241,7 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
             u = 2.0 ** (-(int(sp.mantissa_bits) + 1))
             return (0.0, (u * u) / 3.0, 0.0, 0.0)
         if expr.scale_fmt is not None:
-            eps = _scaled_int8_mse_bound(expr, k_dim, tensor_moments, rotated=inside_basis, k_outliers=inside_sparse_k)
+            eps = _scaled_integer_mse_bound(expr, k_dim, tensor_moments, rotated=inside_basis, k_outliers=inside_sparse_k)
             return (0.0, eps, 0.0, 0.0)
         q_lvl = max(1.0, float(sp.quant_max_level))
         eps = min(1.0, _tm(inside_basis, inside_sparse_k) / (4.0 * q_lvl * q_lvl))
@@ -1261,17 +1270,8 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
             return (0.0, eff_code.analytical_rel_mse(span), 0.0, 0.0)
         return (0.0, expr.analytical_rel_mse(8.0), 0.0, 0.0)
     if isinstance(expr, OzakiCrtCode):
-        if tensor_moments is not None and tensor_moments.is_measured:
-            mk = MeasurementKey(expr, inside_basis)
-            if (mm := tensor_moments.lookup_measured_mse(mk)) is not None:
-                return (0.0, mm, 0.0, 0.0)
-        if k_dim:
-            cp = expr.active_phase_channels
-            block = ozaki_effective_block_size(math.ceil(k_dim / cp), expr.block_size)
-            q_lvl = ozaki_safe_mantissa_qmax(math.prod(expr.moduli), block, expr.mantissa_bits, cp)
-        else:
-            q_lvl = max(1.0, (2.0 ** float(expr.effective_mantissa_bits)) - 1.0)
-        eps = min(1.0, _tm(inside_basis, inside_sparse_k) / (4.0 * q_lvl * q_lvl)) if q_lvl else 1.0
+        width = k_dim or expr.block_size * expr.active_phase_channels
+        eps = expr.layout(width).lattice_rel_mse_bound if width > 0 else 1.0
         return (0.0, eps, 0.0, 0.0)
     if isinstance(expr, MixedRadixPack):
         if tensor_moments is not None and tensor_moments.is_measured:
@@ -1355,14 +1355,14 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
             qmax = ATOM_SPEC_BY_NAME[AtomKind.INT8.value].quant_max_level
             radix = expr.residual.radix_spec if expr.is_bilinear_i8_mr else None
             residual_qmax = radix.q_w_max if radix else ATOM_SPEC_BY_NAME[expr.residual.kind.value].quant_max_level
-            base_mse = _scaled_int8_mse_bound(
+            base_mse = _scaled_integer_mse_bound(
                 expr.base, k_dim, tensor_moments, rotated=inside_basis, k_outliers=inside_sparse_k,
             )
-            eps = empirical if empirical is not None else _scaled_int8_mse_bound(
+            eps = empirical if empirical is not None else _scaled_integer_mse_bound(
                 expr.base, k_dim, tensor_moments, rotated=inside_basis, k_outliers=inside_sparse_k,
                 residual_qmax=residual_qmax,
             )
-            coarse_mse = _scaled_int8_mse_bound(
+            coarse_mse = _scaled_integer_mse_bound(
                 expr.base, k_dim, tensor_moments, rotated=inside_basis, k_outliers=inside_sparse_k,
                 coarse_qmax=radix.q_a_max,
             ) if radix else 0.0

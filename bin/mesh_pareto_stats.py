@@ -471,6 +471,7 @@ class ProgramCertEntry:
             "distortion_mse": self.extra.get("distortion_mse"),
             "budget_satisfied": self.budget_satisfied,
             "certified_rel_rmse_bound": self.extra.get("certified_rel_rmse_bound"),
+            "effective_max_rel_rmse": self.extra.get("effective_max_rel_rmse"),
             "requested_max_rel_rmse": self.extra.get("requested_max_rel_rmse"),
             "moments": self.moments.to_dict(),
             "status": self.status,
@@ -505,7 +506,7 @@ class ProgramCertEntry:
             status=str(d.get("status", "OK")),
             error=str(d.get("error", "")),
             extra={**(d.get("extra") or {}), **{key: d[key] for key in (
-                "budget_satisfied", "certified_rel_rmse_bound", "requested_max_rel_rmse", "distortion_mse"
+                "budget_satisfied", "certified_rel_rmse_bound", "requested_max_rel_rmse", "effective_max_rel_rmse", "distortion_mse"
             ) if key in d}},
         )
 
