@@ -6,13 +6,13 @@
 
 ## Checklist Items (Committed `[ ]` A Priori)
 
-- [ ] **T1 (Close Review #10 Blockers on `Z1`, `Z2`, `Z3` — Exact Certification, Cancellation Safety, Zero Heuristic Pruning, Multi-Op Coupling Interface):**
+- [\] **T1 (Close Review #10 Blockers on `Z1`, `Z2`, `Z3` — Exact Certification, Cancellation Safety, Zero Heuristic Pruning, Multi-Op Coupling Interface):**
   1. **Z1 telemetry soundness (`bin/mesh_pareto_dist.py`):** Require real `weight_bytes` and `encoded_act_bpe` on successful ranks; fail loudly on missing telemetry instead of silently defaulting to `0.0`.
   2. **Z2 cancellation soundness (`codec_optimizer.py`, `codec_algebra.py`):** When the FP32 signal Gram cancels or its outward-rounded lower bound is non-positive / relative-error upper bound is `inf`, NEVER assign `rel_mse = 0.0` and NEVER insert `ATOM_ZERO` (or any uncertified candidate) into `points` before checking the outward-rounded upper bound. Independently verify on the Review #10 cancellation counterexample (`M=64, N=128, K=64`, `a = 1`, `w[:,0] = 1`, `w[:,1] = -1 + 2^-15`: `ATOM_ZERO` is NOT certified!).
   3. **Z3 no heuristic radix proxy (`codec_algebra.py`):** Delete `lambda r: (-r.k_window, 1/r.q_a_max + 1/r.q_w_max)` pre-measurement elimination; replace with mathematically lossless universal dominance over `(>= k_window, >= q_a_max, >= q_w_max, <= storage_bpe)` within identical `(row_pack, col_pack, unsigned_intra_block, phase_bits)`.
   4. **Z3 multi-op coupling interface preservation (`codec_algebra.py`, `graph_lowering_dp.py`):** Preserve the full observable coupling interface `(time_us, weight_bpe, error_upper_bound, compact_interface)` across multi-op DP frontier extraction — never projecting onto 2D `(time, bpe)` when downstream ops consume remaining error budget, and never unconditionally dropping noncompact interfaces whenever a compact interface exists.
 
-- [ ] **T2 (Shared Hardware-Independent Scheduled Tile IR Trunk `scheduled_tile_ir.py` + `Z1` SM120 Carry-Window Physical MMA + `Z4` `K_chunk` SRAM Staging & Vectorized Sub-Byte Unpack):**
+- [\] **T2 (Shared Hardware-Independent Scheduled Tile IR Trunk `scheduled_tile_ir.py` + `Z1` SM120 Carry-Window Physical MMA + `Z4` `K_chunk` SRAM Staging & Vectorized Sub-Byte Unpack):**
   1. Create `compiler/mesh_compiler/scheduled_tile_ir.py` implementing the hardware-independent `ScheduledTileProgram` trunk (`grid -> k_block -> k_chunk -> mma_atom`) parameterized strictly by `NodeArch` / capabilitiesfiles (AS4/AS5/AS6, SM120/SM103, ANE/SME2, universal baseline), providing the single source of truth for `sram_bytes()`, `physical_mma_ops()` (including SM120 `ceil(mma_k / k_window)` carry-window fragments and `ATOM_ZERO` zero products), `barrier_count()`, `fold_ops()`, `unpack_ops()`, and `dram_bytes()`.
   2. Wire `bin/mesh_pareto_stats.py` to derive `physical_mma_util` directly from `ScheduledTileProgram.physical_mma_ops()`, closing Review #10's `Z1` SM120 carry-window MMA undercount structurally (verifying `k_window=5` counts `7` native MMA fragments per 32-element tile, matching `sm120_tc_jit.py:988-1004`).
   3. Wire `air_stratum_gemm.py` and `tile_monoid_ir.py` to consume `ScheduledTileProgram`:
@@ -24,7 +24,7 @@
   1. Fast-forward `studio-2` (`m5_ultra`) to merged `origin/main` and measure live silicon across `bf16`, `fp16_row`, `fp16_bk128`, `int8_row`, `int8_bk512`, `int4_bk512`, `int2_bk512`, `ref_ridge_auto54_ht_m2048_4096`, `ref_ridge_auto54_flat_m2048_4096`, `dead50k_m2048_4096_auto54`, and the `ref_dead*` anchors — verifying `BN=128` recovery, `auto54_ht` Pareto-dominating BF16 on BOTH `weight_bpe` (`<= 5.0`) and throughput, `auto54_flat` beating BF16, and `dead50k_m2048_4096_auto54` beating `100%` of M5 Ultra's dense `209.72 TOP/s` native `INT8` peak!
   2. Run live 5-node TB5 fleet certification (`bin/mesh-pareto-certify.py fleet --pools tb5 --git-rev origin/main`) once `studio-1` is free.
 
-- [ ] **T5 (Unbreak All P0/P1 Historical Regressions From Forensic Audit `01a26bf2` — Eliminate Register/Occupancy Guessers, Unlock `128×128` Direct INT8, Restore Native ABI-v2 Hardware `I4`, Fix 1-SG Row Activation Encoder, Unify SM120 Warp-Grid & SLC Capabilities):**
+- [\] **T5 (Unbreak All P0/P1 Historical Regressions From Forensic Audit `01a26bf2` — Eliminate Register/Occupancy Guessers, Unlock `128×128` Direct INT8, Restore Native ABI-v2 Hardware `I4`, Fix 1-SG Row Activation Encoder, Unify SM120 Warp-Grid & SLC Capabilities):**
   1. **Delete direct-accumulator double-charging (`d66f5c49d`/`e8c43b69a`), `max(1, ...)` residency floor, and megakernel/occupancy guessers:** Derive exact live registers directly from `ScheduledTileProgram` + `NodeArch` (`tile_monoid_ir.py:1413-1444`, `graph_lowering_dp.py:4508,4534,4546,4549,4562`) — charging ONE accumulator tile when `air_stratum_gemm.py` aliases direct native accumulation (unlocking `128×128` for `INT8_ROW` & `FP16_ROW`!), removing the `max(1, ...)` zero-residency floor, removing `mega_extra_regs = 32 + 4*min(4, len(live_ops))` and hardcoded `0.75` occupancy cap, sharing the exact SM120 warp-grid layout from `scheduled_tile_ir.py` (eliminating the 25% fragment-term discrepancy at `tile_monoid_ir.py:1246-1249`), and propagating `slc_bytes` from `NodeArch` into `air_emitter.py:2276` (deleting the hardcoded `32 MiB` fallback).
   2. **Restore native ABI-v2 hardware `I4` operand execution (`cd2348113` `+23.6%` / `143.86 TOP/s` on Ultra):** Wire `air_stratum_gemm.py` + `scheduled_tile_ir.py` + `tile_monoid_ir.py` so standalone `int4` strata on ABI-v2 nodes with compatible packing execute directly through hardware `I8 × I4` TensorOps (zero unpack loop, zero unpack SRAM, zero unpack barriers) while retaining vectorized `i32` TG unpack for non-ABI-v2 / `int2` / `lut` / `rvq` / residual strata.
   3. **Fix `nax_activation.py` + `solver_dispatch.py:454` single-row-scale 1-SG / 128-live-SSA bottleneck (`ff3b5bad1` / `86ed19987`):** Replace 1-SG 128-SSA-value row retention with multi-SG streaming row reduction sized from `NodeArch` (`warp_size`, `max_warps_per_cu`, `reg_file_bytes`), cutting `INT8_ROW`/`FP16_ROW` activation encoding from `~153 µs` down toward `~25–35 µs` on M5 Max!
@@ -32,3 +32,107 @@
 
 - [ ] **T4 (Independent `gpt-6.3-astra` Review #11 & `[X]` Sign-Offs):**
   - Fresh read-only independent `gpt-6.3-astra` review (`author != reviewer`) reproducing the Review #10 counterexamples, SM120 carry-window MMA count, multi-op coupling frontier, `ScheduledTileProgram` single-source accounting, and live M5 Ultra silicon results, promoting `T1`–`T3` and Checklist 13 `Z1`–`Z4` to `[X]`.
+
+## Local implementation evidence, 2026-12-12
+
+- T1 `4513bea23018f1be4bb7a9bc7930025569c2de8f`. Ten missing or invalid telemetry cases failed loudly. The K=64 cancellation case had unresolved signal and zero certified points. The (1, 2) radix frontier retained 29 witnesses for all 90 distinct pairs across 4,547 configurations. The unconstrained single op chose INT8 row, the 5 bpe cap chose INT4 BK128, and the two-op budget chose INT8 BK128 then INT8 row.
+- T2 `7bdd29c9486125db9fcbafbda5a2914676664132`, with pricing changes `5249f0368166ec53aef25a915220fe5b5f63efa7` and `eddf55fdc878f5c0003a6ca80580ada7fc240d86`. The SM120 K-window of 5 issued seven fragments per 32 values, giving 29,360,128 physical MACs. The 128×64 eight-warp layout gave 4×2 in the solver and JIT, with 512 replicated rows in both. These are structural SM120 checks. All 26 buffer roles had disjoint offsets. Alpha-renaming preserved 15/15 observations for each of the contraction, norm chain, layout rewrite and adjoint cases.
+- T5 `84dbf29c2df2cc1e774612598879106d1ebd75fa`. The 128×128 SG4 INT8 and FP16 row plans charge 128 accumulator words per lane. Synthetic register-file, per-thread and SRAM overflows returned zero resident groups. The M5 Max SLC resolved to 50,331,648 bytes. The shared persistent kernel plan uses the maximum live helper frame plus control and pointer-table state. Register figures describe compiler accounting. Physical allocations were not measured.
+
+### M5 Max Metal measurements
+
+The baseline checkout was `fffe77873e36068b454502b2b3cf7c128457999e`. The flat inputs use M=2048, N=4096 and K=4096. The paired flat runs, tile probes and full automatic solves report the median of 11 GPU counter readings. Separate large automatic replays use nine readings. Dispatch times are separate medians of nine batches of eight replays. They need not sum to graph time. Rates use dense logical 2MNK, including for dead support. The percentage uses the requested 131.1 TOP/s denominator. BF16 encode measures the input seam. Timings are local observations and vary with load.
+
+#### Before
+
+| Case | Tile / SG | Encode µs | GEMM µs | Graph µs | TF/s | % of 131.1 | Dyadic dB | Weight bpe |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| bf16 | 128×128 / 4 | 95.859 | 1378.990 | 1686.375 | 40.75 | 31.08% | 51.0283 | 16 |
+| fp16_row | 64×128 / 4 | 130.490 | 1182.813 | 1477.875 | 46.50 | 35.47% | 55.5139 | 16.0078 |
+| fp16_bk128 | 64×128 / 4 | 75.500 | 1655.083 | 1966.125 | 34.95 | 26.66% | 55.5173 | 16.125 |
+| int8_row | 64×128 / 4 | 148.333 | 700.698 | 953.708 | 72.06 | 54.96% | 44.6858 | 8.00781 |
+| int8_bk512 | 64×128 / 4 | 47.531 | 840.542 | 1026.000 | 66.98 | 51.09% | 44.7746 | 8.03125 |
+| int4_bk512 | 128×64 / 4 | 45.688 | 1101.870 | 1256.167 | 54.71 | 41.73% | 23.0092 | 4.03125 |
+| int2_bk512 | 128×64 / 4 | 46.062 | 934.318 | 1120.167 | 61.35 | 46.79% | 5.9927 | 2.03125 |
+
+#### After
+
+| Case | Tile / SG | Encode µs | GEMM µs | Graph µs | TF/s | % of 131.1 | Dyadic dB | Weight bpe |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| bf16 | 128×128 / 4 | 95.964 | 1374.969 | 1665.917 | 41.25 | 31.46% | 51.0283 | 16 |
+| fp16_row | 128×128 / 8 | 68.250 | 1204.938 | 1348.292 | 50.97 | 38.88% | 55.5139 | 16.0078 |
+| fp16_bk128 | 64×128 / 4 | 70.615 | 1655.927 | 1787.042 | 38.45 | 29.33% | 55.5173 | 16.125 |
+| int8_row | 128×128 / 8 | 47.813 | 703.849 | 874.000 | 78.63 | 59.97% | 44.6858 | 8.00781 |
+| int8_bk512 | 64×128 / 4 | 45.057 | 846.490 | 1036.167 | 66.32 | 50.59% | 44.7746 | 8.03125 |
+| int4_bk512 | 128×64 / 4 | 45.630 | 1101.411 | 1275.833 | 53.86 | 41.09% | 23.0092 | 4.03125 |
+| int2_bk512 | 128×64 / 4 | 46.953 | 928.531 | 1128.500 | 60.89 | 46.45% | 5.9927 | 2.03125 |
+| int4_row | 128×128 / 8 | 48.005 | 1175.786 | 1353.417 | 50.77 | 38.73% | 23.0076 | 4.00781 |
+
+The seven shared outputs had identical hashes before and after. INT8 row encoding improved 3.102× and FP16 row encoding improved 1.912×. INT8 row missed the 45 µs encoding and 820 µs graph targets. The three integer BK512 graph medians increased by 0.7–1.6%. INT4 BK512 took 6.333 µs longer than the earlier 1,269.5 µs reference.
+
+#### Direct tile comparison
+
+| Codec | Tile / SG | Words per lane / resident TGs | Encode µs | GEMM µs | Graph µs | Dyadic dB |
+|---|---|---|---:|---:|---:|---:|
+| int8_row | 64×128 / 4 | 84/5 | 50.380 | 701.599 | 861.417 | 44.6858 |
+| int8_row | 128×128 / 4 | 148/3 | 47.813 | 958.609 | 1123.250 | 44.6858 |
+| int8_row | 128×128 / 8 | 84/2 | 47.969 | 708.370 | 880.667 | 44.6858 |
+| fp16_row | 64×128 / 4 | 84/5 | 70.594 | 1174.932 | 1373.292 | 55.5139 |
+| fp16_row | 128×128 / 4 | 148/3 | 71.932 | 1596.188 | 1731.000 | 55.5139 |
+| fp16_row | 128×128 / 8 | 84/2 | 71.875 | 1200.906 | 1337.792 | 55.5139 |
+
+All three shapes produced identical output hashes within each codec. At 128×128, eight groups improved GEMM time by 1.353× for INT8 and 1.329× for FP16 over four groups. The 64×128 SG4 probe remained faster on INT8 graph time. Eight groups are listed only for the M5 Max direct 128×128 geometry. Row activation uses four groups and one partial-max barrier. At K=4096 each lane caches 32 values. K=16384 exercised two-pass streaming, with dyadic results of 44.7180 and 55.3697 dB for INT8 and FP16 respectively.
+
+#### Automatic selection
+
+| Case | Tile / SG | Encode µs | GEMM µs | Graph µs | TF/s | % of 131.1 | Dyadic dB | Weight bpe |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| ref_ridge_auto54_flat_m2048_4096 | 128×128 / 8 | 73.625 | 1201.052 | 1338.000 | 51.36 | 39.18% | 55.5139 | 16.0078 |
+| ref_ridge_auto54_ht_m2048_4096 | 64×128 / 4 | 88.031 | 1134.875 | 1580.208 | 43.49 | 33.17% | 55.5555 | 8.58984 |
+| dead50k_m2048_4096_auto54 | 32×64 / 4 | 82.870 | 555.552 | 754.958 | 91.02 | 69.43% | 54.6028 | 4.33984 |
+| ref_dead50k_out5_auto54 | 32×16 / 4 | 2.693 | 9.625 | 23.500 | 3.57 | 2.72% | 54.0744 | 2.65 |
+| ref_dead50n_out5_auto54 | 32×16 / 4 | 2.500 | 12.094 | 27.125 | 0.39 | 0.29% | 54.4448 | 2.55 |
+| ref_neardead50k_out5_auto54 | 16×32 / 4 | 2.047 | 6.125 | 18.625 | 0.56 | 0.43% | 54.2336 | 2.825 |
+
+The full solves above ran during development. The table below isolates final execution of the selected codecs. The three large baseline replays come from the T2b measurement log. The three small baseline graphs were solved again on the starting checkout.
+
+| Case | Earlier graph µs | Final graph µs | Ratio |
+|---|---:|---:|---:|
+| ref_ridge_auto54_flat_m2048_4096 | 1515.917 | 1345.833 | 1.126× |
+| ref_ridge_auto54_ht_m2048_4096 | 1375.625 | 1331.750 | 1.033× |
+| dead50k_m2048_4096_auto54 | 786.583 | 751.833 | 1.046× |
+| ref_dead50k_out5_auto54 | 23.125 | 23.500 | 0.984× |
+| ref_dead50n_out5_auto54 | 39.833 | 27.125 | 1.468× |
+| ref_neardead50k_out5_auto54 | 32.333 | 18.625 | 1.736× |
+
+The HT replay went from 1,375.625 to 1,331.750 µs. Its full solve measured 1,580.208 µs. The HT selection uses an INT8 residual, INT8 BK128 and INT8 BK512. It contains no native I4 operand.
+
+#### Standalone parity and native I4 boundary
+
+M=64, N=128, K=512. All 12 requested cases matched both baseline output hashes and completed dyadic refinement. The additional INT8+INT8 residual matched too.
+
+| Codec | Dyadic dB |
+|---|---:|
+| int4_bk64 | 23.02926 |
+| int4_bk128 | 22.90017 |
+| int4_bk512 | 22.79413 |
+| int2_bk64 | 6.21307 |
+| int2_bk128 | 6.09740 |
+| int2_bk512 | 6.02356 |
+| lut2_g64 | 9.73567 |
+| lut4_16 | 23.76979 |
+| rvq2_2b | 19.37527 |
+| rvq2_4b | 44.45402 |
+| Residual(int8_bk64 + int8_bk64) | 55.56623 |
+| Residual(int8_bk64 + int4_bk64) | 55.36208 |
+| Residual(int8_bk64 + int2_bk64) | 53.22923 |
+
+**Native I4 execution remains unverified.** Local macOS 26.3.2 build 25D2150 advertises ABI v1. An isolated ABI v2 probe for BK64, BK128, BK512 and row failed at PSO creation with undefined symbol `__tensorops_impl_matmul2d_op_run_cooperative_dv_i8_dv_i4_i32_v2`. All local I4 results use signed low-nibble-first vector unpack. The M5 Ultra and M6 records each produced four compiled metallibs with the device I4 call, zero unpack operations and zero unpack bytes. At 64×128 K=4096, BK64/128/512 and row retained 3/1/1/0 scale barriers respectively. M4 Pro retained unpack staging. No native I4 timing, signedness parity or speedup is claimed.
+
+#### Verification record
+
+Local commands used the vLLM virtual environment and `PYTHONPATH=compiler:bin:/tmp`. Measurement drivers lived outside the repository. They called the single-program certification and Metal replay paths without writing the ledger.
+
+- `python /tmp/t2b_checks.py`, `python /tmp/t2b_couple.py`, `python /tmp/t5struct.py`, `python /tmp/s3proof.py C` and the same alpha-renaming run for D, E and A.
+- `python /tmp/t5parity.py`, `python /tmp/t5large.py`, `python /tmp/t5v2.py`, `bash /tmp/t5repeat.sh`, `python /tmp/t5final.py ht dead flat ref_dead50k_out5_auto54 ref_dead50n_out5_auto54 ref_neardead50k_out5_auto54`, `python /tmp/t5replay.py flat ht dead`.
+- `python -m py_compile` and `ruff check --select F821,F811` on the 13 changed Python files, `git diff --check` and an added-line scan for forbidden patterns passed. T3 fleet certification and T4 independent review remain open.
