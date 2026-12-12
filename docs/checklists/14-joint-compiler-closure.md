@@ -6,6 +6,8 @@ Use the [coverage audit](../joint-coverage/README.md) for the 72 original findin
 
 All solver time objectives are analytical. Calibration below concerns numerical error on present operands. Elapsed times belong to external reports only.
 
+Prioritize [tile-to-tile coverage](16-tile-operation-coverage.md) for the shared representation, numerical and lowering obligations across all eight operation families.
+
 ## Work together
 
 Run these combinations through the ordinary compiler. Use the same annotated program, inputs, target resources and observable for automatic and explicitly constrained comparisons. Keep every feature available in both runs except the stated experimental constraint. A hand-selected kernel only establishes an isolated reference. Every detailed box and linked record remains in scope even if these examples pass.
