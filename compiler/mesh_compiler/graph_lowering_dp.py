@@ -2746,6 +2746,28 @@ def solve_graph_lowering_plan(
             if (parent is not None and uses[src] == 1 and src not in retained and parent not in ext_out_map
                 and len(in_by_dst[u]) == 1 and isinstance(specs[parent].op, PointwiseOp)):
                 fuseable[parent] = u
+    # The SM120 row encoder writes the physical activation atom. A compound
+    # weight codec is not a witness that the activation retained its residuals.
+    seam_errors = {}
+    if error_budget is not None:
+        for u, opts in domains.items():
+            if not isinstance(specs[u].op, ContractOp) or specs[u].weight_codec is not None:
+                continue
+            names = (external_names[u],) if u in external_names else tuple(e.val_name for e in in_by_dst[u])
+            for option in opts:
+                ch = option.choice
+                if ch.isa != LoweringISA.SM120_TC or (ch.bilinear_pair and ch.bilinear_pair.measured_contraction):
+                    continue
+                dst = ch.input_state
+                atom = {ExecCodomain.BF16: ATOM_WIRE_BF16, ExecCodomain.FP8: ATOM_FP8_E4M3,
+                        ExecCodomain.FP4: ATOM_FP4_E2M1}.get(dst.exec_codomain, dst.codec)
+                for name in names:
+                    key = (name, dst, remat[u])
+                    if key not in seam_errors:
+                        err = _codec_error(f"{name}:activation:{int(remat[u])}", atom, error_budget.temperature, None, None)
+                        seam_errors[key] = err
+                        if uses.get(name, 0) > 1:
+                            shared_sources.update(err.sources)
     timed_producers = set(fuseable) | {e.src_idx for e in edges if isinstance(specs[e.dst_idx].op, TransferOp)}
     dp_state: dict[FrontierKey, FrontierCost] = {((), frozenset(), (), (), identity): (0.0, 0.0, {}, {})}
     backptrs: list[dict[FrontierKey, Backpointer]] = []
@@ -2769,8 +2791,17 @@ def solve_graph_lowering_plan(
                 chu = option.choice
                 charge = option.error
                 shared = (charge is not identity and not (chu.bilinear_pair and chu.bilinear_pair.measured_contraction)
-                          and charge.sources[0] in spent.sources)
+                          and charge.sources and charge.sources[0] in spent.sources)
                 total = spent if charge is identity or shared else spent.compose(charge)
+                if seam_errors:
+                    sources = ((external_names[u], ein[0]),) if ein else ((e.val_name, fmap[e.src_idx][0]) for e in inc)
+                    for name, src in sources:
+                        if src == chu.input_state:
+                            continue
+                        conv = (name, chu.input_state, remat[u])
+                        loss = seam_errors.get(conv)
+                        if loss is not None and loss.sources and conv not in encoded:
+                            total = total.compose(loss)
                 if error_budget is not None and total is not spent and not total.is_within_budget(error_budget):
                     continue
                 if compression_first and chu.weight_codec is not None:
