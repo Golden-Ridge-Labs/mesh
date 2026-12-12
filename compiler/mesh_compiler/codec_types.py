@@ -36,6 +36,7 @@ class IndexDtype(Enum):
 
 
 class StratumKind(_Token):
+    ZERO = "zero"
     BF16 = "bf16"
     FP16 = "fp16"
     DIRECT_I8 = "direct_i8"

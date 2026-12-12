@@ -1350,6 +1350,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         self.extra_weight_layout_bytes = 0
         for nm in (*solved.weight_edges, *self.param_tensors.keys()):
             if nm not in edge_b and nm in self.param_tensors and nm in edges:
+                if self.param_tensors[nm].numel() == 0:
+                    continue
                 sz = resolve_edge_bytes(nm, edges, self.param_tensors, packed_weights=self.packed_weights, min_bytes=16)
                 end = sz
                 for offsets in tables.get(nm, ()):
@@ -1388,6 +1390,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 edge_b[nm] = _BufBinding(self._alloc_owned(sz), 0, sz)
         self._input_bindings = [(nm, edge_b[nm]) for nm in self.user_input_names]
         for nm, se in edges.items():
+            if se.is_weight and nm in self.param_tensors and self.param_tensors[nm].numel() == 0:
+                continue
             if nm not in edge_b:
                 if backing is not None and nm in layout.prog_offsets:
                     edge_b[nm] = _BufBinding(backing, layout.prog_offsets[nm], int(se.nbytes))

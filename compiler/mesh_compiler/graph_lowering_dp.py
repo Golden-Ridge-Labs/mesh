@@ -48,7 +48,7 @@ from .codec_algebra import (
     IDENTITY_BASIS, AtomKind, BilinearPairSpec, BilinearTermExpr, BlockSplitSum, BlockStratum, CodecAtom, CodecExpr, DataDomain, ResidualCode, SubspaceSplitSum,
     DiagonalGauge, KVCacheCodec, MixedRadixPack, OrthoBasis, OrthoKind, OrthoWrap, OzakiCrtCode,
     RAD_FWHT64_BASIS, RadixSpec, RecurrentCarryCodec, SparseOutlierSplit,
-    StreamLutCode, TensorMoments, WaterfillingBreakpointTable, antithetic_fwht64_basis, calibrate_kl_from_mse, codec_expr_structure,
+    OutputRowSupport, StreamLutCode, TensorMoments, WaterfillingBreakpointTable, antithetic_fwht64_basis, calibrate_kl_from_mse, codec_expr_structure,
     recover_walsh_row64, resolve_k_axis_block_split_strata, walsh_row_mask64,
     effective_bpe, evaluate_bilinear_pair, evaluate_codec_expr, evaluate_operator_moments,
     is_forbidden_dense_int8_codec, is_homomorphic_for_monoid, lower_expr_to_descriptor, LowRankSupport, price_chain_homomorphic_flow,
@@ -541,6 +541,7 @@ class OpNodeLoweringChoice:
     bilinear_pair: BilinearPairSpec | None = None
     activation: ActivationAllocation | None = None
     epilogue: tuple[str, ...] = ()
+    output_row_support: OutputRowSupport | None = None
 
     @property
     def nax_activation_fused(self) -> bool:
@@ -2322,6 +2323,9 @@ def _weight_codec_candidates_for_node(
             pareto_axes=("time", "bpe"), max_rel_rmse=max_rmse_op, max_kl=max_kl_op / hessian_trace, output_codec=output_codec or (ATOM_FP32 if sp.out_is_f32 else None),
             temperature=error_budget.temperature,
         )
+        sparse = [pt for pt in pts if any(part == ATOM_ZERO for part in pt.expr.walk())]
+        if sparse:
+            return (min(sparse, key=lambda pt: (pt.bpe, pt.time_us)).expr,), ()
         # The GPU frontier cannot dominate a different engine's schedule.
         options = dict.fromkeys(pt.expr for pt in pts)
         if any(node.engine_spec(e) for e in ("ane", "sme2")):
@@ -2574,6 +2578,7 @@ def solve_graph_lowering_plan(
         max_rmse_u = float(error_budget.max_rel_rmse) if (budget_active_u and error_budget is not None) else float("inf")
         _we_u, tm_a_u, tm_w_u, ch_e_u = _extract_contract_telemetry(sp, ir_graph) if budget_active_u else (None, None, None, None)
         joint_moments = _nax_contraction_moments(sp, ir_graph, node) if budget_active_u else None
+        row_supports = {}
         input_pools: dict[bool, list[PhysicalEdgeRepr]] = {}
         for wc_cand in w_cands_by_node[u]:
             if joint_moments and wc_cand is not None and wc_cand in joint_moments.unrepresentable_scale_codecs:
@@ -2613,6 +2618,15 @@ def solve_graph_lowering_plan(
                             else:
                                 mse = evaluate_operator_moments(wc_cand, tensor_moments=joint_moments,
                                                                 k_dim=sp.k, output_codec=s_out.codec).rel_mse()
+                            if (choice.plan.exec_mode == ExecutionMode.PER_STRATUM_NAX and sp.weight_codec is None
+                                    and wc_cand != ATOM_ZERO and joint_moments.row_omission_bounds):
+                                kl_scale = calibrate_kl_from_mse(1.0, temperature=error_budget.temperature,
+                                                                 hessian_trace=curvature[sp.idx])
+                                limit = min(max_rmse_u**2, error_budget.max_total_kl / kl_scale)
+                                if mse not in row_supports:
+                                    row_supports[mse] = joint_moments.row_support_within(mse, limit)
+                                support, mse = row_supports[mse]
+                                choice = dc_replace(choice, output_row_support=support)
                             kl = calibrate_kl_from_mse(mse, temperature=error_budget.temperature,
                                                        hessian_trace=curvature[sp.idx])
                             if mse > max_rmse_u ** 2 or kl > error_budget.max_total_kl:
@@ -2668,7 +2682,8 @@ def solve_graph_lowering_plan(
                          tile.exec_codomain, tile.split_factor, (tile.bm, tile.bn) if strips else None)
             if interface not in interfaces or choice.node_est_us < interfaces[interface][0].node_est_us:
                 interfaces[interface] = choice, ep
-        node_opts[u] = list(interfaces.values())
+        compact = [option for option in interfaces.values() if option[0].output_row_support is not None]
+        node_opts[u] = compact or list(interfaces.values())
         if not node_opts[u]:
             raise ValueError(f"No feasible lowering option for node {sp.node_id!r} ({sp.op_kind}) on {node.sku_id!r}")
     SourceRef = tuple[str, int | None]
@@ -2913,7 +2928,7 @@ def solve_graph_lowering_plan(
         fks_dp: set[tuple[Any, ...]] = set()
         for _u, ch_u in c_list:
             wc_u = ch_u.weight_codec if isinstance(ch_u.weight_codec, CodecExpr) else (ch_u.tile_program.weight_codec if (ch_u.tile_program is not None and isinstance(ch_u.tile_program.weight_codec, CodecExpr)) else None)
-            fks_dp.add(_consumer_weight_frame_key(ch_u.input_state, ch_u.output_state, wc_u, ch_u.plan, ch_u.isa))
+            fks_dp.add(_consumer_weight_frame_key(ch_u.input_state, ch_u.output_state, wc_u, ch_u.plan, ch_u.isa, ch_u.output_row_support))
         if len(fks_dp) > 1:
             w_val = ir_graph.values.get(w_nm)
             w_el = _value_elems(w_val) if w_val is not None else 0
@@ -2928,6 +2943,7 @@ def _consumer_weight_frame_key(
     eff_wc: CodecExpr | None,
     plan: ParetoTilePlan | None,
     isa: LoweringISA,
+    support: OutputRowSupport | None = None,
 ) -> tuple[tuple[Any, ...], tuple[Any, ...], CodecExpr | None, bool]:
     """Canonical order-independent frame key required on a consumed weight parameter."""
     if isinstance(in_state.basis, Fwht64Basis):
@@ -2954,6 +2970,8 @@ def _consumer_weight_frame_key(
         out_bk = ("id", 0, 0, 64, False)
     exec_cd = plan.exec_codomain if plan is not None else None
     per_row_i8 = bool(exec_cd == ExecCodomain.I8 and isa == LoweringISA.APPLE_NAX)
+    if support:
+        in_bk = (*in_bk, support)
     return (in_bk, out_bk, eff_wc, per_row_i8)
 
 
@@ -5623,6 +5641,8 @@ def _compile_physical_graph(
         out_names = tuple(out_names_list)
 
         op_in_state, op_plan, op_isa, tp_obj = ch.input_state, ch.plan, ch.isa, ch.tile_program
+        if support := ch.output_row_support:
+            tp_obj = dc_replace(tp_obj, n=support.n_active, metadata=(*tp_obj.metadata, ("output_row_support", support)))
         op_est_us = est_idx[u]
         active_wc = ch.weight_codec if isinstance(ch.weight_codec, CodecExpr) else (sp.weight_codec if isinstance(sp.weight_codec, CodecExpr) else (tp_obj.weight_codec if isinstance(tp_obj.weight_codec, CodecExpr) else None))
 
@@ -5635,7 +5655,7 @@ def _compile_physical_graph(
             w_row = (int(op_in_state.basis.walsh_row) & 63) if isinstance(op_in_state.basis, Fwht64Basis) else (int(sp.layer_idx) & 63)
             ant_b_op = op_in_state.basis.to_ortho_basis()[0] if (isinstance(op_in_state.basis, Fwht64Basis) and op_in_state.basis.rad_sign_mask is not None) else antithetic_fwht64_basis(w_row)
             op_attrs_d = op_attrs_d.updated(walsh_row=w_row if op_attrs_d.walsh_row is None else op_attrs_d.walsh_row, antithetic_basis=op_attrs_d.antithetic_basis or ant_b_op)
-            if ch.activation is not None:
+            if ch.activation is not None and ch.weight_codec != ATOM_ZERO:
                 a_edge, weight_edge = rewired_in[:2]
                 bindings = _emit_nax_activation_seam(a_edge, weight_edge, ch.activation)
                 if not ch.activation.replaces_input:
@@ -5688,7 +5708,8 @@ def _compile_physical_graph(
                 else (ad_c.weight_codec if isinstance(ad_c.weight_codec, CodecExpr) else None)
             )
             oe_st = estate.get(op_c.out_edges[0], op_c.out_state) if op_c.out_edges else op_c.out_state
-            fk_c = _consumer_weight_frame_key(op_c.in_state, oe_st, wc_c, op_c.plan, op_c.lowering_isa)
+            support = dict(op_c.tile_program.metadata).get("output_row_support") if op_c.tile_program else None
+            fk_c = _consumer_weight_frame_key(op_c.in_state, oe_st, wc_c, op_c.plan, op_c.lowering_isa, support)
             cons_fks.append((oi, sl_i, fk_c, wc_c))
         unique_fks = sorted({fk_c for _, _, fk_c, _ in cons_fks}, key=repr)
         if len(unique_fks) <= 1:

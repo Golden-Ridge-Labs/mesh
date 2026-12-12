@@ -1926,6 +1926,20 @@ def _nax_matrix_geometry(
     return bms, bns, groups
 
 
+def scheduled_nax_macs(codec, node, prog, plan):
+    """Count issued products with the selected CTA shape and native instruction padding."""
+    ts = lower_codec_to_transducer(codec, prog.k, node)
+    bm, bn = plan.bm, plan.bn
+    groups = prog.batch * math.ceil(prog.m / bm) * math.ceil(prog.n / bn)
+    total = 0
+    for work in _nax_products_work(ts, node, prog.m, prog.n):
+        mm = node.primary_cu.mma_for(work.operand)
+        rows = math.ceil(bm / (work.row_pack * mm.tile_m)) * mm.tile_m
+        cols = math.ceil(bn / (work.col_pack * mm.tile_n)) * mm.tile_n
+        total += rows * cols * work.physical_k * work.passes
+    return groups * total
+
+
 def _nax_mac_counts(ts, node, m, n, products):
     bms, bns, _ = _nax_matrix_geometry(ts, node)
     physical_cells = min(math.ceil(m / bm) * bm for bm in bms) * min(math.ceil(n / bn) * bn for bn in bns)
@@ -1952,7 +1966,9 @@ def nax_codec_roofline_us(
     dram_bytes_per_us = node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e3
     out_bytes = m * n * output_bytes_per_elem if include_output else 0
     launch = node.launch_alpha_us if include_launch else 0.0
-    if any(st.stratum_kind not in (StratumKind.BF16, StratumKind.FP16, StratumKind.DIRECT_I8, StratumKind.MR, StratumKind.OZAKI) for st in ts.strata):
+    if not ts.products:
+        return launch + out_bytes / dram_bytes_per_us
+    if any(st.stratum_kind not in (StratumKind.ZERO, StratumKind.BF16, StratumKind.FP16, StratumKind.DIRECT_I8, StratumKind.MR, StratumKind.OZAKI) for st in ts.strata):
         modes = tuple(_CODOMAIN_TO_HW_OPERAND[cd] for cd in ts.legal_codomains
                       if cd in _CODOMAIN_TO_HW_OPERAND and node.supports_mma(_CODOMAIN_TO_HW_OPERAND[cd]))
         def mma_decode_us(op: HwOperand) -> float:
@@ -2008,7 +2024,10 @@ def nax_activation_seam_cost_us(
                        for _, dtype, shape in activation_streams(ts, rows))
     index_bytes = sum(math.prod(shape) * STREAM_BYTES[dtype]
                       for _, dtype, shape in permutation_streams(ts))
-    compulsory = rows * ts.k_dim * source_bytes_per_elem + index_bytes + packed_bytes
+    if not reads:
+        return 0.0
+    live = sum(st.k_len for st in ts.strata if st.stratum_kind != StratumKind.ZERO and st.residual_of is None)
+    compulsory = rows * live * source_bytes_per_elem + min(index_bytes, live * STREAM_BYTES[ExecCodomain.I32]) + packed_bytes
     total_io = reads * source_bytes_per_elem + index_reads * STREAM_BYTES[ExecCodomain.I32] + packed_bytes
     dram_io = compulsory if compulsory <= min(d.l2_bytes for d in node.dies) else total_io
     dram_us = dram_io / (node.total_dram_bw_gbs * node.mem_bw_efficiency * 1e3)
@@ -2042,7 +2061,7 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
             prog.epilogue.out_type is not None and prog.epilogue.out_type.domain.strata[0].atom is TensorAtom.FP32):
         if prog.batch != 1 or prog.indirect_domain is not None or not isinstance(prog.op, ContractOp):
             return
-        if not all(st.stratum_kind in (StratumKind.BF16, StratumKind.FP16, StratumKind.DIRECT_I8, StratumKind.MR, StratumKind.OZAKI) and
+        if not all(st.stratum_kind in (StratumKind.ZERO, StratumKind.BF16, StratumKind.FP16, StratumKind.DIRECT_I8, StratumKind.MR, StratumKind.OZAKI) and
                    (not st.ozaki_spec or st.ozaki_spec.active_phase_channels == 1) for st in tspec.strata):
             return
         cd = ExecCodomain.I8 if ExecCodomain.I8 in tspec.legal_codomains else ExecCodomain.F16 if ExecCodomain.F16 in tspec.legal_codomains else ExecCodomain.BF16

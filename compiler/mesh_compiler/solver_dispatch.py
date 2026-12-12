@@ -208,6 +208,8 @@ def _emit_apple_nax_contract(prog: TileMonoidProgram, plan: ParetoTilePlan, node
         sfx = f"{sfx}_coh{'' if coh_out_vol else 'nv'}"
     cb_s, cb_g = int(getattr(plan, "codebook_space_s", 0)), int(getattr(plan, "codebook_group_dim", 1))
     tspec = lower_codec_to_transducer(eff_wc, int(prog.k), node, skip_fwht=skip_fwht)
+    if support := meta.get("output_row_support"):
+        tspec = replace(tspec, output_row_support=support)
     meta_d = dict(prog.metadata)
     trav_kw: dict[str, Any] = {}
     if prog.cta_traversal is not None:

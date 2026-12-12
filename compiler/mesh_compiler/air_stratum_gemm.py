@@ -217,12 +217,12 @@ def emit_stratum_gemm(
 ) -> AirKernelSpec:
     from .nax_activation import STREAM_AIR_TYPE, block_major_data
 
-    if m is None or not ts.products:
-        raise ValueError("Per-stratum contraction requires solved extents and bilinear products")
+    if m is None:
+        raise ValueError("Per-stratum contraction requires solved extents")
     if simd_width is None or simd_width <= 0:
         raise ValueError("Per-stratum contraction requires the target SIMD width")
     kinds = {st.stratum_kind for st in ts.strata}
-    if unsupported := kinds - {StratumKind.BF16, StratumKind.FP16, StratumKind.DIRECT_I8, StratumKind.MR, StratumKind.OZAKI}:
+    if unsupported := kinds - {StratumKind.ZERO, StratumKind.BF16, StratumKind.FP16, StratumKind.DIRECT_I8, StratumKind.MR, StratumKind.OZAKI}:
         raise ValueError(f"No packed NAX operands for strata {sorted(unsupported)}")
     b = _Body()
     wg = simd_width * nsg
@@ -305,7 +305,7 @@ def emit_stratum_gemm(
     b.emit(_ct_setup(acc_ct, "%acc_raw", "%acc_desc", acc_desc, "%nt", "%acc_base", "%acc_ne", "acc"))
     acc_count = b.value("zext i16 %acc_ne to i32")
 
-    first = ts.products[0]
+    first = ts.products[0] if ts.products else None
     uniform = (len(ts.products) == 1 and not exchanges[0]
                and not ts.strata[first.w_stratum].gain_stream
                and all(ts.strata[i].single_scale(ts.strata[i].k_len)
@@ -747,6 +747,37 @@ def emit_stratum_gemm(
 
     out_ty, out_bits = ("float", "i32") if output_float else ("bfloat", "i16")
 
+    support = ts.output_row_support
+    logical_n = support.n if support else n
+    sr, sc, offset = _extract_air_layout_2d(layout_o, def_sr=logical_n)
+    if support:
+        live = set(support.active_n_rows)
+        order = (*support.active_n_rows, *(i for i in range(logical_n) if i not in live))
+        array = f"[{logical_n} x i32]"
+        data = ", ".join(f"i32 {i}" for i in order)
+        defs.append(f"@{name}_rows = internal addrspace(2) constant {array} [{data}], align 4")
+
+        def logical_column(index):
+            p = b.value(f"getelementptr inbounds {array}, {array} addrspace(2)* @{name}_rows, i32 0, i32 {index}")
+            return b.load("i32", 2, p)
+
+        def clear(i):
+            row = b.value(f"udiv i32 {i}, {logical_n-n}")
+            r = b.value(f"add i32 {row}, {axes['a'][0]}")
+            col = b.value(f"urem i32 {i}, {logical_n-n}")
+            c = logical_column(b.value(f"add i32 {col}, {n}"))
+            ro = b.value(f"mul i32 {r}, {sr}")
+            co = b.value(f"mul i32 {c}, {sc}")
+            idx = b.value(f"add i32 {ro}, {co}")
+            ptr = b.ptr(out_bits, 1, zero_base, b.value(f"add i32 {idx}, {offset}"))
+            b.emit(f"  store {out_bits} 0, {out_bits} addrspace(1)* {ptr}")
+
+        zero_base = b.value(f"bitcast {out_ty} addrspace(1)* %Y to {out_bits} addrspace(1)*")
+        base = b.value(f"mul i32 {gy}, {wg}")
+        start = b.value(f"add i32 {base}, %tid")
+        limit = b.value(f"mul i32 {axes['a'][1]}, {logical_n-n}")
+        b.loop("clear_dead", start, limit, wg * gn, clear)
+
     def publish(lr, lc, acc_el):
         r = b.value(f"add nuw i32 {lr}, {axes['a'][0]}")
         c = b.value(f"add nuw i32 {lc}, {axes['w'][0]}")
@@ -757,7 +788,8 @@ def emit_stratum_gemm(
             val = b.value(f"load float, float* {acc_el}, align 4")
         if publish_scale is not None:
             val = publish_scale(lr, lc, val)
-        sr, sc, offset = _extract_air_layout_2d(layout_o, def_sr=n)
+        if support:
+            c = logical_column(c)
         r64 = b.value(f"zext i32 {r} to i64")
         c64 = b.value(f"zext i32 {c} to i64")
         row_off = b.value(f"mul i64 {r64}, {sr}")

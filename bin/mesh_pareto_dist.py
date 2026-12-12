@@ -33,7 +33,7 @@ _BIN_DIR = Path(__file__).resolve().parent
 if str(_BIN_DIR) not in sys.path:
     sys.path.insert(0, str(_BIN_DIR))
 
-from mesh_pareto_stats import DEFAULT_AXES, KVectorMoments, ProgramCertEntry  # noqa: E402
+from mesh_pareto_stats import DEFAULT_AXES, KVectorMoments, ProgramCertEntry, scheduled_work  # noqa: E402
 
 
 
@@ -479,7 +479,9 @@ def run_metal_dist_worker(
             **({
                 "K_r": k_r,
                 "transient_bytes": out_b_n + (gemm.arena_bytes if gemm is not None else in_b_n),
-                "payload_bytes": (sum(t.numel() * t.element_size() for t in gemm.param_tensors.values())
+                **(scheduled_work(gemm.solved_tile_graph, node) if gemm is not None else {}),
+                "weight_bytes": gemm.resident_weight_bytes if gemm is not None else 0,
+                "payload_bytes": (gemm.resident_weight_bytes
                                   + rows * (k_r + cols) * elem_b) if gemm is not None else 0,
             } if tp else {}),
             "est_comm_us": float(cexec.est_us),
@@ -1602,7 +1604,7 @@ def _entry_from_dist_results(
                 0.0,
                 -float(world_size) / float(max(1, available_cluster_ranks)),
                 gu,
-                16.0,
+                math.nan,
                 float(num_stages),
                 compile_ms,
                 dist_mse,
@@ -1664,7 +1666,7 @@ def _entry_from_dist_results(
 
 def _entry_from_tp_results(
     spec: Any, candidate: Any, *, ranks: Sequence[Mapping[str, Any]], available_cluster_ranks: int,
-    peak_bf16_tf: float, peak_bw_gbs: float, standalone_gpu_us: float | None,
+    peak_native_tf: float, peak_bf16_tf: float, peak_bw_gbs: float, standalone_gpu_us: float | None,
 ) -> ProgramCertEntry:
     from mesh_compiler.operation_types import TransportKind
     expected = tuple(zip(candidate.participants, candidate.rank_shard_counts))
@@ -1698,7 +1700,10 @@ def _entry_from_tp_results(
     utilization = realized / available_cluster_ranks
     flops = 2 * spec.m * spec.d_in * spec.d_out
     payload_bytes = sum(int(r.get("payload_bytes", 0)) for r in ranks)
-    payload_elements = spec.d_in * (spec.d_out + spec.m) + realized * spec.m * spec.d_out
+    weight_bpe = 8 * sum(r.get("weight_bytes", 0) for r in ranks) / (spec.d_in * spec.d_out)
+    engines = [r.get("selected_engine_peaks", {}) for r in contributors]
+    peak = sum(sum(e.values()) for e in engines)
+    physical = sum(r["physical_macs"] for r in contributors) if all(r.get("physical_macs") is not None for r in contributors) else None
     samples = []
     for gpu_us, host_us in zip(timing["gpu_us"], timing["host_overhead_us"]):
         tflops = flops / max(gpu_us, 1e-6) / 1e6
@@ -1706,9 +1711,9 @@ def _entry_from_tp_results(
         samples.append([
             gpu_us / spec.m, host_us, -tflops,
             -(payload_bytes / max(gpu_us, 1e-6) / 1e3) / peak_bw_gbs,
-            -tflops / peak_bf16_tf, -flops / max(1, payload_bytes),
+            -tflops / peak_native_tf, -flops / max(1, payload_bytes),
             -utilization * (standalone_gpu_us / max(gpu_us, 1e-6) if standalone_gpu_us else 1.0),
-            1.0, 8.0 * payload_bytes / payload_elements,
+            1.0, weight_bpe,
             float(dispatch_count), compile_ms, accounting["distortion_mse"],
         ])
     medians = {f"median_{key}": sorted(values)[len(values) // 2] if values else None for key, values in timing.items()}
@@ -1721,7 +1726,11 @@ def _entry_from_tp_results(
         max((int(r.get("transient_bytes", 0)) for r in ranks), default=0), accounting["snr_db"],
         moments, status="OK" if ok else "ERROR", error=" | ".join(problems),
         extra={
-            **asdict(candidate), "requested_world_size": spec.world_size,
+            **asdict(candidate), "weight_bpe": weight_bpe, "effective_bpe": weight_bpe, "requested_world_size": spec.world_size,
+            "encoded_act_bpe": sum(r.get("encoded_act_bpe", 0) * r["K_r"] for r in contributors) / spec.d_in,
+            "physical_macs": physical,
+            "physical_mma_util": -moments.mean[2] * 2 * physical / (flops * peak) if ok and peak and physical is not None else None,
+            "pct_bf16_ref": -moments.mean[2] / peak_bf16_tf if ok and peak_bf16_tf else None,
             "live_multi_gpu_ranks": len(ranks) if ok else sum(bool(r.get("ok")) for r in ranks),
             "live_dist_executed": any("active_transport" in r for r in ranks), **accounting,
             "verification_mode": "same_representation_autobisection", "refinement_codec": "dyadic_q50_i128",
@@ -1734,13 +1743,13 @@ def _entry_from_tp_results(
 
 def run_live_metal_tp_suite(
     specs: Sequence[Any], *, fabric_data: Mapping[str, Any], local_stage: Path, trials: int,
-    available_cluster_ranks: int, peak_bf16: Callable[[Any], float], standalone_gpu_us: float | None,
+    available_cluster_ranks: int, resolve_codec: Callable[[str], Any], standalone_gpu_us: float | None,
     remote_checkout: str = "",
 ) -> list[ProgramCertEntry]:
     """Run the best solved placement for each feasible compute/relay capability mix."""
     from dataclasses import replace
     from uuid import uuid4
-    from mesh_compiler.codec_algebra import parse_codec_expr
+    from mesh_compiler.hardware_model import HwOperand
     from mesh_compiler.fabric_flow_ir import InterconnectFabric, Placement, solve_tp_rank_candidates
 
     stats = [st for st in fabric_data.get("stats", ()) if st.get("up")]
@@ -1752,7 +1761,7 @@ def run_live_metal_tp_suite(
     widths = {spec.world_size for spec in specs}
     base = specs[0]
     candidates = solve_tp_rank_candidates(
-        m=base.m, n=base.d_out, k=base.d_in, codec_expr=parse_codec_expr(base.codecs[0]),
+        m=base.m, n=base.d_out, k=base.d_in, codec_expr=resolve_codec(base.codecs[0]),
         fabric=fabric, participants=parts, requested_world_sizes=tuple(widths),
     )
     if not candidates:
@@ -1806,7 +1815,8 @@ def run_live_metal_tp_suite(
         arches = [fabric.node_arches[nid] for nid in candidate.compute_ranks]
         entry = _entry_from_tp_results(
             spec, candidate, ranks=ranks, available_cluster_ranks=available_cluster_ranks,
-            peak_bf16_tf=sum(peak_bf16(a) for a in arches), peak_bw_gbs=sum(a.total_dram_bw_gbs for a in arches),
+            peak_native_tf=sum(a.peak_native_mma_tflops()[0] for a in arches),
+            peak_bf16_tf=sum(a.mma_tflops(HwOperand.BF16) for a in arches), peak_bw_gbs=sum(a.total_dram_bw_gbs for a in arches),
             standalone_gpu_us=standalone_gpu_us,
         )
         measured.append((candidate, entry))

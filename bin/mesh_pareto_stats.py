@@ -24,11 +24,11 @@ DEFAULT_AXES: tuple[str, ...] = (
     "host_overhead_us",     # minimize: max(0, wall_us - gpu_us) host/submit overhead (us)
     "neg_throughput_tf",    # minimize: -aggregate_tflops (on GPU + comm time)
     "neg_bw_util",          # minimize: -(achieved_bw / peak_dram_bw)
-    "neg_pct_bf16_roof",    # minimize: -(aggregate_tflops / peak_bf16_tflops) (<-1.0 = >100% BF16 roof)
+    "neg_pct_native_mma_roof",    # minimize: -(aggregate_tflops / peak_native_mma_tflops) (<-1.0 = >100% native MMA roof)
     "neg_flops_per_byte",   # minimize: -realized_arithmetic_intensity (FLOP/B)
     "neg_tp_scaling",       # minimize: -(tp_speedup * realized_W / available_W)
     "exposed_comm_frac",    # minimize: comm_us / max(total_us, 1e-6)
-    "effective_bpe",        # minimize: realized average weight+act storage bits/elem
+    "weight_bpe",           # minimize: resident weight storage bits/elem
     "dispatch_count",       # minimize: exact GPU kernel dispatches (catches disguised interior seams)
     "compile_ms",           # minimize: compile + lower + JIT/metallib build time (ms)
     "distortion_mse",       # minimize: 10^(-snr_db / 10) (0 for exact agreement)
@@ -39,12 +39,12 @@ TRADEOFF_PROJECTIONS: dict[str, tuple[str, ...]] = {
         "gpu_lat_per_item_us",
         "neg_throughput_tf",
         "neg_bw_util",
-        "neg_pct_bf16_roof",
+        "neg_pct_native_mma_roof",
         "neg_tp_scaling",
         "distortion_mse",
     ),
-    "rate_distortion": ("gpu_lat_per_item_us", "effective_bpe", "distortion_mse"),
-    "batch_bw_roofline": ("gpu_lat_per_item_us", "neg_bw_util", "neg_pct_bf16_roof", "neg_flops_per_byte"),
+    "rate_distortion": ("gpu_lat_per_item_us", "weight_bpe", "distortion_mse"),
+    "batch_bw_roofline": ("gpu_lat_per_item_us", "neg_bw_util", "neg_pct_native_mma_roof", "neg_flops_per_byte"),
     "tp_scaling": ("gpu_lat_per_item_us", "neg_throughput_tf", "neg_tp_scaling", "exposed_comm_frac"),
     "seam_and_overhead": ("gpu_lat_per_item_us", "host_overhead_us", "dispatch_count", "compile_ms"),
 }
@@ -54,13 +54,72 @@ REALISTIC_SNR_AXES: tuple[str, ...] = (
     "gpu_lat_per_item_us",
     "neg_throughput_tf",
     "neg_bw_util",
-    "neg_pct_bf16_roof",
+    "neg_pct_native_mma_roof",
     "distortion_mse",
 )
 # Single-sample host-side axes like compile_ms have cov=0; require a larger relative shift to avoid jitter spam.
 DEFAULT_AXIS_MIN_REL_EFFECT: dict[str, float] = {
     "compile_ms": 0.25,
 }
+
+
+def scheduled_work(solved, node):
+    """Account for encoded streams and issued MMA work on the selected schedule."""
+    from mesh_compiler.hardware_model import isa_engine_id
+    from mesh_compiler.tile_monoid_ir import LoweringISA, scheduled_nax_macs
+    physical_seconds = 0.0
+    physical_macs = 0
+    engine_peaks = {}
+    active_rows = {}
+    encoded_bytes = encoded_elems = 0
+    for op in solved.ops:
+        ts = op.attrs.nax_activation_transducer
+        if ts is not None:
+            encoded_bytes += sum(solved.edges[e].nbytes for e in op.out_edges)
+            encoded_elems += op.tile_program.m * ts.k_dim
+        elif op.is_inserted_seam and op.out_edges and not op.out_state.is_f32:
+            encoded_bytes += sum(solved.edges[e].nbytes for e in op.out_edges)
+            encoded_elems += solved.edges[op.out_edges[0]].num_elems
+        prog, codec = op.tile_program, op.attrs.weight_codec
+        if prog is None or not prog.has_contraction:
+            continue
+        if op.lowering_isa in (LoweringISA.APPLE_SIMT, LoweringISA.SM120_SIMT):
+            continue
+        codec = codec or prog.weight_codec
+        if codec is None or op.lowering_isa == LoweringISA.PYTHON_REF:
+            physical_seconds = math.nan
+            continue
+        if support := dict(prog.metadata).get("output_row_support"):
+            active_rows[op.op_id] = support.n_active
+        engine_peak, _, engine = node.peak_engine_mma_tflops(isa_engine_id(op.lowering_isa))
+        engine_peaks[engine] = engine_peak
+        if op.lowering_isa == LoweringISA.APPLE_NAX:
+            macs = scheduled_nax_macs(codec, node, prog, op.plan)
+        elif op.lowering_isa in (LoweringISA.APPLE_ANE, LoweringISA.APPLE_SME2):
+            macs = prog.batch * prog.m * prog.n * prog.k
+        elif op.lowering_isa == LoweringISA.SM120_TC:
+            from mesh_compiler.codec_micro_ir import lower_codec_to_transducer
+            ts = lower_codec_to_transducer(codec, prog.k, node)
+            bm, bn, bk = op.plan.bm, op.plan.bn, op.plan.bk
+            macs = 0
+            for product in ts.products:
+                rad = product.radix_spec
+                st = ts.strata[product.a_stratum]
+                tm = math.ceil(prog.m / (bm * (rad.row_pack if rad else 1)))
+                tn = math.ceil(prog.n / (bn * (rad.col_pack if rad else 1)))
+                passes = st.ozaki_spec.total_slices if st.ozaki_spec else 1
+                macs += prog.batch * tm * tn * bm * bn * math.ceil(st.k_len / bk) * bk * passes
+        else:
+            physical_seconds = math.nan
+            continue
+        physical_macs += macs
+        physical_seconds += 2 * macs / (engine_peak * 1e12)
+    return {
+        "encoded_act_bpe": 8 * encoded_bytes / max(1, encoded_elems),
+        "active_output_rows": active_rows, "selected_engine_peaks": engine_peaks,
+        "physical_macs": physical_macs if math.isfinite(physical_seconds) else None,
+        "physical_seconds": physical_seconds if math.isfinite(physical_seconds) else None,
+    }
 
 
 class SplitMix64:
@@ -646,7 +705,13 @@ def compare_certificates(
     ok_old = [e for e in old_comp.values() if e.status == "OK" and e.budget_satisfied is not False]
     compile_protocol_changed = any(not same_compile_protocol(en, old_comp[pid]) for pid, en in new_comp.items()
                                    if pid in old_comp and en.status == old_comp[pid].status == "OK")
+    def comparable_axes(axes):
+        common = set.intersection(*(set(e.moments.axes) for e in (*ok_new, *ok_old))) if ok_new or ok_old else set()
+        legacy = {"weight_bpe": "effective_bpe", "neg_pct_native_mma_roof": "neg_pct_bf16_roof"}
+        return tuple(a if a in common else legacy[a] for a in axes if a in common or legacy.get(a) in common)
+
     for pname, paxes in TRADEOFF_PROJECTIONS.items():
+        paxes = comparable_axes(paxes)
         if compile_protocol_changed:
             paxes = tuple(a for a in paxes if a != "compile_ms")
         pts_n = [e.moments.project(paxes).mean for e in ok_new if e.moments.covers(paxes)]
@@ -678,16 +743,17 @@ def compare_certificates(
         }
 
     # Realistic-SNR (>= 20 dB) projection so low-SNR ternary peaks cannot mask realistic-SNR regressions
-    ok_n_snr = [e for e in ok_new if e.snr_value >= REALISTIC_SNR_MIN_DB and e.moments.covers(REALISTIC_SNR_AXES)]
-    ok_o_snr = [e for e in ok_old if e.snr_value >= REALISTIC_SNR_MIN_DB and e.moments.covers(REALISTIC_SNR_AXES)]
-    pts_ns = [e.moments.project(REALISTIC_SNR_AXES).mean for e in ok_n_snr]
-    pts_os = [e.moments.project(REALISTIC_SNR_AXES).mean for e in ok_o_snr]
+    snr_axes = comparable_axes(REALISTIC_SNR_AXES)
+    ok_n_snr = [e for e in ok_new if e.snr_value >= REALISTIC_SNR_MIN_DB and e.moments.covers(snr_axes)]
+    ok_o_snr = [e for e in ok_old if e.snr_value >= REALISTIC_SNR_MIN_DB and e.moments.covers(snr_axes)]
+    pts_ns = [e.moments.project(snr_axes).mean for e in ok_n_snr]
+    pts_os = [e.moments.project(snr_axes).mean for e in ok_o_snr]
     fns = [pts_ns[i] for i in pareto_frontier_indices(pts_ns)]
     fos = [pts_os[i] for i in pareto_frontier_indices(pts_os)]
     shv_n, shv_o, shv_gain, shv_loss = normalized_hypervolume_diff(fns, fos)
     seps_add = additive_epsilon_indicator(fns, fos)
-    rpts_ns = [e.moments.project(REALISTIC_SNR_AXES).upper_risk_bound(1.96) for e in ok_n_snr]
-    rpts_os = [e.moments.project(REALISTIC_SNR_AXES).upper_risk_bound(1.96) for e in ok_o_snr]
+    rpts_ns = [e.moments.project(snr_axes).upper_risk_bound(1.96) for e in ok_n_snr]
+    rpts_os = [e.moments.project(snr_axes).upper_risk_bound(1.96) for e in ok_o_snr]
     rfns = [rpts_ns[i] for i in pareto_frontier_indices(rpts_ns)]
     rfos = [rpts_os[i] for i in pareto_frontier_indices(rpts_os)]
     srhv_n, srhv_o, srhv_gain, srhv_loss = normalized_hypervolume_diff(rfns, rfos)

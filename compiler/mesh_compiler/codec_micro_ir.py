@@ -28,7 +28,7 @@ from .abi_schema import (
 from .codec_algebra import (
     IDENTITY_BASIS, INT8_SCALE_LAYOUTS, RAD_FWHT64_BASIS, AtomKind, BilinearTermExpr, BlockSplitSum, CodecAtom, CodecExpr,
     DiagonalGauge, KVCacheCodec, LogRangeCode, MixedRadixPack, OrthoKind, OrthoWrap, OzakiCrtCode, RecurrentCarryCodec, ResidualCode,
-    IntervalSupport, RadixSpec, ScaleFmt, SparseOutlierSplit, StreamLutCode, SubspaceSplitSum, effective_bpe,
+    OutputRowSupport, IntervalSupport, RadixSpec, ScaleFmt, SparseOutlierSplit, StreamLutCode, SubspaceSplitSum, effective_bpe,
 )
 from .ozaki_cyclotomic import ozaki_effective_block_size
 
@@ -3832,6 +3832,7 @@ class CodecTransducerSpec:
     bpe_bytes: float
     lut_sram_bytes: int
     decode_alu_ops: float
+    output_row_support: OutputRowSupport | None = None
     macs_per_hw_op: float = 1.0
     active_fraction: float = 1.0
     acc_guard_k: int = 0
@@ -3868,12 +3869,12 @@ class CodecTransducerSpec:
             ExecCodomain.I8 in self.legal_codomains
             and len(self.strata) > 1
             and (self.k_dim == 0 or end == self.k_dim)
-            and all(s.stratum_kind in (StratumKind.BF16, StratumKind.FP16, StratumKind.DIRECT_I8, StratumKind.MR, StratumKind.OZAKI) for s in self.strata)
+            and all(s.stratum_kind in (StratumKind.ZERO, StratumKind.BF16, StratumKind.FP16, StratumKind.DIRECT_I8, StratumKind.MR, StratumKind.OZAKI) for s in self.strata)
         )
 
     def needs_stratum_encoder(self, output_float: bool) -> bool:
-        return self.requires_per_stratum_nax or (output_float and all(
-            st.stratum_kind in (StratumKind.BF16, StratumKind.FP16, StratumKind.DIRECT_I8, StratumKind.MR, StratumKind.OZAKI) and
+        return not self.products or self.requires_per_stratum_nax or (output_float and all(
+            st.stratum_kind in (StratumKind.ZERO, StratumKind.BF16, StratumKind.FP16, StratumKind.DIRECT_I8, StratumKind.MR, StratumKind.OZAKI) and
             (st.ozaki_spec is None or st.ozaki_spec.active_phase_channels == 1)
             for st in self.strata
         ))
@@ -3886,7 +3887,7 @@ class CodecTransducerSpec:
             or (bool(self.ozaki_strata) and self.ozaki_spec is None)
             or (bool(self.mr_strata) and self.radix_spec is None)
             or (not self.direct_hw_i8 and any(s.stratum_kind == StratumKind.DIRECT_I8 for s in self.strata))
-            or (bool(self.hi_strata) and all(s.stratum_kind in (StratumKind.BF16, StratumKind.FP16, StratumKind.DIRECT_I8, StratumKind.MR, StratumKind.OZAKI) for s in self.strata))
+            or (bool(self.hi_strata) and all(s.stratum_kind in (StratumKind.ZERO, StratumKind.BF16, StratumKind.FP16, StratumKind.DIRECT_I8, StratumKind.MR, StratumKind.OZAKI) for s in self.strata))
         )
 
 
@@ -4067,7 +4068,7 @@ def lift_domain_to_codec_expr(domain: Any) -> CodecExpr | None:
     tot_k = 0
     for i, s in enumerate(domain.strata):
         ext = int(s.col_extent)
-        if ext <= 0 or s.atom is TensorAtom.ZERO:
+        if ext <= 0:
             continue
         ce = s.codec_expr if s.codec_expr is not None else MixedTensorDomain.uniform(ext, s.atom, basis=s.basis).to_codec_expr()
         strata.append(BlockStratum(f"s{i}", ext, ce))
@@ -4150,7 +4151,9 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
         ) else None
         scale_block_k = INT8_SCALE_LAYOUTS[scale_fmt][0] if scale_fmt is not None else residual_block_k
         kind: StratumKind
-        if mr_s is not None:
+        if isinstance(sc_u, CodecAtom) and sc_u.kind == AtomKind.ZERO:
+            kind, cds, direct_atoms = StratumKind.ZERO, (ExecCodomain.BF16, ExecCodomain.F16, ExecCodomain.I8), ()
+        elif mr_s is not None:
             kind = StratumKind.MR
         elif oz_s is not None:
             kind = StratumKind.OZAKI
@@ -4325,6 +4328,7 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
         TransducerProduct(p.a_idx, p.w_idx, p.radix_spec, p.a_coarse, p.w_coarse)
         for p in enumerate_bilinear_products(terms, terms, a_residuals=residuals,
                                             w_residuals=residuals, matched_stages=True)
+        if strata_list[p.a_idx].stratum_kind != StratumKind.ZERO and strata_list[p.w_idx].stratum_kind != StratumKind.ZERO
     )
     return CodecTransducerSpec(
         codec=codec, k_dim=int(k_dim), strata=tuple(strata_list),

@@ -870,6 +870,16 @@ class MeasurementKey:
 
 
 @dataclass(frozen=True)
+class OutputRowSupport:
+    n: int
+    active_n_rows: tuple[int, ...]
+
+    @property
+    def n_active(self) -> int:
+        return len(self.active_n_rows)
+
+
+@dataclass(frozen=True)
 class TensorMoments:
     raw_bulk_peak_to_rms2: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
     raw_topk_energy_frac: tuple[float, float, float, float] = (0.0, 1.0 / 64.0, 2.0 / 64.0, 3.0 / 64.0)
@@ -907,6 +917,23 @@ class TensorMoments:
     deferred_contraction_mse: tuple[tuple[CodecExpr, Callable[[], float]], ...] = field(
         default=(), repr=False, compare=False,
     )
+
+    row_omission_bounds: tuple[float, ...] = field(default=(), repr=False, compare=False)
+
+    def row_support_within(self, mse: float, limit: float) -> tuple[OutputRowSupport | None, float]:
+        # Errors on distinct output rows are orthogonal. Retaining the full
+        # codec error also charges the original error on every omitted row.
+        omitted = set()
+        for cost, i in sorted((cost, i) for i, cost in enumerate(self.row_omission_bounds)):
+            total = math.nextafter(mse + cost, math.inf) if cost else mse
+            if total > limit:
+                break
+            omitted.add(i)
+            mse = total
+        n = len(self.row_omission_bounds)
+        if not omitted or len(omitted) == n:
+            return None, mse
+        return OutputRowSupport(n, tuple(i for i in range(n) if i not in omitted)), mse
 
     contraction_source_bytes: int = 2
     contraction_strata: tuple[CodecExpr, ...] = ()
@@ -1420,16 +1447,18 @@ def _combine_weighted_roofline(parts: Sequence[tuple[float, tuple[float, float, 
     if tot_w <= 0.0: return (1.0, 1.0, 0)
     inv_rate, af_sum, min_gk = 0.0, 0.0, 0
     for w, (m, af, gk) in parts:
-        if w <= 0.0: continue
+        if w <= 0.0 or af == 0.0: continue
         wf, rate = w / tot_w, max(1e-6, float(m)) / max(1e-6, float(af))
         inv_rate += wf / rate
         af_sum += wf * max(1e-6, float(af))
         if gk > 0: min_gk = gk if min_gk == 0 else min(min_gk, gk)
+    if not af_sum: return (1.0, 0.0, 0)
     eff_af = max(1e-6, min(1.0, af_sum))
     return ((1.0 / max(1e-9, inv_rate)) * eff_af, eff_af, min_gk)
 
 def codec_roofline_factors(expr: CodecExpr) -> tuple[float, float, int]:
     """Structural roofline throughput factors ``(macs_per_hw_op, active_fraction, acc_guard_k)``."""
+    if expr == ATOM_ZERO: return (1.0, 0.0, 0)
     if isinstance(expr, (CodecAtom, StreamLutCode, LogRangeCode)): return (1.0, 1.0, 0)
     if isinstance(expr, OzakiCrtCode): return (1.0 / float(max(1, expr.total_slices)), 1.0, 0)
     if isinstance(expr, MixedRadixPack):
@@ -3053,7 +3082,7 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
         return ()
     mma = node.primary_cu.mma_for(HwOperand.I8)
     if mma is None:
-        return (ATOM_WIRE_BF16,)
+        return (ATOM_ZERO, ATOM_WIRE_BF16)
     i8 = ATOM_SPEC_BY_NAME[AtomKind.INT8.value]
     base, wide, base_f32, wide_f32 = (
         replace(ATOM_INT8, scale_fmt=fmt) for fmt in
@@ -3076,7 +3105,7 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
     mrs = [_radix_codec(ATOM_INT8, rad) for rad in pareto_nondominated(
         tuple(by_digits.values()), lambda r: (-r.k_window, step_bound(r)), eps=0.0,
     )]
-    pool: list[CodecExpr] = [ATOM_WIRE_BF16, replace(ATOM_INT8, scale_fmt=ScaleFmt.PER_ROW_FP32), base, wide, base_f32, wide_f32,
+    pool: list[CodecExpr] = [ATOM_ZERO, ATOM_WIRE_BF16, replace(ATOM_INT8, scale_fmt=ScaleFmt.PER_ROW_FP32), base, wide, base_f32, wide_f32,
                             ResidualCode(base, base, mmse_gauge=False), *_integer_crt_candidates(node, k)]
     pool.append(replace(ATOM_INT8, scale_fmt=ScaleFmt.BLK512_FP16))
     if node.supports_mma(HwOperand.F16):
@@ -3231,6 +3260,18 @@ def _solve_nax_contraction_frontier(
         for axis in axes for assignment in _waterfilling_assignments(axis, distortion)
     } if active else set()
 
+    # Close the waterfilling family under replacing a prefix of a two-run
+    # encoding by a different head. This preserves the zero suffix even
+    # when the independently optimal blocks have incompatible alignments.
+    heads = {runs[0] for runs in runs_set if len(runs) > 1}
+    tails = {runs[-1] for runs in runs_set if len(runs) > 1 and strata[runs[-1][0]] == ATOM_ZERO}
+    for tail in tails:
+        live = math.ceil(k / block) - tail[1]
+        for head in heads:
+            if head[1] < live and head[0] != tail[0]:
+                runs_set.update((head, (ci, live - head[1]), tail) for ci in active
+                                if ci not in (head[0], tail[0]))
+
     @cache
     def norm(ci, start, length):
         if tm.measure_contraction_split is None:
@@ -3282,14 +3323,15 @@ def _solve_nax_contraction_frontier(
     def packed_minimum(ci, length):
         ts = lower_codec_to_transducer(strata[ci], k, node)
         return sum(math.ceil(m / (st.activation_radix_spec.row_pack if st.activation_radix_spec else 1))
-                   * math.ceil(length * (16 if st.stratum_kind in (StratumKind.BF16, StratumKind.FP16) else st.residual_bits) / 8) for st in ts.strata)
+                   * math.ceil(length * (16 if st.stratum_kind in (StratumKind.BF16, StratumKind.FP16) else st.residual_bits) / 8) for st in ts.strata if st.stratum_kind != StratumKind.ZERO)
 
     def pair_bound(hi, lo, width, compute):
         traffic = scratch[hi, width] + scratch[lo, k-width]
         time = node.launch_alpha_us + max(compute, traffic / sram_bw)
         if permuted:
             packed = packed_minimum(hi, width) + packed_minimum(lo, k-width)
-            time += node.launch_alpha_us + (tm.contraction_source_bytes*m*k + packed) / bandwidth
+            live = (width if strata[hi] != ATOM_ZERO else 0) + (k-width if strata[lo] != ATOM_ZERO else 0)
+            time += node.launch_alpha_us + (tm.contraction_source_bytes * m * live + packed) / bandwidth
         return time
 
     def aligned_runs():
@@ -3464,7 +3506,7 @@ def lower_to_micro_ir(expr: CodecExpr, *, direction: Direction = Direction.DECOD
 
 __all__ = [
     "ALG_C0_COMM", "ATOM_FP32", "ATOM_FP4_E2M1", "ATOM_FP8_E4M3", "ATOM_INT4", "ATOM_INT4_ASYM", "ATOM_INT6",
-    "ATOM_FP16", "ATOM_INT2", "ATOM_INT8", "ATOM_LUT4_16", "ATOM_RVQ_27B", "ATOM_WIRE_BF16", "ATOM_ZERO", "AtomId",
+    "OutputRowSupport", "ATOM_FP16", "ATOM_INT2", "ATOM_INT8", "ATOM_LUT4_16", "ATOM_RVQ_27B", "ATOM_WIRE_BF16", "ATOM_ZERO", "AtomId",
     "AtomKind", "BasisKind", "BilinearPairSpec", "BilinearTerm", "BilinearTermExpr",
     "BlockSplitSum", "BlockStratum",
     "CODEC_DESC_MAGIC", "ChainHomomorphicCost", "CodecAtom", "CodecDescriptor", "CodecExpr", "CodecFrontierPoint",

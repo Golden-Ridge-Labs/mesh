@@ -403,6 +403,18 @@ class NodeArch:
     memory_model = property(lambda self: self.primary_die.memory_model)
     supported_mma_operands = property(lambda self: tuple(m.operand for m in self.primary_cu.mma_units))
     def mma_tflops(self, operand: HwOperand) -> float: return sum(d.mma_tflops(operand) for d in self.dies)
+    def peak_engine_mma_tflops(self, engine_id: str) -> tuple[float, HwOperand, str]:
+        eid = EngineKind(engine_id)
+        peaks = [(self.mma_tflops(op), op) for op in HwOperand] if eid == EngineKind.GPU else []
+        if (engine := self.engine_spec(eid)) is not None and (eid != EngineKind.GPU or engine in self.engines):
+            peaks.extend(((engine.peak_i8_tops, HwOperand.I8), (engine.peak_fp16_tflops, HwOperand.F16)))
+        peak, operand = max(peaks, key=lambda pair: pair[0])
+        return peak, operand, eid.value
+
+    def peak_native_mma_tflops(self) -> tuple[float, HwOperand, str]:
+        engines = (eid for eid in EngineKind if self.engine_spec(eid) is not None)
+        return max(map(self.peak_engine_mma_tflops, engines), key=lambda peak: peak[0])
+
     def supports_mma(self, operand: HwOperand) -> bool: return self.mma_tflops(operand) > 0.0
     def best_mma_operand(self, candidates: Sequence[HwOperand]) -> HwOperand | None:
         return max(sup, key=self.mma_tflops) if (sup := [op for op in candidates if self.supports_mma(op)]) else None

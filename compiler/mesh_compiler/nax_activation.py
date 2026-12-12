@@ -39,7 +39,7 @@ _INT8_QMAX = int(ATOM_SPECS[AtomId.INT8_SYM].quant_max_level)
 
 
 def permutation_streams(spec: CodecTransducerSpec) -> StreamLayouts:
-    streams = {p.stream: len(p.indices) for st in spec.strata for p in st.permutations}
+    streams = {p.stream: len(p.indices) for st in spec.strata if st.stratum_kind != StratumKind.ZERO for p in st.permutations}
     return tuple((name, ExecCodomain.I32, (length,)) for name, length in streams.items())
 
 
@@ -118,7 +118,7 @@ def activation_layout(spec: CodecTransducerSpec, rows: int):
     from math import prod
     streams = tuple(
         stream
-        for st in spec.strata
+        for st in spec.strata if st.stratum_kind != StratumKind.ZERO
         for stream in (*_streams(st, rows, spec), *_coarse_streams(spec, st, rows))
     )
 
@@ -139,7 +139,7 @@ def activation_layout(spec: CodecTransducerSpec, rows: int):
 def _encoding_stages(spec: CodecTransducerSpec):
     # The residual encoder owns the base output as well as both packed cross terms.
     fused_bases = {st.residual_of for st in spec.strata if st.residual_of is not None}
-    return (st for index, st in enumerate(spec.strata) if index not in fused_bases)
+    return (st for index, st in enumerate(spec.strata) if index not in fused_bases and st.stratum_kind != StratumKind.ZERO)
 
 
 def _stage_groups(st: TransducerStratum, simd_width: int) -> int:

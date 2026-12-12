@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import statistics
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -64,7 +65,7 @@ from mesh_pareto_stats import (  # noqa: E402
     pareto_frontier_indices,
 )
 
-DOMAIN_SPEC_VERSION = 11
+DOMAIN_SPEC_VERSION = 12
 DEFAULT_ROLLING_SEED = 0x20261208
 DEFAULT_LEDGER_REL = Path("etc/pareto-certificates/ledger.jsonl")
 REMOTE_STAGE_REL = "mesh-pareto-stage"
@@ -223,6 +224,9 @@ class ProgramSpec:
     outlier_channels: int = 0
     outlier_energy_fraction: float = 0.0
     max_rel_rmse: float | None = None
+    dead_k: int = 0
+    dead_n: int = 0
+    dead_energy: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "topology", TopologyKind(self.topology))
@@ -244,6 +248,8 @@ class ProgramSpec:
         }
         if self.input_seed_offset is not None:
             data["input_seed_offset"] = self.input_seed_offset
+        if self.dead_k or self.dead_n:
+            data.update(dead_k=self.dead_k, dead_n=self.dead_n, dead_energy=self.dead_energy)
         if self.outlier_channels:
             data["outlier_channels"] = self.outlier_channels
             data["outlier_energy_fraction"] = self.outlier_energy_fraction
@@ -383,6 +389,17 @@ def generate_certified_domain(
                 input_seed_offset=seed_offset, outlier_channels=256, outlier_energy_fraction=0.95,
                 max_rel_rmse=0.001995 if codec == "auto" else None,
             ))
+
+    for label, m, k, n, dk, dn, energy in (
+        ("dead50k", 128, 1280, 256, 640, 0, 0.0),
+        ("dead50n", 64, 640, 128, 0, 64, 0.0),
+        ("neardead50k", 64, 640, 128, 320, 0, 1e-5),
+    ):
+        ref_specs.append(ProgramSpec(
+            f"ref_{label}_out5_auto54", True, TopologyKind.LINEAR, m, k, n, n, 1, ("auto",),
+            input_seed_offset=_program_seed_offset(len(ref_specs) - len(eff_ladder) + 1),
+            dead_k=dk, dead_n=dn, dead_energy=energy, outlier_channels=k // 20, max_rel_rmse=0.001995,
+        ))
 
     cohorts = {}
     for index, spec in enumerate(ref_specs):
@@ -644,13 +661,13 @@ def _build_ir(
         gen = torch.Generator(device="cpu")
         gen.manual_seed(0xC0FFEE + seed_offset)
         channel_scale = None
-        if spec.outlier_channels:
+        if spec.outlier_channels or spec.dead_k or spec.dead_n:
             high = spec.outlier_channels
             low = spec.d_in - high
             fraction = spec.outlier_energy_fraction
             channel_scale = torch.ones(spec.d_in, dtype=torch.float32)
             order = torch.randperm(spec.d_in, generator=gen)
-            channel_scale[order[:high]] = math.sqrt(fraction * low / ((1.0 - fraction) * high))
+            channel_scale[order[:high]] = 30.0 if spec.dead_k or spec.dead_n else math.sqrt(fraction * low / ((1.0 - fraction) * high))
 
         def _scaled_signal(t: Any) -> Any:
             return t if channel_scale is None else t * channel_scale
@@ -670,10 +687,17 @@ def _build_ir(
         if spec.topology in (TopologyKind.LINEAR, TopologyKind.TP_LINEAR):
             x = _mk_x(M, D_in)
             w0 = _mk_w(D_out, D_in)
+            if spec.dead_k or spec.dead_n:
+                def rational(rows):
+                    return torch.randint(-1023, 1024, (rows, D_in), generator=gen).float() / 1024
+                x = rational(M) * channel_scale
+                w0 = rational(D_out) * channel_scale / math.sqrt(D_in)
+                w0[:, order[D_in-spec.dead_k:]] *= math.sqrt(spec.dead_energy)
+                w0[torch.randperm(D_out, generator=gen)[:spec.dead_n]] = 0
             if channel_scale is not None:
                 mask = order[:spec.outlier_channels]
                 build_meta["activation_outlier_energy_fraction"] = float(x[:, mask].float().square().sum() / x.float().square().sum())
-                build_meta["weight_outlier_energy_fraction"] = float(w0[:, mask].float().square().sum() / w0.float().square().sum())
+                build_meta["weight_outlier_energy_fraction"] = float(w0[:, mask].square().sum() / w0.square().sum()) if w0.any() else 0.0
             if tp_shard is not None:
                 build_meta["global_operands"] = (x, w0)
                 start_k, local_k = tp_shard
@@ -1333,11 +1357,7 @@ def _metal_run_timed_gpu_and_wall(exe: Any, x: Any) -> tuple[Any, float | None, 
 def _peak_bf16_tflops(node: Any) -> float:
     from mesh_compiler.hardware_model import HwOperand
 
-    if hasattr(node, "mma_tflops"):
-        return float(node.mma_tflops(HwOperand.BF16))
-    if hasattr(node, "peak_mma_tflops"):
-        return float(node.peak_mma_tflops(HwOperand.BF16))
-    return max(1.0, float(getattr(node, "alu_f32_tflops", 16.0)) * 2.0)
+    return node.mma_tflops(HwOperand.BF16)
 
 
 def _launch_sm120_direct_cufuncs(
@@ -1474,7 +1494,7 @@ def _certify_single_program(
     compile_to_solved_tile_graph = _dp.compile_to_solved_tile_graph
 
     is_sm120 = _is_cuda_node(node)
-    peak_dram_bw_gbs = float(getattr(node, "total_dram_bw_gbs", getattr(node.dies[0], "dram_bw_gbs", 400.0)))
+    peak_dram_bw_gbs = node.total_dram_bw_gbs
     peak_bf16_tf = _peak_bf16_tflops(node)
     req_w = int(spec.world_size)
 
@@ -1549,15 +1569,6 @@ def _certify_single_program(
             choice.node_id: choice.weight_codec.label()
             for choice in solved.dp_plan.choices.values() if choice.weight_codec is not None
         }
-        if has_auto_codec:
-            synth_wb = 0.0
-            for sop in solved.ops:
-                s_wc = sop.attrs.weight_codec
-                if s_wc is not None and sop.tile_program is not None:
-                    rows, width = sop.tile_program.n, sop.tile_program.k
-                    synth_wb += rows * width * ca.effective_bpe(s_wc, k_dim=width, rows=rows) / 8.0
-            if synth_wb > 0.0:
-                local_wbytes = synth_wb
 
         compute_solved, compute_params, compute_x, compute_output_names = solved, params_cpu, x_cpu, output_names
         witness = None
@@ -1700,6 +1711,7 @@ def _certify_single_program(
             exe_sm, run = build_cuda(compute_solved)
             compile_ms = (time.perf_counter() - t_compile_0) * 1e3
             try:
+                local_wbytes = sum(exe_sm.param_tensors[name].nbytes for _, name in exe_sm._io_param_slots)
                 dispatch_count = len(getattr(exe_sm, "_cu_func_entries", ()) or getattr(exe_sm, "op_descs", ()))
                 transient_bytes = max(0, sum(getattr(exe_sm, "slot_bytes", ())) - sum(t.numel() * t.element_size() for t in compute_params.values()))
                 kernel_names = [str(getattr(cf, "kernel_name", "")) for cf in getattr(exe_sm, "_cu_func_entries", ())]
@@ -1772,8 +1784,13 @@ def _certify_single_program(
                 if edge.is_output:
                     output_bytes += nb
                     output_elems += ne
-        effective_bpe = 8.0 * (eff_wbytes + solved_edge_bytes) / max(1.0, total_w_elems + solved_edge_elems)
+        weight_bpe = 8 * eff_wbytes / total_w_elems
+        legacy_graph_bpe = 8.0 * (eff_wbytes + solved_edge_bytes) / max(1.0, total_w_elems + solved_edge_elems)
 
+        from mesh_pareto_stats import scheduled_work
+        native_peak, native_op, native_engine = node.peak_native_mma_tflops()
+        work = scheduled_work(compute_solved, node)
+        physical_seconds = work["physical_seconds"]
         observed_gpu_us = [g for g in trial_gpu_us if g is not None]
         have_complete_gpu_timing = len(observed_gpu_us) == len(trial_wall_us)
         score_us = observed_gpu_us if have_complete_gpu_timing else trial_wall_us
@@ -1785,18 +1802,18 @@ def _certify_single_program(
             throughput_tf = (eff_flops / t_s) * 1e-12
             achieved_bw_gbs = (eff_bytes / t_s) * 1e-9
             bw_util = achieved_bw_gbs / max(eff_peak_bw_gbs, 1e-6)
-            pct_bf16_roof = throughput_tf / max(eff_peak_bf16_tf, 1e-6)
+            pct_native = throughput_tf / native_peak
             flops_per_byte = eff_flops / max(eff_bytes, 1.0)
             samples.append([
                 gpu_lat_per_item_us,
                 host_ovh_us,
                 -throughput_tf,
                 -bw_util,
-                -pct_bf16_roof,
+                -pct_native,
                 -flops_per_byte,
                 -1.0,
                 0.0,
-                effective_bpe,
+                weight_bpe,
                 float(dispatch_count),
                 compile_ms,
                 distortion_mse,
@@ -1847,14 +1864,20 @@ def _certify_single_program(
             "calibration_setup_ms": calibration_ms,
             "deferred_calibration_ms": total_calibration_ms - calibration_ms,
             "total_calibration_ms": total_calibration_ms,
-            "weight_bpe": 8 * eff_wbytes / total_w_elems,
-            "activation_bpe": 8 * (solved_edge_bytes - output_bytes) / max(1, solved_edge_elems - output_elems),
+            "weight_bpe": weight_bpe,
+            **work,
+            "host_io_bpe": 8 * compute_x.element_size(),
+            "legacy_graph_bpe": legacy_graph_bpe,
+            "native_mma_peak": native_peak, "native_operand": native_op.value, "native_engine": native_engine,
+            "physical_mma_util": (statistics.mean(physical_seconds / (us * 1e-6) for us in score_us)
+                                  if physical_seconds is not None and have_complete_gpu_timing else None),
+            "pct_bf16_ref": -moments.mean[2] / eff_peak_bf16_tf if eff_peak_bf16_tf else None,
             "output_bpe": 8 * output_bytes / max(1, output_elems),
             "cold_synthesis_ms": compile_ms,
             "first_compile_ms": compile_ms,
             "solve_ms": solve_ms,
             "compile_samples": 2,
-            "effective_bpe": round(effective_bpe, 3),
+            "effective_bpe": weight_bpe,
             "total_flops": eff_flops,
             "total_bytes": round(eff_bytes, 1),
             "dram_traffic_bytes": round(eff_bytes + 2.0 * float(transient_bytes), 1),
@@ -1968,11 +1991,11 @@ def _summarize_certificate(
     idx_host = DEFAULT_AXES.index("host_overhead_us")
     idx_tf = DEFAULT_AXES.index("neg_throughput_tf")
     idx_bwu = DEFAULT_AXES.index("neg_bw_util")
-    idx_roof = DEFAULT_AXES.index("neg_pct_bf16_roof")
+    idx_roof = DEFAULT_AXES.index("neg_pct_native_mma_roof")
     peak_tf = max((-e.moments.mean[idx_tf] for e in ok), default=0.0)
     ok_snr20 = [e for e in ok if e.budget_satisfied is not False and e.snr_value >= REALISTIC_SNR_MIN_DB]
     peak_tf_snr20 = max((-e.moments.mean[idx_tf] for e in ok_snr20), default=0.0)
-    peak_pct_bf16 = max((-e.moments.mean[idx_roof] for e in ok), default=0.0)
+    peak_pct_native_mma = max((-e.moments.mean[idx_roof] for e in ok), default=0.0)
     peak_bw_util = max((-e.moments.mean[idx_bwu] for e in ok), default=0.0)
     bws = sorted(-e.moments.mean[idx_bwu] for e in ok)
     med_bw_util = bws[len(bws) // 2] if bws else 0.0
@@ -2009,7 +2032,7 @@ def _summarize_certificate(
         "cluster_tp_coverage_frac": round(float(max_realized_w) / float(max(1, available_ranks)), 4),
         "peak_tflops": round(peak_tf, 3),
         "peak_tflops_snr20": round(peak_tf_snr20, 3),
-        "peak_pct_bf16_roof": round(peak_pct_bf16 * 100.0, 2),
+        "peak_pct_native_mma_roof": round(peak_pct_native_mma * 100.0, 2),
         "peak_bw_util": round(peak_bw_util, 4),
         "median_bw_util": round(med_bw_util, 4),
         "median_host_overhead_us": round(med_host_us, 2) if med_host_us is not None else None,
@@ -2158,14 +2181,14 @@ def cmd_certify(args: argparse.Namespace) -> int:
                 tf = -entry.moments.mean[DEFAULT_AXES.index("neg_throughput_tf")]
                 bwu = -entry.moments.mean[DEFAULT_AXES.index("neg_bw_util")]
                 host_ovh = entry.moments.mean[DEFAULT_AXES.index("host_overhead_us")]
-                roof_pct = -entry.moments.mean[DEFAULT_AXES.index("neg_pct_bf16_roof")] * 100.0
+                roof_pct = -entry.moments.mean[DEFAULT_AXES.index("neg_pct_native_mma_roof")] * 100.0
                 gpu_us = entry.extra.get("median_gpu_us")
                 timing = f"gpu={gpu_us:.1f}us host={host_ovh:.1f}us" if gpu_us is not None else "gpu=unavailable"
                 print(
                     f"  [{args.host_id}/{args.pool}] {spec.program_id:22s} status={entry.status:5s} "
                     f"W={entry.realized_world_size}/{entry.requested_world_size} disp={entry.dispatch_count} "
                     f"{timing} wall={entry.extra.get('median_wall_us', 0):.1f}us "
-                    f"tf={tf:.2f} ({roof_pct:.0f}%BF16) bwu={bwu:.3f} snr={entry.snr_value:.1f}dB"
+                    f"tf={tf:.2f} ({roof_pct:.0f}%MMA) bwu={bwu:.3f} snr={entry.snr_value:.1f}dB"
                     + (f" budget_satisfied={entry.budget_satisfied}" if entry.budget_satisfied is not None else "")
                     + (f" err={entry.error}" if entry.error else ""),
                     file=sys.stderr,
@@ -2562,7 +2585,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                     print(
                         f"  [OK]   {cert.pool:5s} {cert.host_id:15s} sku={cert.node_sku:13s} "
                         f"ok={s['ok_programs']}/{s['total_programs']} TP={s['max_realized_world_size']}/{s['available_cluster_ranks']} "
-                        f"peak={s['peak_tflops']:.2f}TF(>=20dB:{s.get('peak_tflops_snr20', 0):.1f}TF,{s['peak_pct_bf16_roof']:.0f}%BF16) "
+                        f"peak={s['peak_tflops']:.2f}TF(>=20dB:{s.get('peak_tflops_snr20', 0):.1f}TF,{s['peak_pct_native_mma_roof']:.0f}%MMA) "
                         f"medBWu={s['median_bw_util']:.3f} host={s['median_host_overhead_us']}us hull={len(cert.hull_program_ids)} dom={cert.domain_spec_hash[:12]}"
                     )
         # Mandatory live multi-node / multi-GPU Point-3 distributed suite (packed_tree_allreduce + s_r=0 switch relay + ragged v-collectives)
@@ -2592,7 +2615,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                 tp_entries = run_live_metal_tp_suite(
                     [s for s in tp_specs if s.topology == TopologyKind.TP_LINEAR and s.world_size > 1],
                     fabric_data=live_fabric_by_pool.get(p, {}), local_stage=local_stage, trials=args.trials,
-                    available_cluster_ranks=avail_r, peak_bf16=_peak_bf16_tflops, standalone_gpu_us=baseline_gpu_us,
+                    available_cluster_ranks=avail_r, resolve_codec=_resolve_codec_expr, standalone_gpu_us=baseline_gpu_us,
                     remote_checkout=f"{checkout_stage}/repo" if checkout_stage else "",
                 )
             other_dist_entries = run_live_distributed_suite(
@@ -2860,7 +2883,7 @@ def cmd_history(args: argparse.Namespace) -> int:
     if not certs:
         print(f"No certificates in {ledger_path}")
         return 0
-    hdr = f"{'TIMESTAMP':20s} {'SHA':9s} {'POOL':7s} {'HOST':22s} {'SKU':13s} {'OK':7s} {'TP':5s} {'PEAK_TF':8s} {'SNR20TF':8s} {'%BF16':6s} {'MED_BWU':7s} {'HOST_US':7s} {'HV_FULL':7s} {'DOM_HASH':12s}"
+    hdr = f"{'TIMESTAMP':20s} {'SHA':9s} {'POOL':7s} {'HOST':22s} {'SKU':13s} {'OK':7s} {'TP':5s} {'PEAK_TF':8s} {'SNR20TF':8s} {'%ROOF':10s} {'MED_BWU':7s} {'HOST_US':7s} {'HV_FULL':7s} {'DOM_HASH':12s}"
     print(hdr)
     print("-" * len(hdr))
     for c in certs:
@@ -2872,7 +2895,7 @@ def cmd_history(args: argparse.Namespace) -> int:
         print(
             f"{c.timestamp_utc:20s} {c.git_sha[:8] + ('*' if c.git_dirty else ' '):9s} "
             f"{c.pool:7s} {c.host_id:22s} {c.node_sku:13s} {ok_s:7s} {tp_s:5s} "
-            f"{float(s.get('peak_tflops', 0.0)):8.2f} {s20_tf:8.2f} {float(s.get('peak_pct_bf16_roof', 0.0)):5.1f}% "
+            f"{float(s.get('peak_tflops', 0.0)):8.2f} {s20_tf:8.2f} {float(s.get('peak_pct_native_mma_roof', s.get('peak_pct_bf16_roof', 0.0))):5.1f}%{'MMA' if 'peak_pct_native_mma_roof' in s else 'BF16'} "
             f"{float(s.get('median_bw_util', 0.0)):7.3f} {float(s['median_host_overhead_us']) if s.get('median_host_overhead_us') is not None else math.nan:7.1f} "
             f"{float(hv):7.4f} {c.domain_spec_hash[:12]:12s}"
         )

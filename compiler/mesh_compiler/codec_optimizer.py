@@ -1255,17 +1255,21 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
     if (k_strata := ca.resolve_k_axis_block_split_strata(expr, k)) is not None:
         perm = expr.k_permutation(k)
         index = None
+        if all(sc == ca.ATOM_ZERO for _, _, sc in k_strata):
+            return torch.zeros_like(wf)
         if perm and perm != tuple(range(k)):
             index = torch.tensor(perm, dtype=torch.long, device=wf.device)
             out[f"{pfx}perm_indices"] = index.to(torch.uint32)
-            wf = wf.index_select(-1, index)
             if act_rms is not None:
                 act_rms = act_rms.reshape(-1).to(wf.device).index_select(0, index)
         hat = torch.zeros_like(wf)
         for i, (k0, kl, s_codec) in enumerate(k_strata):
+            if s_codec == ca.ATOM_ZERO:
+                continue
             cols = slice(k0, k0 + kl)
+            panel = wf.index_select(-1, index[cols]) if index is not None else wf[:, cols].contiguous()
             rms = act_rms.reshape(-1)[cols] if act_rms is not None else None
-            hat[:, cols] = _pack_streams_recursive(wf[:, cols].contiguous(), s_codec, f"{pfx}s{i}_", out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8, act_rms=rms)
+            hat[:, cols] = _pack_streams_recursive(panel, s_codec, f"{pfx}s{i}_", out, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8, act_rms=rms)
         if index is not None:
             hat = torch.empty_like(hat).index_copy_(-1, index, hat)
         return hat
@@ -1467,7 +1471,7 @@ def pack_codec_streams_for_micro_ir(weight: torch.Tensor, expr: CodecExpr, *, al
         raw_u8 = streams[nm].contiguous().view(torch.uint8).reshape(-1)
         off, sz = align_up_bytes(cursor, align_bytes), int(raw_u8.numel())
         offsets.append((nm, off, sz)); chunks.append((off, raw_u8)); cursor = off + max(align_bytes, align_up_bytes(sz, align_bytes))
-    buf = torch.zeros((max(align_bytes, cursor),), dtype=torch.uint8, device=wf.device)
+    buf = torch.zeros((cursor,), dtype=torch.uint8, device=wf.device)
     for off, raw_u8 in chunks:
         if raw_u8.numel() > 0: buf[off : off + int(raw_u8.numel())].copy_(raw_u8)
     return buf, tuple(offsets)
@@ -1950,7 +1954,8 @@ def measure_nax_contraction_moments(
         cols = max(1, workspace // (4*len(x)))
         return torch.cat([panel.float().square().mean(dim=0) for panel in x.split(cols, dim=1)])
 
-    energy = channel_energy(a) * channel_energy(w)
+    a_diag = channel_energy(a)
+    energy = a_diag * channel_energy(w)
     pool = ca.native_nax_codec_pool(node, k)
     i8 = node.primary_cu.mma_for(HwOperand.I8)
     blocks = [layout[0] for layout in ca.INT8_SCALE_LAYOUTS.values() if layout[0]]
@@ -2083,7 +2088,7 @@ def measure_nax_contraction_moments(
             count = math.ceil((end - start) / block)
             raw = source(int(not activation), row, rows, sorted_k)[:, start:end].contiguous()
             raw = raw.to(device)
-            parts = (raw,) if codec is None else operand_factors(raw, codec, activation)
+            parts = (raw,) if codec in (None, ca.ATOM_ZERO) else operand_factors(raw, codec, activation)
             pad = count * block - (end - start)
             if pad:
                 parts = tuple(torch.nn.functional.pad(t, (0, pad)) for t in parts)
@@ -2092,7 +2097,7 @@ def measure_nax_contraction_moments(
         def terms(codec):
             if isinstance(codec, ca.ResidualCode):
                 return 4 if codec.is_bilinear_i8_mr else 3
-            return 1 if codec is None else 2
+            return 1 if codec in (None, ca.ATOM_ZERO) else 2
 
         widths = tuple(math.ceil((end-start)/block) for start, end in bounds)
         di, dj = block * terms(left), block * terms(right)
@@ -2256,7 +2261,10 @@ def measure_nax_contraction_moments(
         return math.ldexp(at(j, s) - at(i, s) - at(j, r) + at(i, r), -149)
 
     envelopes = {}
-    signal_energy = max(0.0, math.fsum(covariance(None, None, False).flatten().tolist()))
+    signal_table = covariance(None, None, not identity)
+    signal_energy = max(0.0, math.fsum(signal_table.flatten().tolist()))
+    if (None, not identity) in envelopes:
+        envelopes[ca.ATOM_ZERO, not identity] = envelopes[None, not identity]
     tables = {}
 
     def up(x):
@@ -2292,7 +2300,7 @@ def measure_nax_contraction_moments(
         return up(relative + up(count*count * up(absolute / down(keep * keep))))
 
     def norm_interval(codec, start, length, mse, *, ordered=True):
-        ds = radius((None, False), 0, nb)
+        ds = radius((None, not identity), 0, nb)
         key = codec, ordered and not identity
         de = radius(key, start//block, math.ceil((start+length)/block))
         low_signal = down(signal_energy - ds)
@@ -2307,7 +2315,7 @@ def measure_nax_contraction_moments(
     @cache
     @allow_compiler_frontend("codec_optimizer.measure_nax_contraction_moments")
     def self_gram(codec, sorted_k):
-        table = covariance(codec, codec, sorted_k)
+        table = signal_table if codec == ca.ATOM_ZERO else covariance(codec, codec, sorted_k)
         if sorted_k or identity:
             tables[codec, codec] = store_table(table)
         return rel_mse(math.fsum(table.flatten().tolist())), tuple(map(rel_mse, table.diag().tolist()))
@@ -2391,10 +2399,27 @@ def measure_nax_contraction_moments(
                 for j, (d, ds, de) in enumerate(blocks[:i + 1])
             ))
 
+    # tr(G_A G_row) <= tr(G_A) tr(G_row) for positive semidefinite Grams.
+    # Bound FP32 reduction roundoff and flush-to-zero before taking the ratio.
+    def trace_bound(diagonal, count):
+        depth = count + 2
+        if depth >= 2**24:
+            return math.inf
+        return up(up(diagonal + depth * 2.0**-126) / (1 - depth * 2.0**-24))
+
+    lower_signal = down(signal_energy - radius((None, not identity), 0, nb))
+    a_trace = up(math.fsum(trace_bound(x, len(a)) for x in a_diag.tolist()) * len(a))
+    row_bounds = []
+    for panel in w.split(max(1, workspace // k)):
+        norms = panel.float().square().sum(dim=1).tolist()
+        for norm, live in zip(norms, panel.any(dim=1).tolist()):
+            bound = up(up(a_trace * trace_bound(norm, k)) / lower_signal) if lower_signal > 0 else math.inf
+            row_bounds.append(bound if live else 0.0)
+
     return TensorMoments(
         is_measured=True, block_size=block, channel_product_energy=tuple(energy.tolist()),
         contraction_permutation=tuple(perm.tolist()), signal_energy=signal_energy,
-        contraction_source_bytes=activation.element_size(),
+        row_omission_bounds=tuple(row_bounds), contraction_source_bytes=activation.element_size(),
         coprocessor_mse=measurement_snapshot(coprocessor_mse),
         contraction_norm_interval=measurement_snapshot(norm_interval),
         contraction_uniform_interval=measurement_snapshot(lambda c: norm_interval(c, 0, k, self_gram(c, False)[0], ordered=False)),
@@ -2531,6 +2556,10 @@ def pack_weights_for_solved_graph(
             sh, nel, rbytes = tuple(int(d) for d in w_raw.shape), int(w_raw.numel()), int(w_raw.numel() * w_raw.element_size())
             out_had_basis: tuple[OrthoBasis, bool] | None = None
             w_ct_consumers = [op for op in solved.ops if ename in op.in_edges[1:] and op.tile_program is not None and op.tile_program.has_contraction]
+            supports = {dict(op.tile_program.metadata).get("output_row_support") for op in w_ct_consumers}
+            if len(supports) == 1 and (support := supports.pop()) is not None:
+                axis = int(not w_ct_consumers[0].tile_program.op.trans_b)
+                w_raw = w_raw.index_select(axis, torch.tensor(support.active_n_rows, device=w_raw.device))
             all_tb_false_w = bool(w_ct_consumers) and all(
                 not bool(dict(op.tile_program.metadata).get("trans_b", True))
                 for op in w_ct_consumers if op.tile_program is not None
@@ -2567,7 +2596,7 @@ def pack_weights_for_solved_graph(
                 or (st.codec if isinstance(st.codec, CodecExpr) else None)
             )
             is_plain_atom = cexpr is None or (isinstance((unw_c := cexpr.unwrap_transforms()).core, ca.CodecAtom) and unw_c.core.kind in (AtomKind.ZERO, AtomKind.BF16, AtomKind.FP32) and not any(not g.folded_into_norm for g in unw_c.gauges))
-            ck = st.exec_codomain
+            ck = ExecCodomain.ZERO if cexpr == ca.ATOM_ZERO else st.exec_codomain
             if is_plain_atom and cexpr is not None and unw_c.core.kind in (AtomKind.BF16, AtomKind.FP32):
                 ck = ExecCodomain.F32 if unw_c.core.kind is AtomKind.FP32 else ExecCodomain.BF16
             is_had = bool(st.is_fwht64) or (cexpr is not None and any(b.kind in (OrthoKind.PLAIN_FWHT, OrthoKind.RADEMACHER_FWHT) and int(b.block_size) == 64 for b in cexpr.unwrap_transforms().ortho_bases))

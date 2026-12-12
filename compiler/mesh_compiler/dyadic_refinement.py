@@ -142,6 +142,8 @@ class Ball:
         n, kb = b.shape
         if k != kb or k * _max(a) * _max(b) >= 1 << 127:
             raise ArithmeticError("invalid contraction extent or accumulator range")
+        if (not self.r and not _max(a)) or (not other.r and not _max(b)):
+            return Ball(a.new_zeros((m, n)))
         q, lost = _run("contract", (m, n), a, b, dims=(m, n, k))
         return Ball(q, lost + self.product_radius(other, k))
 
@@ -225,7 +227,7 @@ def refine(solved, x, params, names, native_had=False):
 
 def execute_dyadic(graph, tensors):
     from . import algebra as alg
-    values = {k: Ball(digits(v), int(v.dtype == torch.float32)) for k, v in tensors.items()}
+    values = {k: Ball(digits(v), int(v.dtype == torch.float32 and bool(v.any()))) for k, v in tensors.items()}
     for node in graph.nodes:
         op = node.op
         args = [values[k] for k in node.inputs if k is not None]
@@ -254,6 +256,6 @@ def execute_dyadic(graph, tensors):
 
 def compare(t, witness):
     target, rows, cols = witness
-    score = measure(digits(t.detach().cpu()[rows][:, cols]), target.q, target.r + int(t.dtype == torch.float32))
+    score = measure(digits(t.detach().cpu()[rows][:, cols]), target.q, target.r + int(t.dtype == torch.float32 and bool(t.any())))
     return dict(score, scope="full" if isinstance(rows, slice) else "sampled_cartesian",
                 output_elements=t.numel())
