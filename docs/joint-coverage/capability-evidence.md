@@ -33,3 +33,44 @@ Each completed line survives ordinary controller interruption. A partial last li
 ## Adjoint observations
 
 69a355d51 corrects affine pullbacks for slice and transpose on both terminals. The M5 Max run gave about 51 dB. In 2320e84ef the weight gradient follows the physical activation representation and preserves the Hadamard frame. Two-trial local M5 Max backward runs gave 50.33 dB for BF16 linear, 49.59 dB for coded linear and about 44.04 dB for both SwiGLU variants. These observations establish execution on this host only.
+
+## Constant inventory and correction, 2026-12-12
+
+Revision ca8a68062 moves [node capabilities](../../etc/node-capabilities.json) from schema 2 to 3. The count is by serialized scalar occurrence, including repeated values and zeroes. An entry here is a location to audit. Its name alone cannot establish empirical origin.
+
+| Schema 2 path under six nodes | Occurrences | Schema 3 treatment |
+|---|---:|---|
+| launch_alpha_us, os_dispatch_trap_us | 12 | Removed both fields. Optional dispatch cycles are in the primary die clock domain. |
+| mem_bw_efficiency, inter_die_bw_efficiency | 12 | Removed both multipliers. Apply grid and memory concurrency to capacities. |
+| inter_die_coherence_penalty_us, die_fabric.cross_die_fence_us | 12 | One synchronization dependency per scope. |
+| die_fabric.sync_primitives[].latency_us, host_alpha_us | 60 | Keep the scope, coherence semantics and backend recipe. Optional dependency cycles. |
+| inter_die_links[].latency_us | 4 | Serialization from bytes and capacity. No recorded startup. |
+| die_fabric.access_paths[].latency_ns | 12 | Retained for physical path analysis. |
+| Eight dies × CPU L1D, CPU L2, DRAM, L2 and SLC latency in ns | 40 | Retained for dependency analysis. |
+| Eight CUs described by those dies × L1 ns, SRAM cycles, MMA cycles and barrier cycles | 32 | Retained for occupancy and dependency analysis. |
+
+The first five rows account for 100 removed entries across nine field paths. The last three account for 84 retained entries across ten paths. All six engine and handoff arrays were empty. Their effective defaults lived in Python. Separate from those 184 entries, the M6 DRAM and host DMA capacity fields now carry null. An earlier local measurement script explicitly stored an achieved 142 GB/s as both capacities. The IODeviceTree on m6v1 showed eight enabled DCS channels and LPDDR5. That establishes neither the data rate nor the nominal bandwidth. Until supplied, the memory model uses the declared shared cache ceiling for a single local path. This is optimistic and can bias the ranking. It does not establish 600 GB/s DRAM throughput.
+
+### Where the other defaults lived
+
+A Python AST inventory over compiler/mesh_compiler counts annotated field defaults and function parameter defaults with nonzero numeric literals and names ending in _us, _ns, _ms, _efficiency, _gbs, _waves or _cycles. After the correction there are 14. Nine are hardware latency defaults. One requests one wave in the standalone split-K helper. Two describe page retirement and two are operational timeouts. The scan excludes expressions inside functions, native code and capacities in other units. It cannot count every heuristic or certify provenance.
+
+There was no single runtime configuration layer. The paths included the following.
+
+* Three constructors in topology.py had six rate and latency defaults plus 14 directed rate/latency pairs in cluster_5node. They now derive rates from profiles and cable multiplicity. The synthetic RTX topology assumes a shared nominal 50 Gbit/s across matching GPU pairs. A topology or allocation supplied for a specific run remains preferable.
+* LayerCodecSpec had 10 GB/s and 1.5 µs defaults. ClusterCollectiveSpec carried unused 56 GB/s and 2.5 µs fields. The PCIe example used 56 GB/s writes, 22 GB/s reads and 2.5 µs startup. An unspecified read was discounted to 40%. The nominal PCIe profile now supplies 64 GB/s before protocol overhead. Directional resource declarations remain possible.
+* E-graph extraction substituted node DRAM for a missing link. Graph and mixed-stratum TP pricing averaged links. The shared envelope adds parallel capacities per directed pair and takes the bottleneck across pairs. A scalar envelope still cannot express simultaneous traffic on a shared cut. No topology means only a local path or declared inter-die resource.
+* The codec DP and graph transfer planner used different bandwidth floors and a synthetic billion-GB/s link to get codec-only cost. Both now use wire_codec_times_us. Wire serialization charges physical bytes. The page model still matters when an encoded transfer occupies a whole page.
+* The 35% occupancy floor, two 5% scheduling floors, fixed strip surcharge, Hadamard score credit, trigger durations, ANE and SME2 launch and bandwidth discounts, and per-codec load/store penalties were embedded in code. Grid waves and active die bandwidth now share functions. Persistent lowering carries the selected synchronization cost. A physical handoff entry contributes dependency cycles and transferred bytes divided by capacity.
+* The dense radix generator formerly discarded candidates below 89% container utilization, above 7.5 bits/value or behind a single winner per one-eighth-bit bucket. The efficiency request is now optional. Container width, lane count and signed digit range constrain the generator. It still enumerates a limited family of alphabets. Generation alone does not establish terminal coverage.
+
+Runtime bindings may describe a current resource, layout, operand, topology or requested objective. A prior duration transformed into a cycle count or a bandwidth remains inadmissible. Unknown startup contributes no time to the optimistic estimate. Schema 3 never converts old runtime fields to cycles. Python callers using deleted constructor keywords need to update their arguments. The reference Python execution estimate assumes scalar issue at one operation per CPU cycle and one memory dependency per synchronization. That estimate omits interpreter overhead.
+
+### Execution evidence
+
+* Reloading all six node records with extreme legacy timing and efficiency fields yielded identical typed nodes and identical costs for 36 BF16 and INT8 contractions. At 10 GB/s a 10,000-byte increase cost 1 µs for each explicit handoff.
+* Parallel links of 0.01 and 0.02 GB/s opposite a 4 GB/s link gave 0.03 GB/s. At that capacity 128 raw bytes cost 4.2667 µs and a 4096-byte encoded page cost 136.5338 µs including codec work. These are analytical values.
+* Removing the offload discounts exposed a silent zero gradient. ANE created its plan from a dynamic right operand before its producer ran. SME2 also packs its right operand at construction. The joint tile program now carries rhs_is_parameter through pricing and checks the layout the prepacking ABI actually reads. Runtime operands still compile through live-input kernels. Offloading a dynamic RHS would require a corresponding packing or binding operation in the lowered program.
+* Local two-trial M5 Max execution through the certification driver's ordinary compiler gave 50.82 dB for the M16 linear anchor, 50.33 and 49.58 dB for linear backward, and 44.04 and 44.03 dB for SwiGLU backward. The last pair had reached 0 dB before the binding correction. No observed duration was used to select an engine.
+
+The 84 retained latency entries, other capacity declarations, instruction counts, remaining candidate bounds and terminal equivalence still require independent review. Fleet measurement 991c5536a3a9460c92f9c1ee22d372ec began on ca8a68062. It overlaps an older M6 run. Avoid attributing a timing change to these edits from those runs alone.

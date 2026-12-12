@@ -2,6 +2,8 @@
 
 ## 1. Core Principle
 
+See the [schema 3 inventory and execution evidence](../docs/joint-coverage/capability-evidence.md#constant-inventory-and-correction-2026-12-12) for the current fields and unresolved provenance.
+
 [Direction of evidence](SPEC-13-annotated-program-and-joint-allocation.md#direction-of-evidence--2026-12-12) governs every field below. Capacity is specified in physical units such as bytes per cycle, operations per cycle and nominal or negotiated bits per second. A runtime sample remains inadmissible after conversion to bandwidth, cycles, a dimensionless efficiency or a ranking. Derive predicted durations from work and resources. Keep execution reports outside the compiler. The historical registry examples below supply no authority for fitting parameters.
 
 **Tables describe physical hardware (nodes and links), never algorithms.**
@@ -52,8 +54,8 @@ $$\text{PeakTFLOPs}_{\text{die}}(d) = \text{cus\_per\_die} \cdot \text{mma\_unit
 ### Level 2: `NodeArch` (One Physical Accelerator / Package)
 - `sku_id`, `backend` (`"as5_metal4"`, `"cuda_sm120"`, `"rocm_cdna"`, …)
 - `dies: tuple[DieArch, ...]` (`len=1` for M4 Pro, M5 Max, RTX 5090; **`len=2` for M5 Ultra**)
-- `inter_die_links: tuple[DirectedLink, ...]` (e.g., **UltraFusion** on M5 Ultra: `~1250 GB/s` directional, `0.15 µs` latency, plus `inter_die_coherence_penalty_us` and `inter_die_bw_efficiency`)
-- `launch_alpha_us`, `max_grid_dims`
+- `inter_die_links` provides directional capacity. The device synchronization primitive supplies any declared dependency cycles.
+- `dispatch_cycles` and `max_grid_dims`. Derive launch time using the primary die clock.
 
 ### Level 3: `ClusterGraph` ($G = (V, E)$)
 - `nodes: Mapping[NodeId, NodeArch]` — **heterogeneous per-rank** (e.g. `{A: M5_ULTRA, B: M5_ULTRA, C: M5_ULTRA, D: M5_ULTRA, M: M4_PRO}`, or `{0: M5_ULTRA, 1: M5_MAX, 2: M4_PRO}`, or `{0..3: RTX_5090}`)
@@ -121,7 +123,7 @@ Replaces hardcoded `BLOCK_SPLIT_SASS_MAX_K = 4096`, `MOE_SASS_MAX_DIM = 4096`, `
   $$R_{\max}(v, \text{warps}, w_{\text{cta}}) = \min\!\left(\text{cu.max\_regs\_per\_thread},\; \left\lfloor \frac{\text{cu.reg\_file\_words}}{\text{warps}\cdot\text{cu.warp\_size}\cdot w_{\text{cta}}} \right\rfloor_{\text{gran}}\right)$$
 - **Occupancy-driven split-K (`derive_split_k`):**
   $$k_{\text{splits}} = \operatorname{clamp}_{\text{pow2}}\!\left(\left\lceil \frac{\text{target\_waves} \cdot v.\text{total\_cus}}{\text{base\_ctas}} \right\rceil,\; 1,\; \min\!\left(\left\lfloor\frac{\text{seq\_len}}{\text{tile\_k}}\right\rfloor, \text{max\_splits}\right)\right)$$
-  A request for three waves on 170 SMs gives 510 CTAs before clamping. This arithmetic gives no evidence that three waves is optimal. The default wave target needs an independent resource justification.
+  A request for three waves on 170 SMs gives 510 CTAs before clamping. This arithmetic gives no evidence that three waves is optimal. The standalone helper defaults to one wave to cover the available compute units. The joint tile solver enumerates its own split choices.
 
 ### 6.5 Graph-Cut Collectives & Heterogeneous Shares (`derive_cut_comm_cost`)
 On a heterogeneous `ClusterGraph` $G = (V, E)$ with per-rank share vector $p \in \Delta^{|V|-1}$:
