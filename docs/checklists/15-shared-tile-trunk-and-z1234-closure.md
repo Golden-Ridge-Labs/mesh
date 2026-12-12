@@ -1,0 +1,28 @@
+# Checklist 15 — Shared Hardware-Independent Scheduled Tile IR Trunk & Checklist 13 (`Z1`–`Z4`) Review #10 Closure
+
+> **Authority:** [SPEC-14](../design/SPEC-14-polytopic-no-rejection-and-shared-tile-trunk.md), [Checklist 13](13-true-compression-dead-zero-and-native-mma-flops.md), and Independent Review #10 (`gpt-6.3-astra`, session `01a26bb9` on `c8951bd8b`).
+> **Three-state discipline (`AGENTS.md`):** `[ ]` committed a priori before edits -> `[\]` after implementation, commit & programmatic verification -> `[X]` ONLY after independent `gpt-6.3-astra` review (`author != reviewer`).
+> **Hard invariants:** Zero `.double(`/`float64`, zero `torch.randn`/Gaussians, zero BF16 input pre-casts, zero `attrs.get`, zero interior `parse_codec_expr()`, zero output-space calibration products, zero §24 embedded tests, zero heuristics/model-name branches, all hardware parameters from capabilitiesfiles, `26/26` disjoint `BufferRole` isolation.
+
+## Checklist Items (Committed `[ ]` A Priori)
+
+- [ ] **T1 (Close Review #10 Blockers on `Z1`, `Z2`, `Z3` — Exact Certification, Cancellation Safety, Zero Heuristic Pruning, Multi-Op Coupling Interface):**
+  1. **Z1 telemetry soundness (`bin/mesh_pareto_dist.py`):** Require real `weight_bytes` and `encoded_act_bpe` on successful ranks; fail loudly on missing telemetry instead of silently defaulting to `0.0`.
+  2. **Z2 cancellation soundness (`codec_optimizer.py`, `codec_algebra.py`):** When the FP32 signal Gram cancels or its outward-rounded lower bound is non-positive / relative-error upper bound is `inf`, NEVER assign `rel_mse = 0.0` and NEVER insert `ATOM_ZERO` (or any uncertified candidate) into `points` before checking the outward-rounded upper bound. Independently verify on the Review #10 cancellation counterexample (`M=64, N=128, K=64`, `a = 1`, `w[:,0] = 1`, `w[:,1] = -1 + 2^-15`: `ATOM_ZERO` is NOT certified!).
+  3. **Z3 no heuristic radix proxy (`codec_algebra.py`):** Delete `lambda r: (-r.k_window, 1/r.q_a_max + 1/r.q_w_max)` pre-measurement elimination; replace with mathematically lossless universal dominance over `(>= k_window, >= q_a_max, >= q_w_max, <= storage_bpe)` within identical `(row_pack, col_pack, unsigned_intra_block, phase_bits)`.
+  4. **Z3 multi-op coupling interface preservation (`codec_algebra.py`, `graph_lowering_dp.py`):** Preserve the full observable coupling interface `(time_us, weight_bpe, error_upper_bound, compact_interface)` across multi-op DP frontier extraction — never projecting onto 2D `(time, bpe)` when downstream ops consume remaining error budget, and never unconditionally dropping noncompact interfaces whenever a compact interface exists.
+
+- [ ] **T2 (Shared Hardware-Independent Scheduled Tile IR Trunk `scheduled_tile_ir.py` + `Z1` SM120 Carry-Window Physical MMA + `Z4` `K_chunk` SRAM Staging & Vectorized Sub-Byte Unpack):**
+  1. Create `compiler/mesh_compiler/scheduled_tile_ir.py` implementing the hardware-independent `ScheduledTileProgram` trunk (`grid -> k_block -> k_chunk -> mma_atom`) parameterized strictly by `NodeArch` / capabilitiesfiles (AS4/AS5/AS6, SM120/SM103, ANE/SME2, universal baseline), providing the single source of truth for `sram_bytes()`, `physical_mma_ops()` (including SM120 `ceil(mma_k / k_window)` carry-window fragments and `ATOM_ZERO` zero products), `barrier_count()`, `fold_ops()`, `unpack_ops()`, and `dram_bytes()`.
+  2. Wire `bin/mesh_pareto_stats.py` to derive `physical_mma_util` directly from `ScheduledTileProgram.physical_mma_ops()`, closing Review #10's `Z1` SM120 carry-window MMA undercount structurally (verifying `k_window=5` counts `7` native MMA fragments per 32-element tile, matching `sm120_tc_jit.py:988-1004`).
+  3. Wire `air_stratum_gemm.py` and `tile_monoid_ir.py` to consume `ScheduledTileProgram`:
+     - Replace `bn * block` SRAM reservation with `K_chunk` sub-tiling inside `scale_block_k` (`bn * chunk_k`, accumulating all `scale_block_k / chunk_k` chunks directly into the same `INT32` accumulator and folding scale ONCE per `scale_block_k`), restoring `BN = 128` (`64×128` / `128×128`) for `int4_bk512`, `int2_bk512`, `auto54_ht`, and `dead50k`!
+     - Vectorize sub-byte weight unpack in `air_stratum_gemm.py` (load each packed byte/word ONCE and unpack all `lanes` via shifts/masks with zero `udiv`/`urem`).
+     - Price per-K-block barriers, scale-fold epilogues, and unpack ops in `tile_monoid_ir.py` directly from `ScheduledTileProgram` (fixing `auto54_flat` picking slow `fp16_bk128` over `fp16_row` without empirical constants).
+
+- [ ] **T3 (Live M5 Ultra `studio-2` Silicon Proof & 5-Node TB5 Fleet Certification):**
+  1. Fast-forward `studio-2` (`m5_ultra`) to merged `origin/main` and measure live silicon across `bf16`, `fp16_row`, `fp16_bk128`, `int8_row`, `int8_bk512`, `int4_bk512`, `int2_bk512`, `ref_ridge_auto54_ht_m2048_4096`, `ref_ridge_auto54_flat_m2048_4096`, `dead50k_m2048_4096_auto54`, and the `ref_dead*` anchors — verifying `BN=128` recovery, `auto54_ht` Pareto-dominating BF16 on BOTH `weight_bpe` (`<= 5.0`) and throughput, `auto54_flat` beating BF16, and `dead50k_m2048_4096_auto54` beating `100%` of M5 Ultra's dense `209.72 TOP/s` native `INT8` peak!
+  2. Run live 5-node TB5 fleet certification (`bin/mesh-pareto-certify.py fleet --pools tb5 --git-rev origin/main`) once `studio-1` is free.
+
+- [ ] **T4 (Independent `gpt-6.3-astra` Review #11 & `[X]` Sign-Offs):**
+  - Fresh read-only independent `gpt-6.3-astra` review (`author != reviewer`) reproducing the Review #10 counterexamples, SM120 carry-window MMA count, multi-op coupling frontier, `ScheduledTileProgram` single-source accounting, and live M5 Ultra silicon results, promoting `T1`–`T3` and Checklist 13 `Z1`–`Z4` to `[X]`.
