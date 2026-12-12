@@ -1616,12 +1616,6 @@ def _evaluate_candidate_plan(
                     sf_sector_b = float(max(32, cu.cacheline_bytes // 4))
                     l2_tot += float(prog.batch * tm_c * tn_c * max(1, math.ceil(prog.k / max(1, sp * bk))) * sf_rows) * sf_sector_b
             raw_tf = node.mma_tflops(chw)
-            if apple_nax and is_mma_exec:
-                # Apple NAX matrix units under-saturate severely on <32x32 or <4-simdgroup tiles
-                # (measured: 16x16_sg1 MR runs ~4x slower than 32x32_sg4 and ~11x slower than 128x64_sg4).
-                nax_area_eff = min(1.0, float(bm * bn) / 1024.0)
-                nax_sg_eff = min(1.0, float(num_subgroups) / 4.0)
-                raw_tf *= max(0.15, nax_area_eff * nax_sg_eff)
             k_hi_c = fp_contract.k_hi
             k_lo_c = max(0, prog.k - k_hi_c)
             if k_hi_c > 0:
@@ -1656,8 +1650,7 @@ def _evaluate_candidate_plan(
                 t_dec = t_dec + (cu_waves * float(n_ksteps_sm) * float(cu.barrier_latency_cycles)) / (max(1.0, active_tgs_eff) * max(0.5, float(cu.clock_ghz)) * 1e3)
             gk, eff_macs = int(transducer.acc_guard_k), float(transducer.bulk_macs_per_hw_op if k_hi_c > 0 else transducer.macs_per_hw_op)
             if gk > 0 and gk < k_lo_c and eff_macs > 1.0:
-                nax_ext_pen = (1.0 / max(0.20, min(1.0, float(bm * bn) / 1024.0) * min(1.0, float(num_subgroups) / 4.0))) if apple_nax else 1.0
-                t_radix = nax_ext_pen * (prog.batch * (float(k_lo_c) / float(gk)) * (float(m_eff * n_eff) / eff_macs) * (4.0 * max(1.0, eff_macs - 1.0) + eff_macs)) / (alu_tf * occ_eff * wave_eff * 1e6)
+                t_radix = (prog.batch * (float(k_lo_c) / float(gk)) * (float(m_eff * n_eff) / eff_macs) * (4.0 * max(1.0, eff_macs - 1.0) + eff_macs)) / (alu_tf * occ_eff * wave_eff * 1e6)
             else: t_radix = 0.0
             conc_alu = bool(ms_q is not None and ms_q.concurrent_with_alu and not (fp_contract.uses_tg_decode and cu.explicit_smem_staging))
             t_comp = (max(t_mma, t_dec + t_radix) + (1.0 / max(1.0, active_tgs_eff)) * min(t_mma, t_dec + t_radix) if conc_alu else (t_mma + t_dec + t_radix)) + t_online_q + t_sync_us
