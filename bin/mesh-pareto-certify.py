@@ -40,6 +40,7 @@ import shutil
 import subprocess
 import sys
 import time
+from tempfile import TemporaryFile
 from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
@@ -2177,6 +2178,9 @@ def cmd_certify(args: argparse.Namespace) -> int:
                     n_trials=args.trials, seed_offset=_program_seed_offset(idx),
                 )
             entries.append(entry)
+            if getattr(args, "stream_progress", False):
+                event = {"domain": domain_hash, "index": idx, "total": len(specs), "entry": entry.to_dict()}
+                print("MESH_PROGRESS " + json.dumps(event), flush=True)
             if args.verbose:
                 tf = -entry.moments.mean[DEFAULT_AXES.index("neg_throughput_tf")]
                 bwu = -entry.moments.mean[DEFAULT_AXES.index("neg_bw_util")]
@@ -2293,6 +2297,28 @@ def _prepare_remote_branch(
         )
 
 
+def _checkpoint(path: Path, event: dict[str, Any]) -> None:
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"time_ns": time.time_ns(), **event}) + "\n")
+
+
+def _collect_target(cmd, target, progress, env=None):
+    # Drain stdout continuously. Stderr cannot fill a pipe while the host is compiling.
+    line = None
+    with TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as log:
+        with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=log, text=True) as child:
+            for data in child.stdout:
+                if data.startswith("MESH_PROGRESS "):
+                    _checkpoint(progress, {"phase": "program", **json.loads(data.split(" ", 1)[1])})
+                elif data.lstrip().startswith("{"):
+                    line = data
+        log.seek(0)
+        logs = log.read()
+    if child.returncode or line is None:
+        return target, None, f"certify on {target.host_id} exited {child.returncode} without a usable certificate: {logs[-800:]}"
+    return target, ParetoCertificate.from_json_line(line), logs
+
+
 def _run_target_cert(
     target: PoolTarget,
     *,
@@ -2305,12 +2331,15 @@ def _run_target_cert(
     n_fresh: int,
     rolling_seed: int,
     verbose: bool,
+    progress_dir: Path,
     extra_flags: Sequence[str] = (),
     checkout_stage: str = "",
 ) -> tuple[PoolTarget, ParetoCertificate | None, str]:
+    progress = progress_dir / f"{target.pool}-{target.host_id}.jsonl"
+    _checkpoint(progress, {"phase": "start", "host": target.host_id, "pool": target.pool, "revision": git_sha, "dirty": git_dirty, "trials": trials, "rolling_seed": rolling_seed})
     tp_str = ",".join(str(w) for w in target.tp_ladder)
     common_flags = [
-        "certify",
+        "certify", "--stream-progress",
         "--pool", target.pool,
         "--sku", target.node_sku,
         "--host-id", target.host_id,
@@ -2341,13 +2370,7 @@ def _run_target_cert(
         lf_local = local_stage / f"live_fabric_{target.pool}.json"
         loc_flags = list(common_flags) + (["--live-fabric-json", str(lf_local)] if lf_local.exists() else [])
         cmd = [target.python_bin, str(local_stage / "bin" / "mesh-pareto-certify.py"), *loc_flags]
-        res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
-        if res.returncode != 0:
-            return target, None, f"local certify failed ({res.returncode}): {res.stderr[-800:]}"
-        lines = [ln for ln in res.stdout.splitlines() if ln.strip().startswith("{")]
-        if not lines:
-            return target, None, f"local certify emitted no JSON: {res.stderr[-600:]}"
-        return target, ParetoCertificate.from_json_line(lines[-1]), res.stderr
+        return _collect_target(cmd, target, progress, env)
 
     remote_dir = f"{checkout_stage}/repo" if checkout_stage else f"~/{REMOTE_STAGE_REL}"
     try:
@@ -2369,16 +2392,7 @@ def _run_target_cert(
         if lf_local.exists():
             flag_str += f" --live-fabric-json {checkout_stage or remote_dir}/live_fabric_{target.pool}.json"
         remote_cmd = f"PYTHONDONTWRITEBYTECODE=1 PYTHONPATH={remote_dir}/compiler {target.python_bin} {remote_dir}/bin/mesh-pareto-certify.py {flag_str}"
-        res = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", target.ssh_host, remote_cmd],
-            capture_output=True, text=True, check=False,
-        )
-        if res.returncode != 0:
-            return target, None, f"remote certify failed on {target.ssh_host} ({res.returncode}): {res.stderr[-800:]}"
-        lines = [ln for ln in res.stdout.splitlines() if ln.strip().startswith("{")]
-        if not lines:
-            return target, None, f"remote certify on {target.ssh_host} emitted no JSON: {res.stderr[-600:]}"
-        return target, ParetoCertificate.from_json_line(lines[-1]), res.stderr
+        return _collect_target(["ssh", "-o", "BatchMode=yes", target.ssh_host, remote_cmd], target, progress)
     finally:
         if not checkout_stage:
             subprocess.run(
@@ -2472,6 +2486,9 @@ def cmd_dist_worker(args: argparse.Namespace) -> int:
 def cmd_fleet(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo).resolve()
     ledger_path = Path(args.ledger) if args.ledger else (repo_root / DEFAULT_LEDGER_REL)
+    progress_dir = ledger_path.parent / ".progress" / uuid4().hex
+    progress_dir.mkdir(parents=True)
+    print(f"Partial results in {progress_dir}", file=sys.stderr, flush=True)
     want_pools = {PoolKind(p.strip().lower()) for p in args.pools.split(",") if p.strip()}
     want_hosts = {h.strip() for h in (args.hosts or "").split(",") if h.strip()}
     targets = [t for t in FLEET_TARGETS if t.pool in want_pools and (not want_hosts or t.host_id in want_hosts)]
@@ -2554,50 +2571,20 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                 ]
                 for fut in as_completed(prep):
                     fut.result()
-        with ThreadPoolExecutor(max_workers=len(targets)) as pool_exec:
-            futs = {
-                pool_exec.submit(
-                    _run_target_cert,
-                    t,
-                    local_stage=local_stage,
-                    git_sha=git_sha,
-                    parent_sha=parent_sha,
-                    git_dirty=git_dirty,
-                    trials=args.trials,
-                    n_rolling=args.n_rolling,
-                    n_fresh=args.n_fresh,
-                    rolling_seed=args.rolling_seed,
-                    verbose=args.verbose,
-                    checkout_stage=checkout_stage,
-                ): t
-                for t in targets
-            }
-            for fut in as_completed(futs):
-                t, cert, logs = fut.result()
-                if args.verbose and logs:
-                    sys.stderr.write(logs)
-                if cert is None:
-                    failures.append(f"{t.pool}/{t.host_id}: {logs}")
-                    print(f"  [FAIL] {t.pool:5s} {t.host_id:15s} -> {logs}", file=sys.stderr)
-                else:
-                    certs.append(cert)
-                    s = cert.summary
-                    print(
-                        f"  [OK]   {cert.pool:5s} {cert.host_id:15s} sku={cert.node_sku:13s} "
-                        f"ok={s['ok_programs']}/{s['total_programs']} TP={s['max_realized_world_size']}/{s['available_cluster_ranks']} "
-                        f"peak={s['peak_tflops']:.2f}TF(>=20dB:{s.get('peak_tflops_snr20', 0):.1f}TF,{s['peak_pct_native_mma_roof']:.0f}%MMA) "
-                        f"medBWu={s['median_bw_util']:.3f} host={s['median_host_overhead_us']}us hull={len(cert.hull_program_ids)} dom={cert.domain_spec_hash[:12]}"
-                    )
         # Mandatory live multi-node / multi-GPU Point-3 distributed suite (packed_tree_allreduce + s_r=0 switch relay + ragged v-collectives)
         from mesh_pareto_dist import run_live_distributed_suite, run_live_metal_tp_suite
 
-        for p in sorted(pools_to_probe.keys()):
-            pool_certs = [c for c in certs if c.pool == p]
+        def finish_pool(p: PoolKind, pool_certs: list[ParetoCertificate]) -> list[ParetoCertificate]:
+            journal = progress_dir / f"{p}-distributed.jsonl"
+
+            def observe(entry):
+                _checkpoint(journal, {"phase": "distributed", "entry": entry.to_dict()})
+
             if not pool_certs:
-                continue
+                return pool_certs
             avail_r = pool_certs[0].available_cluster_ranks
             if avail_r < 2:
-                continue
+                return pool_certs
             sm_targets = sorted((t for t in pools_to_probe[p] if t.pool == PoolKind.SM120), key=lambda t: t.host_id)
             sm_t = sm_targets[0] if sm_targets else None
             anchor = min(pool_certs, key=lambda c: c.host_id)
@@ -2616,7 +2603,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                     [s for s in tp_specs if s.topology == TopologyKind.TP_LINEAR and s.world_size > 1],
                     fabric_data=live_fabric_by_pool.get(p, {}), local_stage=local_stage, trials=args.trials,
                     available_cluster_ranks=avail_r, resolve_codec=_resolve_codec_expr, standalone_gpu_us=baseline_gpu_us,
-                    remote_checkout=f"{checkout_stage}/repo" if checkout_stage else "",
+                    on_result=observe, remote_checkout=f"{checkout_stage}/repo" if checkout_stage else "",
                 )
             other_dist_entries = run_live_distributed_suite(
                 p,
@@ -2628,7 +2615,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                 sm120_python=sm_t.python_bin if sm_t is not None else "/home/user/vllm/.venv/bin/python",
                 sm120_hosts=tuple(t.ssh_host for t in sm_targets),
                 repo_root=repo_root,
-                remote_checkout=f"{checkout_stage}/repo" if checkout_stage else "",
+                on_result=observe, remote_checkout=f"{checkout_stage}/repo" if checkout_stage else "",
             )
             dist_entries = tp_entries + other_dist_entries
             for de in dist_entries:
@@ -2651,12 +2638,69 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                 entries = tuple(tp_by_id.get(e.program_id, e) for e in host_cert.entries) + tuple(other_dist_entries)
                 ok = [e for e in entries if e.status == "OK"]
                 frontier = _entry_frontier(ok) if ok else ()
-                certs[certs.index(host_cert)] = replace(
+                pool_certs[pool_certs.index(host_cert)] = replace(
                     host_cert, entries=entries, hull_program_ids=tuple(ok[i].program_id for i in frontier),
                     summary=_summarize_certificate(
                         entries, host_cert.available_cluster_ranks, live_fabric_summary=host_cert.summary,
                     ),
                 )
+            return pool_certs
+
+        pending = {p: len(group) for p, group in pools_to_probe.items()}
+        completed = {p: [] for p in pending}
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool_exec:
+            futs = {
+                pool_exec.submit(
+                    _run_target_cert,
+                    t,
+                    local_stage=local_stage,
+                    git_sha=git_sha,
+                    parent_sha=parent_sha,
+                    git_dirty=git_dirty,
+                    trials=args.trials,
+                    n_rolling=args.n_rolling,
+                    n_fresh=args.n_fresh,
+                    rolling_seed=args.rolling_seed,
+                    verbose=args.verbose,
+                    progress_dir=progress_dir,
+                    checkout_stage=checkout_stage,
+                ): t
+                for t in targets
+            }
+            suites = {}
+            for fut in as_completed(futs):
+                t = futs[fut]
+                try:
+                    _, cert, logs = fut.result()
+                except Exception as exc:
+                    cert, logs = None, str(exc)
+                _checkpoint(progress_dir / f"{t.pool}-{t.host_id}.jsonl",
+                            {"phase": "host", "error": logs if cert is None else None,
+                             "certificate": json.loads(cert.to_json_line()) if cert else None})
+                if args.verbose and logs:
+                    sys.stderr.write(logs)
+                if cert is None:
+                    failures.append(f"{t.pool}/{t.host_id}: {logs}")
+                    print(f"  [FAIL] {t.pool:5s} {t.host_id:15s} -> {logs}", file=sys.stderr)
+                else:
+                    completed[t.pool].append(cert)
+                    s = cert.summary
+                    print(
+                        f"  [OK]   {cert.pool:5s} {cert.host_id:15s} sku={cert.node_sku:13s} "
+                        f"ok={s['ok_programs']}/{s['total_programs']} TP={s['max_realized_world_size']}/{s['available_cluster_ranks']} "
+                        f"peak={s['peak_tflops']:.2f}TF(>=20dB:{s.get('peak_tflops_snr20', 0):.1f}TF,{s['peak_pct_native_mma_roof']:.0f}%MMA) "
+                        f"medBWu={s['median_bw_util']:.3f} host={s['median_host_overhead_us']}us hull={len(cert.hull_program_ids)} dom={cert.domain_spec_hash[:12]}"
+                    )
+                pending[t.pool] -= 1
+                if not pending[t.pool]:
+                    suites[pool_exec.submit(finish_pool, t.pool, completed[t.pool])] = t.pool
+            for future in as_completed(suites):
+                p = suites[future]
+                try:
+                    certs.extend(future.result())
+                except Exception as exc:
+                    failures.append(f"{p} distributed suite: {exc}")
+                    _checkpoint(progress_dir / f"{p}-distributed.jsonl", {"phase": "failure", "error": str(exc)})
     finally:
         if checkout_hosts:
             def remove_checkout(host: str) -> None:
@@ -2676,6 +2720,8 @@ def cmd_fleet(args: argparse.Namespace) -> int:
     certs.sort(key=lambda c: (c.pool, c.host_id))
     for cert in certs:
         append_certificate(ledger_path, cert)
+        _checkpoint(progress_dir / f"{cert.pool}-{cert.host_id}.jsonl",
+                    {"phase": "published", "sha256": hashlib.sha256(cert.to_json_line().encode()).hexdigest()})
     print(f"Appended {len(certs)} certificates to {ledger_path}")
     if failures:
         print(f"FAILED targets ({len(failures)}):", file=sys.stderr)
@@ -2689,6 +2735,9 @@ def cmd_ood_sweep(args: argparse.Namespace) -> int:
     """Fan out a wide unseen random-DAG sweep in parallel across the 14 idle cluster nodes."""
     repo_root = Path(args.repo).resolve()
     ledger_path = Path(args.ledger) if args.ledger else (repo_root / DEFAULT_LEDGER_REL)
+    progress_dir = ledger_path.parent / ".progress" / uuid4().hex
+    progress_dir.mkdir(parents=True)
+    print(f"Partial results in {progress_dir}", file=sys.stderr, flush=True)
     want_pools = [p.strip().lower() for p in args.ood_pools.split(",") if p.strip()]
     git_sha, parent_sha, git_dirty = _git_metadata(repo_root, args.git_rev)
     local_stage = Path.home() / f".cache/mesh/pareto-ood-stage-{os.getpid()}"
@@ -2736,12 +2785,19 @@ def cmd_ood_sweep(args: argparse.Namespace) -> int:
                         n_fresh=0,
                         rolling_seed=args.rolling_seed,
                         verbose=args.verbose,
+                        progress_dir=progress_dir,
                         extra_flags=ex_flags,
                     )
                 ] = (pname, tgt)
             for fut in as_completed(futs):
                 pname, tgt = futs[fut]
-                _t, cert, logs = fut.result()
+                try:
+                    _, cert, logs = fut.result()
+                except Exception as exc:
+                    cert, logs = None, str(exc)
+                _checkpoint(progress_dir / f"{tgt.pool}-{tgt.host_id}.jsonl",
+                            {"phase": "host", "error": logs if cert is None else None,
+                             "certificate": json.loads(cert.to_json_line()) if cert else None})
                 if args.verbose and logs:
                     sys.stderr.write(logs)
                 if cert is None:
@@ -2910,6 +2966,7 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--pool", type=PoolKind, required=True)
     pc.add_argument("--sku", required=True)
     pc.add_argument("--host-id", required=True)
+    pc.add_argument("--stream-progress", action="store_true", help=argparse.SUPPRESS)
     pc.add_argument("--hw-model", default="")
     pc.add_argument("--cluster-ranks", type=int, default=1)
     pc.add_argument("--tp-ladder", default="")

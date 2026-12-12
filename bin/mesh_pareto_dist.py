@@ -1611,14 +1611,15 @@ def _entry_from_dist_results(
             ])
         moments = KVectorMoments.from_samples(samples, DEFAULT_AXES)
     else:
-        moments = KVectorMoments.from_samples([[0.0] * len(DEFAULT_AXES)], DEFAULT_AXES)
+        zero = (0.0,) * len(DEFAULT_AXES)
+        moments = KVectorMoments(DEFAULT_AXES, zero, (zero,) * len(zero), 0)
 
     err_msg = error_override or "; ".join(str(r.get("error")) for r in ranks if r.get("error"))
     return ProgramCertEntry(
         program_id=program_id,
         is_reference=True,
         topology=f"dist_{mode}",
-        shape={"m": int(rows), "d_in": int(cols), "d_out": int(cols), "d_hidden": int(cols), "depth": num_stages},
+        shape=(int(rows), int(cols), int(cols), int(cols), num_stages),
         codecs=("bf16",),
         requested_world_size=int(world_size),
         realized_world_size=int(world_size) if ok else 0,
@@ -1744,6 +1745,7 @@ def _entry_from_tp_results(
 def run_live_metal_tp_suite(
     specs: Sequence[Any], *, fabric_data: Mapping[str, Any], local_stage: Path, trials: int,
     available_cluster_ranks: int, resolve_codec: Callable[[str], Any], standalone_gpu_us: float | None,
+    on_result: Callable[[ProgramCertEntry], None] | None = None,
     remote_checkout: str = "",
 ) -> list[ProgramCertEntry]:
     """Run the best solved placement for each feasible compute/relay capability mix."""
@@ -1819,6 +1821,8 @@ def run_live_metal_tp_suite(
             peak_bf16_tf=sum(a.mma_tflops(HwOperand.BF16) for a in arches), peak_bw_gbs=sum(a.total_dram_bw_gbs for a in arches),
             standalone_gpu_us=standalone_gpu_us,
         )
+        if on_result:
+            on_result(entry)
         measured.append((candidate, entry))
     comparisons = [
         {**asdict(candidate), "status": entry.status, "error": entry.error,
@@ -2020,10 +2024,17 @@ def run_live_distributed_suite(
     sm120_python: str = "/home/user/vllm/.venv/bin/python",
     sm120_hosts: Sequence[str] = (),
     repo_root: Path | None = None,
+    on_result: Callable[[ProgramCertEntry], None] | None = None,
     remote_checkout: str = "",
 ) -> list[ProgramCertEntry]:
     """Run mandatory live multi-node / multi-GPU Point-3 ridgeline anchors on real hardware."""
     entries: list[ProgramCertEntry] = []
+
+    def record(entry: ProgramCertEntry) -> None:
+        entries.append(entry)
+        if on_result:
+            on_result(entry)
+
     if pool == PoolKind.SM120:
         hosts_sm = tuple(sorted(set(sm120_hosts))) if sm120_hosts else (sm120_ssh_host,)
         nic_rails = list(live_fabric_data.get("nic_rails") or ())
@@ -2085,7 +2096,7 @@ def run_live_distributed_suite(
                     r0_d, r1_d = f0.result(), f1.result()
                 all_ranks = sorted(list(r0_d.get("ranks") or ()) + list(r1_d.get("ranks") or ()), key=lambda d: int(d.get("rank", 0)))
                 err_s = "; ".join(e for e in (str(r0_d.get("error") or ""), str(r1_d.get("error") or "")) if e)
-                entries.append(
+                record(
                     _entry_from_dist_results(
                         pid, mode, rows=rows, cols=cols, world_size=4,
                         available_cluster_ranks=available_cluster_ranks,
@@ -2126,7 +2137,7 @@ def run_live_distributed_suite(
                     except Exception:
                         pass
             if parsed is None:
-                entries.append(
+                record(
                     _entry_from_dist_results(
                         pid, mode, rows=rows, cols=cols, world_size=2,
                         available_cluster_ranks=available_cluster_ranks,
@@ -2136,7 +2147,7 @@ def run_live_distributed_suite(
                     )
                 )
             else:
-                entries.append(
+                record(
                     _entry_from_dist_results(
                         pid, mode, rows=rows, cols=cols, world_size=2,
                         available_cluster_ranks=available_cluster_ranks,
@@ -2157,7 +2168,7 @@ def run_live_distributed_suite(
             w_m6 = len(m6_nodes)
             ragged_m6 = (17, 23, 19, 29, 13, 31, 11, 27, 15, 21, 25, 9) if w_m6 == 12 else tuple(17 + (i % 5) * 4 for i in range(w_m6))
             p_m6_base = 29400 + (os.getpid() % 100) * 180
-            entries.append(
+            record(
                 _run_ssh_metal_tcp_collective(
                     f"ref_dist_packed_tree_relay_{w_m6}n", DistMode.PACKED_TREE_RELAY,
                     nodes=m6_nodes, rows=128, cols=2048,
@@ -2166,7 +2177,7 @@ def run_live_distributed_suite(
                     available_cluster_ranks=available_cluster_ranks,
                 )
             )
-            entries.append(
+            record(
                 _run_ssh_metal_tcp_collective(
                     "ref_dist_vcoll_allgatherv", DistMode.VCOLL_ALLGATHERV,
                     nodes=m6_nodes, rows=sum(ragged_m6), cols=2048,
@@ -2174,7 +2185,7 @@ def run_live_distributed_suite(
                     available_cluster_ranks=available_cluster_ranks,
                 )
             )
-            entries.append(
+            record(
                 _run_ssh_metal_tcp_collective(
                     "ref_dist_vcoll_reducescatterv", DistMode.VCOLL_REDUCESCATTERV,
                     nodes=m6_nodes, rows=sum(ragged_m6), cols=2048,
@@ -2187,7 +2198,7 @@ def run_live_distributed_suite(
             if len(rdma_clique) >= 2:
                 w_r = len(rdma_clique)
                 ragged_r = (47, 81) if w_r == 2 else tuple(37 + 6 * i for i in range(w_r))
-                entries.append(
+                record(
                     _run_ssh_metal_collective(
                         "ref_dist_rdma_vcoll_allgatherv", DistMode.VCOLL_ALLGATHERV,
                         clique=rdma_clique, rows=sum(ragged_r), cols=2048,
@@ -2199,7 +2210,7 @@ def run_live_distributed_suite(
 
     clique = _discover_live_rdma_clique(pool, live_fabric_data)
     if len(clique) < 2:
-        entries.append(
+        record(
             _entry_from_dist_results(
                 "ref_dist_vcoll_allgatherv", DistMode.VCOLL_ALLGATHERV, rows=128, cols=2048, world_size=2,
                 available_cluster_ranks=available_cluster_ranks, ranks=[], shard_rows=(47, 81), relay_ranks=(),
@@ -2217,7 +2228,7 @@ def run_live_distributed_suite(
         # 1) 3-node m5ult2 <-> m4-mini (s_r=0 switch relay!) <-> studio-2
         if all(h in by_hid for h in ("m5ult2", "m4-mini", "studio-2")):
             c3 = [by_hid["m5ult2"], by_hid["m4-mini"], by_hid["studio-2"]]
-            entries.append(
+            record(
                 _run_ssh_metal_collective(
                     "ref_dist_packed_tree_relay_3n", DistMode.PACKED_TREE_RELAY,
                     clique=c3, rows=128, cols=2048, shard_rows=(128, 0, 128), relay_ranks=(1,),
@@ -2228,7 +2239,7 @@ def run_live_distributed_suite(
         if len(clique) >= 3:
             relay_idx = [i for i, (_nid, hid, _sh) in enumerate(clique) if "mini" in hid.lower()] or [len(clique) - 1]
             sh_tree = tuple(0 if i in relay_idx else 128 for i in range(len(clique)))
-            entries.append(
+            record(
                 _run_ssh_metal_collective(
                     f"ref_dist_packed_tree_relay_{len(clique)}n", DistMode.PACKED_TREE_RELAY,
                     clique=clique, rows=128, cols=2048, shard_rows=sh_tree, relay_ranks=tuple(relay_idx),
@@ -2238,14 +2249,14 @@ def run_live_distributed_suite(
         # 3 & 4) Live ragged v-collectives across full TB5 clique (non-uniform, non-divisible!)
         w_tb5 = len(clique)
         ragged_tb5 = (59, 59, 59, 59, 20) if w_tb5 == 5 else tuple([59] * (w_tb5 - 1) + [20])
-        entries.append(
+        record(
             _run_ssh_metal_collective(
                 "ref_dist_vcoll_allgatherv", DistMode.VCOLL_ALLGATHERV,
                 clique=clique, rows=sum(ragged_tb5), cols=2048, shard_rows=ragged_tb5, relay_ranks=(),
                 trials=trials, available_cluster_ranks=available_cluster_ranks, remote_checkout=remote_checkout,
             )
         )
-        entries.append(
+        record(
             _run_ssh_metal_collective(
                 "ref_dist_vcoll_reducescatterv", DistMode.VCOLL_REDUCESCATTERV,
                 clique=clique, rows=sum(ragged_tb5), cols=2048, shard_rows=ragged_tb5, relay_ranks=(),
@@ -2255,14 +2266,14 @@ def run_live_distributed_suite(
     else:
         w_m = len(clique)
         ragged_m = (47, 81) if w_m == 2 else tuple([37 + 6 * i for i in range(w_m)])
-        entries.append(
+        record(
             _run_ssh_metal_collective(
                 "ref_dist_vcoll_allgatherv", DistMode.VCOLL_ALLGATHERV,
                 clique=clique, rows=sum(ragged_m), cols=2048, shard_rows=ragged_m, relay_ranks=(),
                 trials=trials, available_cluster_ranks=available_cluster_ranks,
             )
         )
-        entries.append(
+        record(
             _run_ssh_metal_collective(
                 "ref_dist_vcoll_reducescatterv", DistMode.VCOLL_REDUCESCATTERV,
                 clique=clique, rows=sum(ragged_m), cols=2048, shard_rows=ragged_m, relay_ranks=(),
@@ -2270,7 +2281,7 @@ def run_live_distributed_suite(
             )
         )
         if w_m >= 3:
-            entries.append(
+            record(
                 _run_ssh_metal_collective(
                     f"ref_dist_packed_tree_relay_{w_m}n", DistMode.PACKED_TREE_RELAY,
                     clique=clique, rows=128, cols=2048, shard_rows=tuple(0 if i == w_m - 1 else 128 for i in range(w_m)),
