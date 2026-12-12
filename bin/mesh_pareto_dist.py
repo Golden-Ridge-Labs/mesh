@@ -351,6 +351,7 @@ def run_metal_dist_worker(
         for st_i, st in enumerate(cexec.stages):
             st_elems = max(1, int(st.shard_bytes) // elem_b)
             cr = session.register_crossing(
+                owner_op_id=str(mode),
                 op_id=f"{mode}__s{st_i}_{st.role}",
                 stage_plan=st,
                 fused_producer_op_id=None,
@@ -1236,6 +1237,7 @@ def run_metal_tcp_dist_worker(
     import mesh_compiler.abi_schema as abi
     import mesh_compiler.algebra as alg
     import mesh_compiler.numerics_ir as nir
+    from mesh_compiler.contract_ir import mg_dtype_nbytes
     from mesh_compiler.eager_guard import allow_compiler_frontend
     from mesh_compiler.graph_lowering_dp import compile_to_solved_tile_graph
     from mesh_compiler.hardware_model import resolve_node_arch_from_model
@@ -1252,16 +1254,16 @@ def run_metal_tcp_dist_worker(
     hw_model = subprocess.run(["sysctl", "-n", "hw.model"], capture_output=True, text=True, check=False).stdout.strip()
     node = resolve_node_arch_from_model(hw_model)
     tot_r = sum(sh_rows) if mode != DistMode.PACKED_TREE_RELAY else int(rows)
-    row_b = int(cols) * 2
+    row_b = int(cols) * mg_dtype_nbytes(abi.MG_DTYPE_BF16)
     max_fold_rows = tot_r if mode == DistMode.PACKED_TREE_RELAY else max(sh_rows)
 
     def _compile_gpu_add(n_rows: int) -> CompiledMetalSolvedGraph:
         dt = abi.MG_DTYPE_BF16
         sh = (int(n_rows), int(cols))
-        nb = int(n_rows) * int(cols) * 2
+        nb = int(n_rows) * row_b
         g = nir.MeshIRGraph(
             values={"a": nir.IRValue("a", sh, dt, nb), "b": nir.IRValue("b", sh, dt, nb), "c": nir.IRValue("c", sh, dt, nb)},
-            nodes=[nir.IRNode(kind=nir.MG_OP_ELEMENTWISE, mg_dtype=dt, inputs=["a", "b"], outputs=["c"], u=[int(n_rows) * int(cols), nir.MG_EW_ADD, 0, 0, 0, 0, 0, 0], attrs={"node_id": "fold_add"}, op=alg.PointwiseOp(expr=alg.scalar_expr_from_op(alg.PointwiseKind.ADD)))],
+            nodes=[nir.IRNode(kind=abi.MG_OP_ELEMENTWISE, mg_dtype=dt, inputs=["a", "b"], outputs=["c"], u=[int(n_rows) * int(cols), abi.MG_EW_ADD, 0, 0, 0, 0, 0, 0], attrs={"node_id": "fold_add"}, op=alg.PointwiseOp(expr=alg.scalar_expr_from_op(alg.PointwiseKind.ADD)))],
         )
         sg = compile_to_solved_tile_graph(g, node, input_names=["a", "b"], output_names=["c"])
         return CompiledMetalSolvedGraph(sg, node_arch=node, input_names=["a", "b"], output_names=["c"])
