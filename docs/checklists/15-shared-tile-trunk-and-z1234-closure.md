@@ -33,7 +33,7 @@
 - [ ] **T4 (Independent `gpt-6.3-astra` Review #11 & `[X]` Sign-Offs):**
   - Fresh read-only independent `gpt-6.3-astra` review (`author != reviewer`) reproducing the Review #10 counterexamples, SM120 carry-window MMA count, multi-op coupling frontier, `ScheduledTileProgram` single-source accounting, and live M5 Ultra silicon results, promoting `T1`–`T3` and Checklist 13 `Z1`–`Z4` to `[X]`.
 
-- [ ] **T6 (Independent Review #11, session `01a26c2d` on `03746077d`)** Unify mixed SM120 staging (B1), admit cancelling K runs (B2), preserve compact N supports (B3) and size row activation against register residency (B4).
+- [\] **T6 (Independent Review #11, session `01a26c2d` on `03746077d`)** Unify mixed SM120 staging (B1), admit cancelling K runs (B2), preserve compact N supports (B3) and size row activation against register residency (B4).
 
 ## Local implementation evidence, 2026-12-12
 
@@ -138,3 +138,28 @@ Local commands used the vLLM virtual environment and `PYTHONPATH=compiler:bin:/t
 - `python /tmp/t2b_checks.py`, `python /tmp/t2b_couple.py`, `python /tmp/t5struct.py`, `python /tmp/s3proof.py C` and the same alpha-renaming run for D, E and A.
 - `python /tmp/t5parity.py`, `python /tmp/t5large.py`, `python /tmp/t5v2.py`, `bash /tmp/t5repeat.sh`, `python /tmp/t5final.py ht dead flat ref_dead50k_out5_auto54 ref_dead50n_out5_auto54 ref_neardead50k_out5_auto54`, `python /tmp/t5replay.py flat ht dead`.
 - `python -m py_compile` and `ruff check --select F821,F811` on the 13 changed Python files, `git diff --check` and an added-line scan for forbidden patterns passed. T3 fleet certification and T4 independent review remain open.
+
+## T6 verification on M5 Max, 2026-12-12
+
+Implementation `4ae7c5b8c5bb963ca95d2be0e83c50ce8aa16f64`. All four failures were reproduced on `03746077d` before editing. Independent review of T6 is pending.
+
+- **B1.** At M64 N128 K192 the original schedule counted 2,097,152 MACs and zero SRAM bytes. For `sm120_tc_bf16_64x128x128_s2_sg4_sk1`, the CUDA source advances BF16 by 64 and NVFP4 by 128. The shared schedule counts 524,288 + 1,048,576 = 1,572,864 MACs. The plan, launch and certificate report 49,152 bytes, with zero discrepancy. Both stratum orders and single BF16 and NVFP4 also agreed at BK64 and BK128. These are source and launch checks without an SM120 device.
+- **B2.** For the signed three-block all-ones example at 0.02 RMSE, the minimum rate fell from 2.0833333333 to 0.75 bpe. Negative prefix/suffix covariance in the signal Gram admits all aligned middle codecs between the two zero runs. Joint certification selected `zero(64) + int2_bk64(64) + zero(64)` at 0.010451313318681772 RMSE, one product and 524,288 MACs.
+- **B3.** The two-INT8-row chain originally raised `NoFeasiblePlanError`. The first op's 1,024 zero rows and 1,024 rows costing 7e-5 total omission MSE now yield 1,026 interfaces including dense, 3,072 at zero omission error and every smaller count through 2,048. Under the 7.1 bpe and 0.01 RMSE caps with 0.007 second-op RMSE, the solver selected 3,072 then 4,096 rows at 7.0068359375 bpe and 0.008855385077520551 certified graph RMSE including rounding. For capped multi-op ties on time and work, lower certified RMSE precedes lower storage.
+- **B4.** At K4096 the original 8,192-byte case retained 32 values per lane with zero resident groups. With 262,144 bytes the new layout uses four SIMD groups, 32 retained values, 104 words per lane and four resident groups. With 8,192 bytes it streams twice using four SIMD groups and 14 words rounded to 16, giving one resident group. With 4,096 bytes it streams with two SIMD groups. All three compiled to Metal. Residency is modeled. The standard layout emitted identical AIR to the prior encoder. Its INT8 row median was 47.608 µs for 51 batches of 32 replays. Nine batches of eight measured 47.323 and 48.917 µs in isolated repeats and 55.250–74.250 µs in earlier runs.
+
+### Calibration
+
+The M2048 N4096 K4096 runs used the B2 change during development. The elapsed column covers entry into moment measurement through frontier return. The MPS column samples current allocated bytes every millisecond. All three passed dyadic refinement.
+
+| Input | Reported calibration s | Elapsed s | Peak MiB | dB |
+|---|---:|---:|---:|---:|
+| auto54_flat | 57.3913 | 62.4928 | 17.5322 | 55.5139 |
+| auto54_ht | 59.7063 | 61.6055 | 15.8291 | 55.5555 |
+| dead50k | 61.0621 | 63.6273 | 17.5322 | 54.6028 |
+
+### Regression record
+
+Review #10 reproduced 10/10 telemetry errors, unresolved K64 cancellation with zero certified points, 29 radix witnesses covering 90 pairs across 4,547 configurations, INT8 row versus capped INT4 BK128 and the two-op INT8 BK128 then INT8 row choice. The window of five issued 29,360,128 versus 4,194,304 MACs (7×). The 4×2 warp grid replicated 512 rows in both solver and JIT. All 26 BufferRole offsets were disjoint. Alpha-renaming preserved 15/15 observations each for C, D, E and A. Both Metal hashes and dyadic results matched the prior record for all 12 requested standalone cases plus the INT8 + INT8 residual. Running the 8 KiB activation layout on the real M5 Max also matched both standard INT8 row hashes at 44.68584 dB.
+
+Used the vLLM environment with `PYTHONPATH=compiler:bin:/tmp` and `python -Bu` on external drivers `/tmp/t6sm.py`, `/tmp/t6modes.py`, `/tmp/t6cases.py`, `/tmp/t6rows.py`, `/tmp/t6air.py`, `/tmp/t5bfinaltime.py flat ht dead`, `/tmp/t6final.py int8_row`, `/tmp/t6warm.py int8_row`, `/tmp/t6stream.py int8_row`, `/tmp/t2b_checks.py`, `/tmp/t2b_couple.py`, `/tmp/t5struct.py`, `/tmp/t5parity.py` and `/tmp/t6alpha.py` for C, D, E and A. Ran `diff -u /tmp/t5bparity /tmp/t6parity2`, `python -m py_compile compiler/mesh_compiler/*.py bin/*.py`, `ruff check --no-cache --select F821,F811 compiler/mesh_compiler bin/*.py`, `git diff --check` and an added-Python-line scan for forbidden patterns. All passed. No fleet or ledger write was performed.
