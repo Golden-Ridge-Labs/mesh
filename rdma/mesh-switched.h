@@ -50,6 +50,7 @@ struct mesh_switch_cable {
   _Atomic float rate,page;
   _Atomic uint32_t transport_flags,lane_wr_depth;
   _Atomic float hop_alpha_us,post_alpha_us;
+  _Atomic uint64_t nominal_bps;
 };
 _Static_assert(sizeof(struct mesh_switch_cable)==64,"mesh_switch_cable");
 struct mesh_switch_bp { _Atomic uint64_t at_ns; _Atomic uint32_t wait_ns; uint32_t pad; };
@@ -168,7 +169,7 @@ static inline uint32_t mesh_switch_index(const struct mesh_switch_view *v,uint32
   return UINT32_MAX;
 }
 
-static inline struct mesh_switch_link *mesh_switch_link_of(struct mesh_switch_view *v,uint32_t from,uint32_t to){
+static inline const struct mesh_switch_link *mesh_switch_link_of(const struct mesh_switch_view *v,uint32_t from,uint32_t to){
   for(uint32_t l=0;l<v->links;l++)if(v->link[l].from==from && v->link[l].to==to)return v->link+l;
   return NULL;
 }
@@ -242,27 +243,27 @@ static inline void mesh_switch_ports_read(struct mesh_switch *sw,uint64_t *line)
   for(uint32_t p=0;p<MESH_PORTS;p++)line[p]=atomic_load_explicit(&sw->port[p],memory_order_acquire);
 }
 
+/* Declared bytes/ns. Unknown links retain unit capacity per cable. Completion statistics are telemetry only. */
+static inline double mesh_switch_link_rate(const struct mesh_switch_link *k){
+  return k->rate>0?k->rate:(double)k->cables;
+}
+
+static inline double mesh_switch_cable_rate(const struct mesh_switch_cable *x,const struct mesh_switch_link *k){
+  const uint64_t bps=atomic_load_explicit(&x->nominal_bps,memory_order_relaxed);
+  if(bps)return (double)bps/8e9;
+  return k && k->cables?mesh_switch_link_rate(k)/k->cables:1.0;
+}
+
 struct mesh_switch_terms { double backlog,rate,own; };
 static inline void mesh_switch_terms_read(struct mesh_switch *sw,const struct mesh_switch_view *v,const uint64_t *line,struct mesh_switch_terms *t){
-  double alone[MESH_PORTS];
   for(uint32_t p=0;p<MESH_PORTS;p++){
-    if(mesh_port_state(line[p])!=CHILD_SERVING){t[p]=(struct mesh_switch_terms){INFINITY,1.0,INFINITY};alone[p]=INFINITY;continue;}
+    if(mesh_port_state(line[p])!=CHILD_SERVING){t[p]=(struct mesh_switch_terms){INFINITY,1.0,INFINITY};continue;}
     const struct mesh_switch_cable *x=sw->cable+p;
-    const struct mesh_switch_link *k=mesh_switch_link_of((struct mesh_switch_view *)v,v->self,mesh_port_peer(line[p]));
-    const double nominal=k && k->rate>0?k->rate/k->cables:0,latency=k?k->latency:6000.0,measured=atomic_load_explicit(&x->rate,memory_order_relaxed);
-    const double rate=measured>0?measured:nominal>0?nominal:1.0;
-    const double page=atomic_load_explicit(&x->page,memory_order_relaxed);
+    const struct mesh_switch_link *k=mesh_switch_link_of(v,v->self,mesh_port_peer(line[p]));
+    const double rate=mesh_switch_cable_rate(x,k);
     t[p].rate=rate;
     t[p].backlog=(double)atomic_load_explicit(&x->queued,memory_order_relaxed)/rate;
-    alone[p]=page>0?page:INFINITY;
-    t[p].own=measured>0?(double)MESH_PAGE_BYTES/measured:(double)MESH_PAGE_BYTES/rate+latency;
-  }
-  for(uint32_t p=0;p<MESH_PORTS;p++){
-    if(mesh_port_state(line[p])!=CHILD_SERVING)continue;
-    double least=INFINITY;
-    for(uint32_t q=0;q<MESH_PORTS;q++)
-      if(mesh_port_state(line[q])==CHILD_SERVING && mesh_port_peer(line[q])==mesh_port_peer(line[p]) && alone[q]<least)least=alone[q];
-    if(least<INFINITY)t[p].own=least;
+    t[p].own=(double)MESH_PAGE_BYTES/rate+(k?k->latency:0.0);
   }
 }
 
@@ -299,11 +300,9 @@ static inline uint32_t mesh_switch_bp_pack(struct mesh_switch *sw,const struct m
     const uint32_t nb=mesh_switch_index(v,peer);
     if(nb>=n)continue;
     const struct mesh_switch_cable *x=sw->cable+p;
-    const struct mesh_switch_link *k=mesh_switch_link_of((struct mesh_switch_view *)v,v->self,peer);
-    const double nominal=k && k->rate>0?k->rate/k->cables:0.0,measured=atomic_load_explicit(&x->rate,memory_order_relaxed);
-    const double rate=measured>0?measured:nominal>0?nominal:8.5;
+    const struct mesh_switch_link *k=mesh_switch_link_of(v,v->self,peer);
     qsum[nb]+=atomic_load_explicit(&x->queued,memory_order_relaxed);
-    rsum[nb]+=rate;
+    rsum[nb]+=mesh_switch_cable_rate(x,k);
     has[nb]=1;
   }
   uint32_t cnt=0,max_w=0;
@@ -363,7 +362,7 @@ static inline void mesh_switch_togo_refresh(struct mesh_switch *sw,const struct 
     const struct mesh_switch_link *x=v->link+l;
     const uint32_t a=x->ends&255,b=x->ends>>8&255;
     if(a>=n || b>=n || a==self || b==self)continue;
-    const double rate=x->rate>0?x->rate:8.5;
+    const double rate=mesh_switch_link_rate(x);
     const double wait=mesh_switch_bp_wait(sw,a,b,now_ns);
     const double cost=wait+(double)(8u*MESH_PAGE_BYTES)/rate+x->latency;
     if(cost<d[a][b]){d[a][b]=(float)cost;h[a][b]=1u;}
@@ -470,7 +469,7 @@ static inline void mesh_switch_route_split(struct mesh_switch *sw,const struct m
   if(unit_bytes<=2u*MESH_PAGE_BYTES){
     uint32_t used=0;
     for(uint32_t i=0;i<nd;i++){
-      if(mesh_switch_link_of((struct mesh_switch_view *)v,v->self,dsts[i])){
+      if(mesh_switch_link_of(v,v->self,dsts[i])){
         const uint32_t tp=mesh_switch_route_dest(v,togo,line,t,dsts[i],origin,from);
         out_ports[i]=tp;
         if(tp<MESH_PORTS)used|=1u<<tp;
@@ -481,9 +480,9 @@ static inline void mesh_switch_route_split(struct mesh_switch *sw,const struct m
       uint32_t best_p=UINT32_MAX;double best_c=INFINITY;
       for(uint32_t m=used;m;m&=m-1){
         const uint32_t p=(uint32_t)__builtin_ctz(m);
-        const struct mesh_switch_link *lk=mesh_switch_link_of((struct mesh_switch_view *)v,mesh_port_peer(line[p]),dsts[i]);
+        const struct mesh_switch_link *lk=mesh_switch_link_of(v,mesh_port_peer(line[p]),dsts[i]);
         if(!lk)continue;
-        const double c=t[p].backlog+t[p].own+lk->latency;
+        const double c=t[p].backlog+t[p].own+(double)unit_bytes/mesh_switch_link_rate(lk)+lk->latency;
         if(c<best_c){best_c=c;best_p=p;}
       }
       const uint32_t tp=best_p<MESH_PORTS?best_p:mesh_switch_route_dest(v,togo,line,t,dsts[i],origin,from);
@@ -545,9 +544,9 @@ static inline void mesh_switch_route_split(struct mesh_switch *sw,const struct m
     const struct mesh_switch_link *x=v->link+l;
     const uint32_t a=x->ends&255,b=x->ends>>8&255;
     if(a>=n || b>=n || a==self || b==self || (avoid_mid>>a&1))continue;
-    const double R=x->rate>0?x->rate:8.5;
+    const double R=mesh_switch_link_rate(x);
     const double W=mesh_switch_bp_wait(sw,a,b,now_ns);
-    const double L=x->latency>0?x->latency:1500.0;
+    const double L=(double)MESH_PAGE_BYTES/R+x->latency;
     const double tx=(double)unit_bytes/R;
     const double cost=tx*(1.0+W/12000.0)+0.15*L;
     if((float)cost<sp[a][b]){sp[a][b]=(float)cost;nh[a][b]=(uint8_t)b;}

@@ -2602,6 +2602,7 @@ static int lanes_open(struct link *l,uint32_t node,uint64_t bandwidth){
   atomic_store_explicit(&ap->relay_cons,0u,memory_order_relaxed);
   atomic_store_explicit(&ap->relay_prod,0u,memory_order_relaxed);
   mesh_switch_port_drop(M,sw,l->index,l->index);
+  atomic_store_explicit(&sw->cable[l->index].nominal_bps,bandwidth,memory_order_relaxed);
   return mesh_port_move(sw,l->index,1u<<CHILD_LANES_MADE,CHILD_SERVING,node,l->plan);
 }
 /* design/transport.md section 14: a connected link served: its lane records opened and its line raised to serving
@@ -2683,13 +2684,11 @@ static void switch_make(void){
 }
 /* the view as the records stand: every record's node, and each node pair the records join (each end's entries toward
    the other, the fewer of the two), its cables and their bandwidth summed (bytes a ns; 0 where neither end's record
-   reports one), at the hop latency the fabric's fits measure (6 us): each link's nominal terms, its cost until its
-   sender's measures of it are heard (mesh-switched.h struct mesh_switch_cable, struct mesh_switch_line); every node of
-   it an entry of the node table (the key its links' lines are kept under: struct mesh_switch_view `slot`), live (the
+   reports one). The records declare no fixed hop latency. Each node has an entry in the node table
+   (the key its links' lines are kept under: struct mesh_switch_view `slot`), live (the
    bandwidth of this node's own cables toward it), every other entry not.  Made by the event loop each time it
    publishes the map, after the publish (mesh-records.c map_make): the map's one writer, so it reads the published
    copy and the ports as they stand, with nothing read again, and a map's change is drawable at once */
-#define SWITCH_LATENCY_NS 6000.0
 void switch_view(void){
   const struct mesh_map_copy *map=mesh_map_published(M);
   const uint64_t count=mesh_map_nodes(map);
@@ -2707,7 +2706,7 @@ void switch_view(void){
     for(uint32_t e=0;e<r[b].reached && e<MESH_STREAMS;e++)if(r[b].reach[e].node==r[a].node)ba++;
     const uint32_t cables=ab<ba?ab:ba;
     if(!cables)continue;
-    links[k++]=(struct mesh_switch_fabric_link){r[a].node,r[b].node,cables,(double)bandwidth/8e9*cables/ab,SWITCH_LATENCY_NS};
+    links[k++]=(struct mesh_switch_fabric_link){r[a].node,r[b].node,cables,(double)bandwidth/8e9*cables/ab,0.0};
   }
   mesh_switch_view_set(mesh_switch_of(M),M->node,nodes,slots,n,links,k);
   uint64_t live=0;
