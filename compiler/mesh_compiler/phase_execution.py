@@ -15,6 +15,8 @@ from .solved_graph_executor import allow_frontend
 def _has_imaginary(t: torch.Tensor) -> bool:
     if not t.is_complex():
         return False
+    if t.device.type == "cpu":
+        return bool(torch.count_nonzero(t.imag))
     z = t.resolve_conj().contiguous()
     if z.device.type not in {"cpu", "cuda"}:
         z = z.cpu()
@@ -34,17 +36,6 @@ def _has_imaginary(t: torch.Tensor) -> bool:
     return bool(result)
 
 
-def _encode(t: torch.Tensor, channels: int) -> torch.Tensor:
-    real = t.real if t.is_complex() else t
-    if channels == 1:
-        return real.float().contiguous()
-    coords = torch.zeros((*t.shape, channels), dtype=torch.float32, device=t.device)
-    coords[..., 0].copy_(real)
-    if t.is_complex():
-        coords[..., channels // 2].copy_(t.imag)
-    return coords.flatten(-2)
-
-
 class PhaseExecution:
     def __init__(self, plan: SolvedTileGraph, params: Mapping[str, torch.Tensor],
                  make_executor: Callable[..., Any]) -> None:
@@ -53,18 +44,20 @@ class PhaseExecution:
         self.alternate = None
         assert plan.source_graph is not None
         self.values = plan.source_graph.values
+        self.dense = plan.phase_port
+        self.scalar = plan.scalar_specialization.phase_port
         with allow_frontend("phase_parameter_storage"):
             self.keys = {_resolve_sd_key(w, params, None) for w in plan.weight_edges if self.values[w].phase_dtype}
-            self.fixed_dense = any(bool(torch.count_nonzero(params[k].imag)) for k in self.keys if params[k].is_complex())
-            self.params = {k: (_encode(v.detach(), plan.phase_channels if self.fixed_dense else 1).clone()
-                               if k in self.keys else v) for k, v in params.items()}
-        self.channels = plan.phase_channels if self.fixed_dense else 1
+            self.fixed_dense = any(_has_imaginary(params[k]) for k in self.keys)
+            port = self.dense if self.fixed_dense else self.scalar
+            self.channels = port.channels
+            self.params = {k: port.encode(v.detach()).clone() if k in self.keys else v for k,v in params.items()}
 
     def physical(self, channels: int) -> tuple[SolvedTileGraph, dict[str, torch.Tensor]]:
-        graph = self.plan.scalar_specialization if channels == 1 else replace(self.plan, scalar_specialization=None)
+        graph = self.plan.scalar_specialization if channels == self.scalar.channels else replace(self.plan, scalar_specialization=None)
         assert graph is not None
         with allow_frontend("phase_weight_coordinates"):
-            params = self.params if channels == self.channels else {k: (_encode(v, channels) if k in self.keys else v) for k, v in self.params.items()}
+            params = self.params if channels == self.channels else {k: (graph.phase_port.encode(v) if k in self.keys else v) for k, v in self.params.items()}
         return graph, params
 
     def prepare(self, inputs: tuple[torch.Tensor, ...]) -> tuple[Any, tuple[torch.Tensor, ...], int]:
@@ -74,8 +67,9 @@ class PhaseExecution:
                 if tuple(t.shape) != v.shape:
                     raise ValueError(f"Expected logical shape {v.shape} for {v.name}, got {tuple(t.shape)}")
             dynamic = not self.fixed_dense and any(_has_imaginary(t) for v, t in ports if v.phase_dtype)
-            channels = self.plan.phase_channels if dynamic else self.channels
-            encoded = tuple(_encode(t, channels) if v.phase_dtype else t for v, t in ports)
+            port = self.dense if dynamic or self.fixed_dense else self.scalar
+            channels = port.channels
+            encoded = tuple(port.encode(t) if v.phase_dtype else t for v, t in ports)
         if dynamic and self.alternate is None:
             graph, params = self.physical(channels)
             self.alternate = self.make_executor(graph, params)
@@ -88,15 +82,8 @@ class PhaseExecution:
             for name, t in zip(self.plan.output_edges, outputs, strict=True):
                 value = self.values[name]
                 if value.phase_dtype:
-                    dtype = value.phase_dtype
-                    out = torch.empty(value.shape, dtype=dtype, device=t.device)
-                    coords = t.reshape(*value.shape, channels)
-                    out.real.copy_(coords[..., 0])
-                    if channels == 1:
-                        out.imag.zero_()
-                    else:
-                        out.imag.copy_(coords[..., channels // 2])
-                    t = out
+                    port = self.scalar if channels == self.scalar.channels else self.dense
+                    t = port.decode(t, value)
                 decoded.append(t)
         return tuple(decoded) if isinstance(result, tuple) else decoded[0]
 

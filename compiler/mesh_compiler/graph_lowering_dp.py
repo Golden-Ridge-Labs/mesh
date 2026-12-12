@@ -66,6 +66,7 @@ from .hardware_model import (
     derive_codec_bw, estimate_wire_transfer_us, extract_fabric_link_envelope, isa_engine_id,
 )
 from .topology import DirectedLink
+from .phase_codec import DENSE_GRAPH_COORDINATE, PhasePort
 from .codec_micro_ir import CodecTransducerSpec, lift_domain_to_codec_expr, lower_codec_to_transducer
 from .contract_ir import EpilogueSpec, MixedTensorDomain, StreamingSoftmaxContract, TensorAtom, TensorContract, row_major_strides
 from .numerics_ir import (
@@ -3040,7 +3041,7 @@ class SolvedTileGraph:
     fabric: Any = field(default=None, repr=False)
     participants: tuple[Any, ...] = field(default=(), repr=False)
 
-    phase_channels: int = 1
+    phase_port: PhasePort | None = None
     scalar_specialization: SolvedTileGraph | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None: require_solver_ledger(self.solver_ledger, context="SolvedTileGraph")
@@ -5122,12 +5123,14 @@ def _basis_str(st: PhysicalEdgeRepr) -> str:
 
 
 def _phase_graph(
-    graph: MeshIRGraph, node: NodeArch, codecs: Mapping[str, CodecExpr], channels: int, phase_bits: int,
+    graph: MeshIRGraph, node: NodeArch, codecs: Mapping[str, CodecExpr], port: PhasePort, phase_bits: int,
     constraints: dict[str, Sequence[CodecExpr]],
 ) -> tuple[MeshIRGraph, dict[str, CodecExpr]]:
     """Materialize coefficient strides before the DP prices edges and tiles."""
     from .codec_algebra import _integer_crt_candidates
     from .ozaki_cyclotomic import select_ozaki_moduli
+
+    channels = port.channels
 
     def physical(code: CodecExpr) -> OzakiCrtCode:
         if not isinstance(code, OzakiCrtCode):
@@ -5143,10 +5146,7 @@ def _phase_graph(
     for name, v in graph.values.items():
         if v.phase_dtype is None:
             continue
-        shape = (*v.shape[:-1], v.shape[-1] * channels)
-        values[name] = dc_replace(v, shape=shape, nbytes=4 * math.prod(shape), mg_dtype=MG_DTYPE_F32,
-                                  source_dtype=None, mixed_domain=None, codec_expr=ATOM_FP32,
-                                  codec_descriptor=lower_expr_to_descriptor(ATOM_FP32))
+        values[name] = port.physical(v)
     for nd in graph.nodes:
         if nd.attrs.is_graph_output or not any(graph.values[e].phase_dtype for e in (*nd.inputs, *nd.outputs) if e):
             nodes.append(nd)
@@ -5174,7 +5174,7 @@ def _phase_graph(
             op = dc_replace(op, broadcast_mod=op.broadcast_mod * channels)
         else:
             raise NotImplementedError(f"Missing phase propagation rule for {nd.op}")
-        nodes.append(dc_replace(nd, mg_dtype=MG_DTYPE_F32, attrs=attrs, u=u, op=op))
+        nodes.append(dc_replace(nd, mg_dtype=port.coordinate.mg_dtype, attrs=attrs, u=u, op=op))
     return graph.derive(values=values, nodes=nodes, pass_name="phase_coordinates"), bindings
 
 
@@ -5234,9 +5234,10 @@ def _solve_specializations(ir_graph, node, weight_codecs, options):
 
     def solve(channels: int) -> SolvedTileGraph:
         constraints = dict(edge_codec_constraints or {})
-        physical, bindings = _phase_graph(ir_graph, node, codes, channels, degree.bit_length(), constraints)
+        port = PhasePort(DENSE_GRAPH_COORDINATE, channels)
+        physical, bindings = _phase_graph(ir_graph, node, codes, port, degree.bit_length(), constraints)
         plan = _compile_physical_graph(physical, node, weight_codecs=bindings, **{**options, "edge_codec_constraints": constraints})
-        return dc_replace(plan, source_graph=ir_graph, phase_channels=channels)
+        return dc_replace(plan, source_graph=ir_graph, phase_port=port)
 
     return dc_replace(solve(degree), scalar_specialization=solve(1))
 

@@ -19,13 +19,14 @@ from .page_table_ir import BufferLifetime, ProgramPageTableEntry, pack_cooperati
 
 
 def binary_source():
-    return Path(__file__).with_name("csrc") / "binary_tiles.h"
+    root = Path(__file__).with_name("csrc")
+    return (root/"binary_tiles.h").read_bytes().replace(b'#include "tile_codec.h"', (root/"tile_codec.h").read_bytes())
 
 
 @cache
 def _kernel():
     src = Path(__file__).with_name("csrc") / "pareto.cpp"
-    digest = hashlib.sha256(src.read_bytes() + src.with_suffix(".hpp").read_bytes() + binary_source().read_bytes()).hexdigest()
+    digest = hashlib.sha256(src.read_bytes() + src.with_suffix(".hpp").read_bytes() + binary_source()).hexdigest()
     root = Path.home() / ".cache" / "mesh" / platform.system() / platform.machine()
     root.mkdir(parents=True, exist_ok=True)
     lib = root / f"pareto-{digest}.so"

@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from .binary_tiles import BinaryFormat, BinaryProduct, BinaryTable, PhaseBlock, unpack_binary, unpack_phases
+from .binary_tiles import BinaryProduct, BinaryTable, PageProgram
+from .tile_codec import BinaryFormat, PhaseBlock, PhaseRadix, TileHeader, unpack_binary, unpack_phases
 from .artifact_cache import ArtifactCache, ArtifactCacheStats, ArtifactKey
 from .bridge import MeshTransportClient, probe_live_mesh0_stat
 from .codec_algebra import (
@@ -68,7 +69,7 @@ install_eager_pytorch_guard()
 install_numpy_tensor_guard()
 
 __all__ = [
-    "BinaryFormat", "BinaryProduct", "BinaryTable", "PhaseBlock", "unpack_binary", "unpack_phases",
+    "BinaryFormat", "BinaryProduct", "BinaryTable", "PageProgram", "PhaseBlock", "PhaseRadix", "TileHeader", "unpack_binary", "unpack_phases",
     "ASSENT_PHRASE", "ATOM_FP4_E2M1", "ATOM_FP8_E4M3", "ATOM_FP32", "ATOM_INT4", "ATOM_INT6",
     "ATOM_INT8", "ATOM_LUT4_16", "ATOM_RVQ_27B", "ATOM_WIRE_BF16", "ATOM_ZERO",
     "EMPTY_SOLVER_LEDGER", "M4_PRO_NODE", "M5_MAX_NODE",
