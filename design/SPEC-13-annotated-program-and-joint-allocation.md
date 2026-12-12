@@ -11,6 +11,26 @@ numerical case is [page 9](../docs/prolegomena-page-9-sources.txt).
 the schedule feedback lost during consolidation and the measured
 consequences of choosing digit ranges independently.
 
+## Coverage during development and comparison
+
+The [joint coverage inventory](../docs/joint-coverage/README.md) records
+the gaps found on 12 December 2026. Its scope includes every requested
+feature, including those discovered after the snapshot. No development,
+measurement or comparison path gets an exemption from joint allocation.
+
+A comparison may constrain a codec, placement or schedule to isolate an
+effect. Express that constraint on the same annotated program and record
+what it fixes. Run the unconstrained problem with the same source,
+inputs, observable and resource contract to establish automatic discovery.
+A standalone kernel measurement establishes only the behavior it exercised.
+
+Keep missing producers, lost annotations, unsupported compositions,
+unrealized participants, fallback conversions, failed budgets and missing
+measurements visible. A physical exclusion needs the violated constraint
+and its operands. Keep the request open if no execution witness exists.
+The selected witness must account for its actual dispatches, buffers,
+corrections, conversion work, communication and numerical readout.
+
 ## Program and ownership
 
 1. PyTorch capture produces an exported FX graph. The parser preserves
