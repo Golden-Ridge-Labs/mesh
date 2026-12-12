@@ -450,8 +450,8 @@ DEFAULT_NODE_CAPABILITIES_PATH = Path(__file__).resolve().parents[2] / "etc" / "
 
 @dataclass(frozen=True)
 class TransportProfile:
-    name: str; kind: TransportKind; rate_gbs: float; latency_us: float; doorbell_alpha_us: float = 0.015; lane_wr_depth: int = 254; max_qp: int = 9; max_wr_bytes: int = 33554432
-    zero_copy: bool = True; gpu_ring: bool = True; cpu_dram_amplification: float = 1.0; bandwidth_bps: int = 0; hop_alpha_us: float = 0.0; db_gather_alpha_us: float = 8.0; fdx_rate_gbs: float = 0.0
+    name: str; kind: TransportKind; rate_gbs: float; latency_us: float; doorbell_alpha_us: float = 0.0; lane_wr_depth: int = 254; max_qp: int = 9; max_wr_bytes: int = 33554432
+    zero_copy: bool = True; gpu_ring: bool = True; cpu_dram_amplification: float = 1.0; bandwidth_bps: int = 0; hop_alpha_us: float = 0.0; db_gather_alpha_us: float = 0.0; fdx_rate_gbs: float = 0.0
     def __post_init__(self) -> None:
         object.__setattr__(self, "kind", TransportKind(self.kind))
 
@@ -460,10 +460,9 @@ class TransportProfile:
     post_alpha_us = property(lambda self: float(self.doorbell_alpha_us))
     @classmethod
     def from_dict(cls, name: str, data: Mapping[str, Any]) -> TransportProfile:
-        if data.get("cost_basis") == "wire_capacity":
-            # Serialization lower bound. No independent startup bound is specified.
-            data = dict(data, rate_gbs=int(data["bandwidth_bps"]) / 8e9, latency_us=0.0,
-                        hop_alpha_us=0.0, doorbell_alpha_us=0.0, db_gather_alpha_us=0.0, fdx_rate_gbs=0.0)
+        # Serialization lower bound. Legacy timing fields cannot override it.
+        data = dict(data, rate_gbs=int(data["bandwidth_bps"]) / 8e9, latency_us=0.0,
+                    hop_alpha_us=0.0, doorbell_alpha_us=0.0, db_gather_alpha_us=0.0, fdx_rate_gbs=0.0)
         return _dc_from_dict(cls, data, extra={"name": str(name)})
 
 NODE_REGISTRY: dict[str, NodeArch] = {}
@@ -975,49 +974,35 @@ _TRANSPORT_ALIASES = {
 }
 
 def resolve_transport_profile(bandwidth_bps: int | float, transport: str = "ibv", *, name: str | None = None) -> TransportProfile:
-    for cand in (name, transport):
-        if cand:
-            raw, key = str(cand).strip(), str(cand).strip().lower().replace("-", "_")
-            if raw in FLEET_TRANSPORT_PROFILES: return FLEET_TRANSPORT_PROFILES[raw]
-            if key in FLEET_TRANSPORT_PROFILES: return FLEET_TRANSPORT_PROFILES[key]
-    tr_key = str(transport or "ibv").strip().lower().replace("-", "_")
-    if tr_key in _DIRECT_PROFILE_ALIASES: return FLEET_TRANSPORT_PROFILES[_DIRECT_PROFILE_ALIASES[tr_key]]
-    kind = _TRANSPORT_ALIASES.get(tr_key) or TransportKind(tr_key)
-    bw, bw_i = float(bandwidth_bps), max(0, int(round(float(bandwidth_bps))))
-    nom_gbs, g_lbl = max(0.05, (bw / 8e9) * 0.948), max(1, int(round(bw / 1e9)))
-    if kind in (TransportKind.IBV, TransportKind.NHI_ALIAS, TransportKind.POINT_TO_POINT_RDMA, TransportKind.POINT_TO_POINT_EL0_NHI):
-        wire_kind = TransportKind.POINT_TO_POINT_RDMA if kind in (TransportKind.IBV, TransportKind.POINT_TO_POINT_RDMA) else TransportKind.POINT_TO_POINT_EL0_NHI
-        profile = _match_fleet_profile((wire_kind,), bw) or _match_fleet_profile((wire_kind,), 0)
-        if profile is not None:
-            if not bw_i or profile.bandwidth_bps == bw_i:
-                return profile
-            return replace(profile, bandwidth_bps=bw_i, rate_gbs=bw_i / 8e9)
-    if kind == TransportKind.ROCE_RDMA:
-        if (m := _match_fleet_profile((TransportKind.ROCE_RDMA,), bw)) is not None: return m
-        return TransportProfile(f"roce_{g_lbl}g", TransportKind.ROCE_RDMA, nom_gbs, 4.0, 0.090, 512, 128, 134217728, True, True, 1.0, bw_i, 4.0, 6.0)
-    if kind == TransportKind.ROCE_RDMA_STAGED:
-        if (m := _match_fleet_profile((TransportKind.ROCE_RDMA_STAGED,), bw)) is not None: return m
-        return TransportProfile(f"roce_{g_lbl}g_staged", TransportKind.ROCE_RDMA_STAGED, nom_gbs * 0.9, 5.2, 0.10, 512, 256, 134217728, False, False, 2.0, bw_i, 5.2, 9.5)
-    if kind == TransportKind.INFINIBAND_RDMA_STAGED:
-        if (m := _match_fleet_profile((TransportKind.INFINIBAND_RDMA_STAGED,), bw)) is not None: return m
-        return TransportProfile(f"cx_ib_{g_lbl}g_staged", TransportKind.INFINIBAND_RDMA_STAGED, nom_gbs * 0.9, 4.2, 0.08, 512, 256, 134217728, False, False, 2.0, bw_i, 4.2, 8.5)
-    if kind in (TransportKind.INFINIBAND_RDMA, TransportKind.RDMA):
-        kinds = (TransportKind.INFINIBAND_RDMA, TransportKind.POINT_TO_POINT_RDMA) if kind == TransportKind.RDMA else (TransportKind.INFINIBAND_RDMA,)
-        if (m := _match_fleet_profile(kinds, bw)) is not None: return m
-        return TransportProfile(f"cx_ib_{g_lbl}g", TransportKind.INFINIBAND_RDMA, nom_gbs, 1.80, 0.060, 512, 256, 134217728, True, True, 1.0, bw_i, 1.80, 3.0)
-    if kind == TransportKind.NHI_ALIAS:
-        if (m := _match_fleet_profile((TransportKind.POINT_TO_POINT_EL0_NHI,), bw)) is not None: return m
-        return TransportProfile(f"direct_nhi_{g_lbl}g", TransportKind.POINT_TO_POINT_EL0_NHI, nom_gbs, 3.0, 0.015, 254, 9, 33554432, True, True, 1.0, bw_i, 3.0, 2.5)
-    if kind == TransportKind.IP:
-        if bw <= 0.0 or (m := _match_fleet_profile((TransportKind.POINT_TO_POINT_IP,), bw)) is not None:
-            return FLEET_TRANSPORT_PROFILES["tb_ip_mtu9000"] if bw <= 0.0 else m  # type: ignore[return-value]
-        return TransportProfile(f"tb_ip_{g_lbl}g", TransportKind.POINT_TO_POINT_IP, nom_gbs, 44.3, 12.0, 256, 0, 1048576, False, False, 2.0, bw_i, 44.3, 48.0)
-    if kind == TransportKind.TCP:
-        if (m := _match_fleet_profile((TransportKind.PORT_CAPACITATED_SWITCH,), bw)) is not None: return m
-        lat, db_a, dbg_a = (25.0, 12.0, 48.0) if bw >= 10e9 else (294.0, 40.0, 120.0)
-        return TransportProfile(f"eth_{g_lbl}g", TransportKind.PORT_CAPACITATED_SWITCH, nom_gbs, lat, db_a, 128, 0, 1048576, False, False, 2.0, bw_i, lat, dbg_a)
-    if (m := _match_fleet_profile((TransportKind.INFINIBAND_RDMA, TransportKind.POINT_TO_POINT_RDMA), bw)) is not None: return m
-    return TransportProfile(f"{tr_key or 'eth'}_{g_lbl}g", TransportKind.POINT_TO_POINT_IP, nom_gbs, 12.0, 0.250, 256, 0, 1048576, False, False, 2.0, bw_i, 12.0, 12.0)
+    """Select structural resources by transport, retaining the negotiated line rate."""
+    bps = max(0, int(round(bandwidth_bps)))
+    key = str(transport or "ibv").strip().lower().replace("-", "_")
+    for candidate in (name, key):
+        if candidate:
+            normalized = str(candidate).strip().lower().replace("-", "_")
+            profile = FLEET_TRANSPORT_PROFILES.get(_DIRECT_PROFILE_ALIASES.get(normalized, normalized))
+            if profile is not None:
+                break
+    else:
+        kind = _TRANSPORT_ALIASES.get(key) or TransportKind(key)
+        kinds = {
+            TransportKind.IBV: (TransportKind.POINT_TO_POINT_RDMA,),
+            TransportKind.TB4_RDMA: (TransportKind.POINT_TO_POINT_RDMA,),
+            TransportKind.TB5_RDMA: (TransportKind.POINT_TO_POINT_RDMA,),
+            TransportKind.NHI_ALIAS: (TransportKind.POINT_TO_POINT_EL0_NHI,),
+            TransportKind.RDMA: (TransportKind.INFINIBAND_RDMA, TransportKind.POINT_TO_POINT_RDMA),
+            TransportKind.IP: (TransportKind.POINT_TO_POINT_IP,),
+            TransportKind.TCP: (TransportKind.PORT_CAPACITATED_SWITCH,),
+            TransportKind.NIC_RAIL: (TransportKind.PORT_CAPACITATED_SWITCH,),
+            TransportKind.CUDA_IPC: (TransportKind.PCIE_P2P,),
+        }.get(kind, (kind,))
+        profile = _match_fleet_profile(kinds, bps) or _match_fleet_profile(kinds, 0)
+        if profile is None:
+            profile = FLEET_TRANSPORT_PROFILES["tb_ip_mtu9000"]
+    if not bps or bps == profile.bandwidth_bps:
+        return profile
+    return replace(profile, bandwidth_bps=bps, rate_gbs=bps / 8e9)
+
 
 @dataclass(frozen=True)
 class DmaDriverCaps:

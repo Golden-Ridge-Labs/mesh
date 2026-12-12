@@ -398,10 +398,8 @@ class InterconnectFabric:
             else:
                 trn = TransportKind.NIC_RAIL if trn == "nic_rail_tcp_zerocopy" else trn
                 mech, sync = TransferMechanism.HOST_PINNED_SOCKET_RAIL, SyncDomain.HOST_PINNED_DOORBELL
-                if (bps := int(ex.get("bandwidth_bps") or 0)) > 0:
-                    bw = bps / 8e9
-                    if profile == "tcp" and (mtu := int(ex.get("mtu") or 0)) > 0:
-                        bw *= mtu / (mtu + 38)
+                if profile == "tcp" and (mtu := int(ex.get("mtu") or 0)) > 0:
+                    bw *= mtu / (mtu + 38)
             links.extend(
                 InterconnectLink(
                     f"live_ex{link_idx}_n{s}_to_n{d}", trn, bw, lat, True,
