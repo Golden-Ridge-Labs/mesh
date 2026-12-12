@@ -156,3 +156,7 @@ Recent local measurements already constrain claims. The last F1 table in checkli
 ## Interpreting a future comparison
 
 For each requested feature or combination, retain the source and observable, feasible candidate identities, reason for each omission, objective and budgets, selected plan and actual artifact, packed and live bytes, actual ranks and communication, instruction work, error and time distribution. Compare automatically selected and explicitly constrained executions on identical inputs. Keep a negative result visible when any stage fails. No item above has a comparison-only exemption. This audit adds documentation and evidence indexes. It does not implement a coverage gate, sign off pending work or prove the absence of other defects.
+
+## Working checklists
+
+[Checklist 14](../checklists/14-joint-compiler-closure.md) breaks down all 72 findings and the four subsequent checklist 13 commitments. Its six joint scenarios share evidence across individual tasks. The [requirements](requirement-checklist.md), [diagnostic sites](boundary-checklist.md) and [fleet observations](comparison-checklist.md) each have one reconciliation box per archived row. Counts measure coverage work, including previously reviewed evidence and successful runs. They do not estimate the number of bugs.
