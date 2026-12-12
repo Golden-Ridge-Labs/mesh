@@ -66,7 +66,8 @@ DEFAULT_AXIS_MIN_REL_EFFECT: dict[str, float] = {
 def scheduled_work(solved, node):
     """Account for encoded streams and issued MMA work on the selected schedule."""
     from mesh_compiler.hardware_model import isa_engine_id
-    from mesh_compiler.tile_monoid_ir import LoweringISA, scheduled_nax_macs
+    from mesh_compiler.tile_monoid_ir import LoweringISA
+    from mesh_compiler.scheduled_tile_ir import physical_mma_macs, sm120_physical_mma_macs
     physical_seconds = 0.0
     physical_macs = 0
     engine_peaks = {}
@@ -94,21 +95,11 @@ def scheduled_work(solved, node):
         engine_peak, _, engine = node.peak_engine_mma_tflops(isa_engine_id(op.lowering_isa))
         engine_peaks[engine] = engine_peak
         if op.lowering_isa == LoweringISA.APPLE_NAX:
-            macs = scheduled_nax_macs(codec, node, prog, op.plan)
+            macs = physical_mma_macs(codec, node, prog, op.plan)
         elif op.lowering_isa in (LoweringISA.APPLE_ANE, LoweringISA.APPLE_SME2):
             macs = prog.batch * prog.m * prog.n * prog.k
         elif op.lowering_isa == LoweringISA.SM120_TC:
-            from mesh_compiler.codec_micro_ir import lower_codec_to_transducer
-            ts = lower_codec_to_transducer(codec, prog.k, node)
-            bm, bn, bk = op.plan.bm, op.plan.bn, op.plan.bk
-            macs = 0
-            for product in ts.products:
-                rad = product.radix_spec
-                st = ts.strata[product.a_stratum]
-                tm = math.ceil(prog.m / (bm * (rad.row_pack if rad else 1)))
-                tn = math.ceil(prog.n / (bn * (rad.col_pack if rad else 1)))
-                passes = st.ozaki_spec.total_slices if st.ozaki_spec else 1
-                macs += prog.batch * tm * tn * bm * bn * math.ceil(st.k_len / bk) * bk * passes
+            macs = sm120_physical_mma_macs(codec, node, prog, op.plan)
         else:
             physical_seconds = math.nan
             continue
