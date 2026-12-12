@@ -36,7 +36,7 @@ from .basis_gauge_types import (
 )
 from .contract_ir import (
     MixedTensorDomain, StratumSpec, StreamingSoftmaxContract, TensorAtom,
-    TensorContract, validate_library_compute_atom,
+    TensorContract, row_major_strides, validate_library_compute_atom,
 )
 from .fabric_flow_ir import (
     AliasSlice, AsyncOp, ClusterCollectiveSpec, CollectiveOp, CollectiveStageToken,
@@ -104,6 +104,21 @@ class LayoutMorphism:
 
     def linear_byte_offset(self, coord: Sequence[int]) -> int:
         return int(self.offset_bytes) + sum(int(c) * int(s) for c, s in zip(coord, self.strides)) * int(self.elem_bytes)
+
+    def affine_element_index(self, flat: str, emit: Callable[[str, str, str], str]) -> str:
+        """Pull a flat logical index back to an element in this affine view."""
+        if self.is_linearly_contiguous():
+            base = self.offset_bytes // self.elem_bytes
+            return emit("add", flat, str(base)) if base else flat
+        idx = str(self.offset_bytes // self.elem_bytes)
+        for extent, divisor, stride in zip(self.shape, row_major_strides(self.shape), self.strides):
+            if not stride or extent == 1:
+                continue
+            quotient = emit("udiv", flat, str(divisor)) if divisor != 1 else flat
+            coord = emit("urem", quotient, str(extent))
+            term = emit("mul", coord, str(stride)) if stride != 1 else coord
+            idx = emit("add", idx, term) if idx != "0" else term
+        return idx
 
     def swizzle_byte_offset(self, byte_offset: int) -> int:
         val = int(byte_offset)

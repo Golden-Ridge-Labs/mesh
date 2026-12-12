@@ -1453,7 +1453,9 @@ def _emit_pointwise_kernel(
     prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *, plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
     """Emit SM120 pointwise kernel directly from ``PointwiseOp.expr: ScalarExpr``."""
-    if not isinstance(pw_op := prog.op, PointwiseOp):
+    view = prog.inputs[0].layout if isinstance(prog.op, IndexMapOp) else None
+    pw_op = PointwiseOp() if view is not None else prog.op
+    if not isinstance(pw_op, PointwiseOp):
         raise TypeError(f"Expected PointwiseOp for SM120 pointwise kernel, got {type(prog.op).__name__}")
     n_warps = _plan_num_warps(plan)
     meta = dict(prog.metadata)
@@ -1488,8 +1490,13 @@ def _emit_pointwise_kernel(
             eval_val_expr=_pw_eval, emit_o_hi_if_k_hi=True, in_bf16_flag=in_bf16, use_grid_y_blk_stride=False,
         )
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("out_v", scalar_eps, col_expr="static_cast<int32_t>(idx)", out_idx_expr="idx", res_is_bf16=o_bf16, indent="        ")
+    def index_expr(op: str, lhs: str, rhs: str) -> str:
+        token = {"add": "+", "mul": "*", "udiv": "/", "urem": "%"}[op]
+        return f"({lhs} {token} {rhs})"
+
+    src_idx = view.affine_element_index("idx", index_expr) if view else "idx"
     load_stmts = [
-        f"        const float {in_locals[i]} = {_load_expr(f'{in_ptrs[i]}[idx % {y_mod}]' if (i == 1 and y_mod > 0) else f'{in_ptrs[i]}[idx]', in_bf16)};"
+        f"        const float {in_locals[i]} = {_load_expr(f'{in_ptrs[i]}[idx % {y_mod}]' if (i == 1 and y_mod > 0) else f'{in_ptrs[i]}[{src_idx}]', in_bf16)};"
         for i in range(n_in)
     ]
     body = [

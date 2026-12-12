@@ -82,7 +82,7 @@ from .tile_monoid_ir import (
     lift_recurrent_carry_to_tile_ir, lift_repr_convert_to_tile_ir, lift_rms_norm_to_tile_ir,
     lift_rope_to_tile_ir, lift_streaming_softmax_to_tile_ir, lift_transfer_to_tile_ir,
     lift_welford_to_tile_ir, nax_activation_seam_cost_us, pass_elaborate_multi_stratum_domains, pass_price_tile_plans, pass_select_pareto_tile_plans,
-    sum_monoid,
+    sum_monoid, _overwrite_monoid,
 )
 from .page_table_ir import (
     BufferLifetime, CooperativePageTablePlan, OpScratchSpec, PersistentStatePort, ProgramPageTableEntry,
@@ -834,6 +834,7 @@ class _NodeSpec:
     shared_gauge_group: tuple[str, ...] = ()
     index_map_preserves_last_axis: bool = False
     ir_node: IRNode | None = field(default=None, compare=False)
+    index_pullback: LayoutMorphism | None = None
 
 
 def _extract_mixed_radix_from_codec(wc: Any) -> MixedRadixPack | None:
@@ -1040,7 +1041,7 @@ def _index_map_preserves_last_axis(op: TileOp, ir_node: IRNode, fin: IRValue | N
         r = len(raw_p)
         norm_p = tuple(int(a) % r for a in raw_p)
         return norm_p[-1] == r - 1
-    if kind in (IndexMapKind.RESHAPE, IndexMapKind.BROADCAST, IndexMapKind.SHIFT_PREV, IndexMapKind.SHIFT_NEXT):
+    if kind in (IndexMapKind.RESHAPE, IndexMapKind.VIEW, IndexMapKind.BROADCAST, IndexMapKind.SHIFT_PREV, IndexMapKind.SHIFT_NEXT):
         return bool(in_sh and out_sh and in_sh[-1] == out_sh[-1]) if kind not in (IndexMapKind.SHIFT_PREV, IndexMapKind.SHIFT_NEXT) else True
     if kind == IndexMapKind.SLICE:
         if not in_sh:
@@ -1070,20 +1071,20 @@ def _index_map_preserves_last_axis(op: TileOp, ir_node: IRNode, fin: IRValue | N
 
 
 def _build_index_map_pullback_layout(
-    op: SolvedTileOp,
+    op: SolvedTileOp | IRNode,
     src_shape: tuple[int, ...],
     dst_shape: tuple[int, ...],
     elem_bytes: int,
 ) -> LayoutMorphism | None:
     """Build exact zero-copy ``LayoutMorphism`` pullback for ``transpose``/``slice``/``broadcast``/``reshape``."""
-    top = _solved_op_tile_op(op)
+    top = op.op if isinstance(op, IRNode) else _solved_op_tile_op(op)
     if not isinstance(top, IndexMapOp) or not src_shape or not dst_shape:
         return None
     kind = top.kind
     ad = op.attrs
     eb = max(1, int(elem_bytes))
     base = LayoutMorphism(src_shape, row_major_strides(src_shape), eb)
-    if kind == IndexMapKind.RESHAPE:
+    if kind in (IndexMapKind.RESHAPE, IndexMapKind.VIEW):
         if int(math.prod(src_shape)) != int(math.prod(dst_shape)):
             return None
         return LayoutMorphism(dst_shape, row_major_strides(dst_shape), eb)
@@ -1187,7 +1188,13 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
     d_k, kv_len, causal = int((ad.D_k if ad.D_k is not None else ad.head_dim if ad.head_dim is not None else 128)), int((ad.KV_len if ad.KV_len is not None else ad.kv_len if ad.kv_len is not None else 0)), bool((ad.causal if ad.causal is not None else True))
     d_v = int((ad.D_v if ad.D_v is not None else d_k))
 
-    if ec is not None: batch, m_dim, n_dim, k_dim = max(1, int(ec.total_batch)), max(1, int(ec.M)), max(1, int(ec.N)), max(1, int(ec.K))
+    pullback = (_build_index_map_pullback_layout(ir_node, tuple(fin.shape), tuple(fout.shape), 1)
+                if isinstance(op, IndexMapOp) and fin is not None and fout is not None else None)
+    if pullback is not None:
+        batch = math.prod(pullback.shape[:-2])
+        m_dim, n_dim = (1, pullback.shape[0]) if len(pullback.shape) == 1 else pullback.shape[-2:]
+        k_dim = fin.shape[-1]
+    elif ec is not None: batch, m_dim, n_dim, k_dim = max(1, int(ec.total_batch)), max(1, int(ec.M)), max(1, int(ec.N)), max(1, int(ec.K))
     elif sc is not None: batch, m_dim, kv_len, d_k, d_v, n_dim, k_dim, causal = max(1, int(sc.total_batch)), max(1, int(sc.Q_len)), max(1, int(sc.KV_len)), max(1, int(sc.D_k)), max(1, int(sc.D_v)), max(1, int(sc.D_v)), max(1, int(sc.KV_len)), bool(sc.causal)
     elif tp is not None:
         batch, m_dim, n_dim, k_dim, tm = max(1, int(tp.batch)), max(1, int(tp.m)), max(1, int(tp.n)), max(1, int(tp.k)), dict(tp.metadata)
@@ -1264,7 +1271,7 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
     w_sg = tuple(str(x) for x in raw_sg if str(x)) if isinstance(raw_sg, (tuple, list)) else ()
     im_pres_last = _index_map_preserves_last_axis(op, ir_node, fin, fout)
     eff_scalar_norm = bool((ad.scalar_norm_weight if ad.scalar_norm_weight is not None else False) or ad.egraph_uniform_factor_commutable)
-    return _NodeSpec(idx, nid, op_kind, op, batch, m_dim, n_dim, k_dim, out_elems, sup_ep, _infer_scan_gain_mode(ir_node, op), mk, eff_scalar_norm, causal, d_k, d_v, kv_len, tp, ec, sc, w_had, w_f32, w_zero, wc, eff_wc, w_bdom, kvc, in_f32, out_f32, wire_had, lidx, w_osplit, w_rp, w_qa, w_sg, im_pres_last, ir_node)
+    return _NodeSpec(idx, nid, op_kind, op, batch, m_dim, n_dim, k_dim, out_elems, sup_ep, _infer_scan_gain_mode(ir_node, op), mk, eff_scalar_norm, causal, d_k, d_v, kv_len, tp, ec, sc, w_had, w_f32, w_zero, wc, eff_wc, w_bdom, kvc, in_f32, out_f32, wire_had, lidx, w_osplit, w_rp, w_qa, w_sg, im_pres_last, ir_node, pullback)
 
 
 def _infer_specs_for_graph(ir_graph: MeshIRGraph) -> list[_NodeSpec]:
@@ -1306,11 +1313,22 @@ def _solve_program_and_plan(prog: TileMonoidProgram, node: NodeArch, *, engine_i
     return solved, solved.selected_plan
 
 
-def _build_vector_tile_program(name: str, batch: int, m: int, n: int, in_atom: TensorAtom, out_atom: TensorAtom, expr_kind: str, *, extra_meta: tuple[tuple[str, Any], ...] = ()) -> TileMonoidProgram:
-    t_in = TensorType("X", (batch, m, n), MixedTensorDomain.uniform(n, in_atom), LayoutMorphism((batch, m, n), row_major_strides((batch, m, n)), elem_bytes=4 if in_atom is TensorAtom.FP32 else (2 if in_atom is TensorAtom.BF16 else 1)))
-    t_out = TensorType("Y", (batch, m, n), MixedTensorDomain.uniform(n, out_atom), LayoutMorphism((batch, m, n), row_major_strides((batch, m, n)), elem_bytes=4 if out_atom is TensorAtom.FP32 else (2 if out_atom is TensorAtom.BF16 else 1)))
-    fold = MonoidFoldNode(f"{name}_fold", "col_blk", n, min(64, max(1, n)), sum_monoid(m, n), (MapCoordNode(f"{name}_map", "X", ("row_idx", "col_idx"), expr_kind, guard=AffineGuard.bounds(n)),))
-    return TileMonoidProgram(name, "vector", batch, m, n, n, (t_in,), fold, EpilogueNode(f"{name}_ep", ("acc",), "linear_epilogue", out_type=t_out), IndexMapOp(kind=expr_kind), metadata=extra_meta)
+def _build_vector_tile_program(spec: _NodeSpec, op: IndexMapOp, in_atom: TensorAtom, out_atom: TensorAtom,
+                               extra_meta: tuple[tuple[str, Any], ...]) -> TileMonoidProgram:
+    name, batch, m, n = spec.node_id, spec.batch, spec.m, spec.n
+    shape = (batch, m, n)
+    eb = 4 if in_atom is TensorAtom.FP32 else (2 if in_atom is TensorAtom.BF16 else 1)
+    pullback = spec.index_pullback
+    if pullback is not None:
+        layout = dc_replace(pullback, elem_bytes=eb, offset_bytes=pullback.offset_bytes * eb)
+        extent, monoid = 1, _overwrite_monoid(m, n)
+    else:
+        layout = LayoutMorphism(shape, row_major_strides(shape), eb)
+        extent, monoid = n, sum_monoid(m, n)
+    t_in = TensorType("X", layout.shape, MixedTensorDomain.uniform(n, in_atom), layout)
+    t_out = TensorType("Y", shape, MixedTensorDomain.uniform(n, out_atom), LayoutMorphism(shape, row_major_strides(shape), elem_bytes=4 if out_atom is TensorAtom.FP32 else (2 if out_atom is TensorAtom.BF16 else 1)))
+    fold = MonoidFoldNode(f"{name}_fold", "col_blk", extent, min(64, extent), monoid, (MapCoordNode(f"{name}_map", "X", ("row_idx", "col_idx"), op.kind, guard=AffineGuard.bounds(n)),))
+    return TileMonoidProgram(name, "vector", batch, m, n, n, (t_in,), fold, EpilogueNode(f"{name}_ep", ("acc",), "linear_epilogue", out_type=t_out), op, metadata=extra_meta)
 
 
 def _rms_epilogue_and_atom(out_state: PhysicalEdgeRepr, epilogue_ops: tuple[PointwiseKind, ...]) -> tuple[tuple[str, ...], TensorAtom]:
@@ -1479,7 +1497,7 @@ def _is_custom_monoid_fold(op: TileOp) -> bool:
 
 
 def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, out_state: PhysicalEdgeRepr, epilogue_ops: tuple[PointwiseKind, ...] = ()) -> TileMonoidProgram:
-    if spec.attached_program is not None and (_is_custom_monoid_fold(spec.op) or _can_reuse_attached_program(spec, in_state, out_state, epilogue_ops=epilogue_ops)):
+    if spec.index_pullback is None and spec.attached_program is not None and (_is_custom_monoid_fold(spec.op) or _can_reuse_attached_program(spec, in_state, out_state, epilogue_ops=epilogue_ops)):
         return _apply_preserved_program_fields(spec.attached_program, spec, in_state)
     ia, oa, op, kind = in_state.tensor_atom, out_state.tensor_atom, spec.op, spec.op_kind
     ad = spec.ir_node.attrs if spec.ir_node is not None else NodeAnnotations()
@@ -1584,7 +1602,7 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
             l_sp = max(1, int((ad.seq_len if ad.seq_len is not None else spec.m) or spec.m))
             d_sp = max(1, int((ad.d_state if ad.d_state is not None else spec.n) or spec.n))
             im_meta = (*im_meta, ("batch", b_sp), ("seq_len", l_sp), ("d_state", d_sp), ("numel", b_sp * l_sp * d_sp))
-        return _apply_preserved_program_fields(_build_vector_tile_program(spec.node_id, spec.batch, spec.m, spec.n, ia, oa, expr_kind=op.kind, extra_meta=im_meta), spec, in_state)
+        return _apply_preserved_program_fields(_build_vector_tile_program(spec, op, ia, oa, im_meta), spec, in_state)
     raise ValueError(f"Unsupported op {op!r} ({kind!r}) for node {spec.node_id!r} (refusing silent vector identity fallback)")
 
 
@@ -5417,7 +5435,7 @@ def _compile_physical_graph(
     def _skip_edge_state_check(op: TileOp, idx: int, n_in: int, st: PhysicalEdgeRepr) -> bool:
         is_aff = isinstance(op, ScanOp) and not op.is_matrix_scan and not op.is_single_step
         is_tx_aux = isinstance(op, TransferOp) and idx >= 1 and st == STD_F32_STATE
-        return st.is_index or (isinstance(op, IndexMapOp) and st.is_identity_basis) or (is_aff and idx == 0 and n_in >= 2 and st == STD_F32_STATE) or (isinstance(op, ScanOp) and op.is_single_step and idx in (1, 2)) or is_tx_aux
+        return st.is_index or (is_aff and idx == 0 and n_in >= 2 and st == STD_F32_STATE) or (isinstance(op, ScanOp) and op.is_single_step and idx in (1, 2)) or is_tx_aux
 
     prod_ir = {o for nd in mg.nodes for o in nd.outputs if o is not None}
     for vn, iv in mg.values.items():
@@ -5675,7 +5693,7 @@ def _compile_physical_graph(
             pk_sh, pk_el = _packed_shape(osh, oel, int(eo.radix_pack[0]) if can_pack_out else 1)
             ov = mg.values.get(onm)
             is_aux_typed_out = (oi_out >= 1 and ov is not None and (isinstance(sp.op, TransferOp) or int(ov.mg_dtype) in (2, 3, 4)) and (int(ov.mg_dtype) == 2 and not eo.is_f32 or int(ov.mg_dtype) in (3, 4)))
-            eff_edge_st = _infer_external_value_state(ov) if (ov is not None and ((isinstance(sp.op, IndexMapOp) and (int(ov.mg_dtype) in (3, 4) or not sp.index_map_preserves_last_axis)) or is_aux_typed_out)) else eo
+            eff_edge_st = _infer_external_value_state(ov) if (ov is not None and ((isinstance(sp.op, IndexMapOp) and (int(ov.mg_dtype) in (3, 4) or (sp.index_pullback is None and not sp.index_map_preserves_last_axis))) or is_aux_typed_out)) else eo
             _reg_edge(onm, pk_sh, pk_el, eff_edge_st, sp.node_id, est_idx[u])
             is_comp_out = isinstance(
                 eff_edge_st.codec.unwrap_transforms().core,
@@ -5890,7 +5908,7 @@ def _compile_physical_graph(
                 edge_cons_pb.setdefault(ein_c, []).append((oi_c, sl_c))
         for oi_m, op_m in enumerate(final_ops):
             top_m = _solved_op_tile_op(op_m)
-            if not isinstance(top_m, IndexMapOp) or top_m.kind not in (IndexMapKind.TRANSPOSE, IndexMapKind.SLICE, IndexMapKind.BROADCAST, IndexMapKind.RESHAPE):
+            if not isinstance(top_m, IndexMapOp) or top_m.kind not in (IndexMapKind.TRANSPOSE, IndexMapKind.SLICE, IndexMapKind.BROADCAST, IndexMapKind.RESHAPE, IndexMapKind.VIEW):
                 continue
             if len(op_m.in_edges) != 1 or len(op_m.out_edges) != 1:
                 continue

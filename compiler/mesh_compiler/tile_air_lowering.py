@@ -2198,7 +2198,9 @@ def emit_pointwise_nax_activation(
 
 
 def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
-    if not isinstance(pw_op := prog.op, PointwiseOp):
+    view = prog.inputs[0].layout if isinstance(prog.op, IndexMapOp) else None
+    pw_op = PointwiseOp() if view is not None else prog.op
+    if not isinstance(pw_op, PointwiseOp):
         raise TypeError(f"Expected PointwiseOp for AIR pointwise kernel, got {type(prog.op).__name__}")
     meta = dict(prog.metadata)
     numel = max(1, int(meta.get("numel", int(prog.batch) * int(prog.m) * int(prog.n))))
@@ -2269,7 +2271,8 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
     em.label(do_lbl)
     idx = em.zext32("%gid", "idx")
     y_idx = em.zext32(em.op("ygid", f"urem i32 %gid, {y_mod}"), "yidx") if (n_in >= 2 and y_mod > 0) else idx
-    vals = [em.load_elem_f32(f"%{in_bufs[i]}", y_idx if i == 1 else idx, in_atoms[i], f"v{i}") for i in range(n_in)]
+    src_idx = view.affine_element_index(idx, lambda op, lhs, rhs: em.op("src", f"{op} i64 {lhs}, {rhs}")) if view else idx
+    vals = [em.load_elem_f32(f"%{in_bufs[i]}", y_idx if i == 1 else src_idx, in_atoms[i], f"v{i}") for i in range(n_in)]
     res = _eval_pw(em, vals, "pw")
     em.store_elem_f32("%Z", idx, _emit_deadzone_f32(em, _emit_fused_epilogue_f32(em, res, plan, pfx="pwep"), dz_thr, "pwdz"), o_atom, "stz")
     em.br(ret_blk)
