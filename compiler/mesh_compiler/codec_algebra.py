@@ -1852,7 +1852,7 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
     use_rot = bkey in ("rht64", "rot", "rotation")
     if key in _DIRECT_I8_NAMES: core: CodecExpr = replace(ATOM_INT8, scale_fmt=_DIRECT_I8_NAMES[key])
     elif key == "fp16": core = ATOM_FP16
-    elif key.startswith(("fp16_row", "fp16_bk", "i4_bk", "i2_bk", "int4_bk", "int2_bk")):
+    elif key.startswith(("fp16_row", "fp16_bk", "int4_row", "i4_row", "i4_bk", "i2_bk", "int4_bk", "int2_bk")):
         atom, suffix = key.split("_", 1)
         core = replace({"fp16": ATOM_FP16, "i4": ATOM_INT4, "i2": ATOM_INT2,
                         "int4": ATOM_INT4, "int2": ATOM_INT2}[atom], scale_fmt=_DIRECT_I8_NAMES["i8_"+suffix])

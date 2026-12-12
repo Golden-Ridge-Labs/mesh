@@ -4278,16 +4278,6 @@ _EXEC_TRANSPORT_TABLE: Mapping[tuple[bool, bool, bool, bool], ExecutionTransport
 }
 
 
-def _pow2_up_to(lo: int, hi: int) -> tuple[int, ...]:
-    vals: list[int] = []
-    v = max(1, int(lo))
-    lim = max(v, int(hi))
-    while v <= lim:
-        vals.append(v)
-        v <<= 1
-    return tuple(vals)
-
-
 def _persistent_barrier_us(node: NodeArch, grid_tgs: int, *, cross_domain: bool | None = None) -> float:
     cu = node.primary_cu
     wg_us = float(cu.barrier_latency_cycles) / (max(0.5, float(node.primary_die.clock_ghz)) * 1e3)
@@ -4491,9 +4481,9 @@ def solve_persistent_kernel_plan(
     pl = df.tg_placement
     total_cus = max(1, int(node.total_cus))
     warp_sz = max(1, int(cu.warp_size))
-    ws = max(1, int(cu.warp_schedulers))
-    max_nsg = min(ws, max(1, int(cu.max_threads_per_tg) // warp_sz))
-    min_tile = 16
+    from .hardware_model import air_capability_for_node
+    cap = air_capability_for_node(node)
+    min_tile = min(cap.nax_matrix_extents)
     dram_bw = max(1.0, float(node.total_dram_bw_gbs) * float(node.mem_bw_efficiency))
     l2_bw = max(1.0, sum(float(d.l2_bw_gbs) for d in node.dies))
     in_bytes = sum(int(edges[nm].nbytes) for nm in input_names if nm in edges)
@@ -4501,11 +4491,6 @@ def solve_persistent_kernel_plan(
     wb_bytes = sum(int(sz) for s, d, sz in writeback_pairs if sz > 0 and s != d)
     t_io_base = ((2.0 * float(in_bytes + out_bytes) / (dram_bw * 1e9)) + (float(in_bytes + wb_bytes * 2) / (l2_bw * 1e9))) * 1e6
     has_split_k = any(op.attrs.split_stage == SplitStage.PARTIAL for op in live_ops)
-    n_nax_ops = sum(
-        1 for op in live_ops
-        if op.tile_program is not None and isinstance(op.tile_program.op, ContractOp)
-        and not op.attrs.split_stage == SplitStage.FINAL
-    )
     split_partial_bytes = sum(
         max(1, int(op.tile_program.batch))
         * max(1, int(getattr(op.plan, "split_factor", 1) or 1))
@@ -4523,8 +4508,9 @@ def solve_persistent_kernel_plan(
         ),
         default=1,
     )
-    mega_extra_regs = 32 + 4 * min(4, len(live_ops)) + (28 * (n_nax_ops - 1) if (has_split_k and n_nax_ops >= 2) else 0)
-    alpha_db = 0.65
+    from .scheduled_tile_ir import persistent_sram, persistent_state_words
+    shared_regs = persistent_state_words(cu, cap, input_names, output_names)
+    alpha_db = node.primary_die.dram_latency_ns * 1e-3
 
     best_plan: PersistentKernelPlan | None = None
     best_cost = math.inf
@@ -4548,9 +4534,8 @@ def solve_persistent_kernel_plan(
         n_op_bars += 1
     interior_edges_t = tuple(interior_edges)
 
-    for nsg in _pow2_up_to(1, max_nsg):
+    for nsg in cap.general_simdgroups:
         threads = nsg * warp_sz
-        coop_occ_cap = max(1, min(ws, (int(cu.max_warps_per_cu) // nsg) * 3 // 4))
         occ_body_cache: dict[tuple[int, int, int, int, int, int], float] = {}
         op_cands: list[list[tuple[int, int, int, int, int, float, int, int, Any]]] = []
         valid_nsg = True
@@ -4560,45 +4545,40 @@ def solve_persistent_kernel_plan(
             top = prog.op
             cands_i: list[tuple[int, int, int, int, int, float, int, int, Any]] = []
             if isinstance(top, ContractOp) and not op.attrs.split_stage == SplitStage.FINAL:
-                M, N, K = int(prog.m), int(prog.n), int(prog.k)
+                M, N = int(prog.m), int(prog.n)
                 op_cd = op.plan.exec_codomain if op.plan is not None else ExecCodomain.BF16
-                op_bk = int(op.plan.bk) if (op.plan is not None and int(op.plan.bk) > 0) else 64
+                op_bk = int(op.plan.bk) if (op.plan is not None and int(op.plan.bk) > 0) else cu.mma_for(HwOperand.BF16).tile_k
                 op_mode = op.plan.exec_mode if op.plan is not None else ExecutionMode.MMA
                 op_sf = max(1, int(getattr(op.plan, "split_factor", 1) or 1)) if op.plan is not None else 1
-                s1_share = 0.85 if op.attrs.split_stage == SplitStage.PARTIAL else 1.0
-                max_bm = min(128, max(min_tile, 1 << (max(1, M) - 1).bit_length()))
-                max_bn = min(128, max(min_tile, 1 << (max(1, N) - 1).bit_length()))
-                for bm in _pow2_up_to(min_tile, max_bm):
-                    for bn in _pow2_up_to(min_tile, max_bn):
+                max_bm = min(max(cap.nax_matrix_extents), max(min_tile, 1 << (max(1, M) - 1).bit_length()))
+                max_bn = min(max(cap.nax_matrix_extents), max(min_tile, 1 << (max(1, N) - 1).bit_length()))
+                for bm in (m for m in cap.nax_matrix_extents if m <= max_bm):
+                    for bn in (n for n in cap.nax_matrix_extents if n <= max_bn):
                         p0 = _evaluate_candidate_plan(
                             prog, node, bm, bn, op_bk, 2, nsg, False,
                             split_override=op_sf, exec_mode=op_mode,
                             lowering_isa=LoweringISA.APPLE_NAX, exec_codomain_override=op_cd,
-                            extra_regs=mega_extra_regs,
+                            extra_regs=shared_regs,
                         )
                         if p0 is None:
                             continue
-                        safe_occ = max(1, min(int(p0.active_tgs_per_cu), coop_occ_cap))
+                        safe_occ = p0.active_tgs_per_cu
                         n_tiles = max(1, int(prog.batch)) * math.ceil(M / bm) * math.ceil(N / bn) * op_sf
-                        body_us = max(0.05, (float(p0.est_us) - float(node.launch_alpha_us)) * s1_share)
-                        cands_i.append((bm, bn, op_bk, n_tiles, safe_occ, body_us, safe_occ, int(p0.sram_bytes), (prog, op_mode, op_cd, op_sf, s1_share)))
-            elif op.attrs.split_stage == SplitStage.FINAL:
-                numel = max(1, int(prog.batch) * int(prog.m) * int(prog.n))
-                body_us = max(0.05, float(op.est_us) - float(node.launch_alpha_us))
-                safe_occ = max(1, min(max(1, int(cu.max_warps_per_cu) // nsg), coop_occ_cap))
-                n_tiles = max(1, math.ceil(numel / max(1, threads)))
-                cands_i.append((0, 0, 0, n_tiles, safe_occ, body_us, safe_occ, 0, None))
+                        body_us = max(0.0, (float(p0.est_us) - float(node.launch_alpha_us)))
+                        cands_i.append((bm, bn, op_bk, n_tiles, safe_occ, body_us, p0.est_regs_per_thread, int(p0.sram_bytes), (prog, op_mode, op_cd, op_sf)))
             else:
                 numel = int(dict(prog.metadata).get("numel", max(1, int(prog.batch) * int(prog.m) * int(prog.n))))
                 p = _evaluate_candidate_plan(
-                    prog, node, 16, min(64, max(1, int(prog.n))), min(64, max(1, int(prog.k))),
+                    prog, node, min_tile, min(threads, prog.n), min(threads, prog.k),
                     1, nsg, False, split_override=1, exec_mode=ExecutionMode.VECTOR, lowering_isa=LoweringISA.APPLE_SIMT,
-                    extra_regs=mega_extra_regs,
+                    extra_regs=shared_regs,
                 )
-                body_us = max(0.05, (float(p.est_us) - float(node.launch_alpha_us)) if p is not None else ((float(numel) * 4.0 / (l2_bw * 1e9)) * 1e6))
-                safe_occ = max(1, min(int(p.active_tgs_per_cu) if p is not None else max(1, int(cu.max_warps_per_cu) // nsg), coop_occ_cap))
-                n_tiles = max(1, math.ceil(numel / max(1, threads))) if isinstance(top, PointwiseOp) else max(1, int(prog.batch) * int(prog.m))
-                cands_i.append((0, 0, 0, n_tiles, safe_occ, body_us, safe_occ, int(p.sram_bytes) if p is not None else 0, None))
+                if p is not None:
+                    body_us = max(0.0, p.est_us - node.launch_alpha_us)
+                    scalar_grid = isinstance(top, PointwiseOp) or op.attrs.split_stage == SplitStage.FINAL
+                    n_tiles = math.ceil(numel / threads) if scalar_grid else prog.batch * prog.m
+                    cands_i.append((0, 0, 0, n_tiles, p.active_tgs_per_cu, body_us,
+                                    p.est_regs_per_thread, p.sram_bytes, None))
             if not cands_i:
                 valid_nsg = False
                 break
@@ -4673,7 +4653,8 @@ def solve_persistent_kernel_plan(
                 tile_modes: tuple[bool, ...] = (False, True) if active_doms > 1 else (False,)
                 for prefer_row_local in tile_modes:
                     chosen_tiles: list[tuple[str, int, int, int]] = []
-                    chosen_sram = 0
+                    chosen_sram = chosen_regs = 0
+                    worksteal = False
                     feasible_g = True
                     comp_us = 0.0
                     for op_idx, (op, cands_i) in enumerate(zip(live_ops, op_cands)):
@@ -4683,7 +4664,7 @@ def solve_persistent_kernel_plan(
                         best_tie: tuple[int, int, int] = (-1, -10**9, -1)
                         best_c: tuple[int, int, int, int, int, float, int, int, Any] | None = None
                         for c in cands_i:
-                            bm, bn, bk, n_tiles, safe_occ, body_us, raw_occ, sram_b, eval_ctx = c
+                            bm, bn, bk, n_tiles, safe_occ, body_us, _, sram_b, eval_ctx = c
                             if prefer_row_local and r_dom_req > 0 and bm > 0 and (r_dom_req % bm) != 0:
                                 continue
                             if G > eff_cus * safe_occ:
@@ -4699,14 +4680,14 @@ def solve_persistent_kernel_plan(
                                 ck = (op_idx, bm, bn, bk, min(occ_g_cap, safe_occ), active_doms)
                                 cached_b = occ_body_cache.get(ck)
                                 if cached_b is None:
-                                    c_prog, c_mode, c_cd, c_sf, c_s1_sh = eval_ctx
+                                    c_prog, c_mode, c_cd, c_sf = eval_ctx
                                     p_g = _evaluate_candidate_plan(
                                         c_prog, eval_node, bm, bn, bk, 2, nsg, False,
                                         split_override=c_sf, exec_mode=c_mode,
                                         lowering_isa=LoweringISA.APPLE_NAX, exec_codomain_override=c_cd,
-                                        extra_regs=mega_extra_regs, max_occ_per_cu=min(occ_g_cap, safe_occ),
+                                        extra_regs=shared_regs, max_occ_per_cu=min(occ_g_cap, safe_occ),
                                     )
-                                    cached_b = max(0.05, (float(p_g.est_us) - float(eval_node.launch_alpha_us)) * c_s1_sh) if p_g is not None else body_us
+                                    cached_b = max(0.0, (float(p_g.est_us) - float(eval_node.launch_alpha_us))) if p_g is not None else body_us
                                     occ_body_cache[ck] = cached_b
                                 eff_body = cached_b
                             elif eval_node is not node:
@@ -4734,12 +4715,10 @@ def solve_persistent_kernel_plan(
                             feasible_g = False
                             break
                         comp_us += best_op_us
-                        chosen_sram = max(chosen_sram, int(best_c[7]))
+                        chosen_regs = max(chosen_regs, best_c[6])
+                        chosen_sram = max(chosen_sram, best_c[7])
+                        worksteal |= best_c[3] > G and max(dom_counts) > 1
                         chosen_tiles.append((op.op_id, best_c[0], best_c[1], best_c[2]))
-                    if feasible_g and chosen_sram > 0:
-                        sram_occ = max(1, int(cu.sram_bytes) // chosen_sram)
-                        if G > eff_cus * sram_occ:
-                            feasible_g = False
                     if not feasible_g:
                         continue
 
@@ -4783,13 +4762,19 @@ def solve_persistent_kernel_plan(
                         cand_modes = []
                         if geom_kind == "unpinned" and ec.single_dispatch_spans_domains:
                             needs_prb = pl.mapping_kind == MappingKind.HARDWARE_PROBE
-                            probe_tax = (0.05 * bar_xd_us) if needs_prb else 0.0
+                            probe_tax = bar_xd_us if needs_prb else 0.0
                             cand_modes.append((KernelExecutionMode.DIE_PARTITIONED, True, dom_split, xd_edges, sync_mode, t_bar_common + probe_tax, t_xd_us, alpha_db, needs_prb))
                         elif geom_kind == "multi_dispatch" and ec.supports_independent_domain_megakernels:
-                            alpha_md = alpha_db + float(active_doms) * (float(node.launch_alpha_us) / 256.0)
+                            alpha_md = alpha_db + float(active_doms) * node.launch_alpha_us
                             cand_modes.append((KernelExecutionMode.MULTI_DISPATCH_DOMAIN, True, dom_split, xd_edges, sync_mode, t_bar_common, t_xd_us, alpha_md, False))
 
                     for exec_mode, dom_part, dom_split, xd_edges, sync_mode, t_bar_us, t_xd_us, eff_alpha, req_probe in cand_modes:
+                        footprint = persistent_sram(chosen_sram, G, nsg, worksteal, req_probe)
+                        resident = cu.resident_tgs(nsg, chosen_regs, footprint)
+                        if G > eff_cus * resident or any(
+                            count > die.cus_per_die * resident for count, die in zip(dom_counts, node.dies)
+                        ):
+                            continue
                         total_us = eff_alpha + eff_t_io + t_bar_us + t_xd_us + comp_us
                         if total_us < best_cost:
                             best_cost = total_us
@@ -4799,7 +4784,7 @@ def solve_persistent_kernel_plan(
                                 threads_per_tg=threads,
                                 op_tile_shapes=tuple(chosen_tiles),
                                 est_total_us=round(total_us, 4),
-                                max_coresident_tgs=max_g_nsg,
+                                max_coresident_tgs=eff_cus * resident,
                                 active_domains=active_doms,
                                 domain_tg_counts=dom_counts,
                                 domain_partitioned=dom_part,

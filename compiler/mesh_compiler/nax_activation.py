@@ -157,6 +157,19 @@ def activation_grid_columns(spec: CodecTransducerSpec, simd_width: int) -> int:
     return sum(_stage_groups(st, simd_width) for st in _encoding_stages(spec))
 
 
+def row_simdgroups(spec, cu):
+    stages = tuple(_encoding_stages(spec))
+    if len(stages) != 1:
+        return 1
+    st = stages[0]
+    if (st.stratum_kind not in (StratumKind.DIRECT_I8, StratumKind.FP16)
+            or not st.scale_fmt or st.residual_of is not None or st.activation_radix_spec
+            or _stage_groups(st, cu.warp_size) != 1):
+        return 1
+    return min(cu.warp_size, cu.warp_schedulers, cu.max_threads_per_tg // cu.warp_size,
+               cu.max_warps_per_cu, (st.k_len + cu.warp_size - 1) // cu.warp_size)
+
+
 def _lane_block_values(st: TransducerStratum, simd_width: int) -> int:
     block = st.scale_block_k or (st.k_len if st.scale_fmt else 0)
     if st.residual_bits < 8 or st.activation_radix_spec or not block or st.k_len % block or block % simd_width:
@@ -165,16 +178,20 @@ def _lane_block_values(st: TransducerStratum, simd_width: int) -> int:
 
 
 def activation_encode_work(
-    spec: CodecTransducerSpec, rows: int, simd_width: int
+    spec: CodecTransducerSpec, rows: int, cu
 ) -> tuple[int, int, int]:
     """Count logical source gathers, permutation loads and scalar arithmetic in the encoding passes.
 
     Arithmetic counts one reciprocal/divide, round, clamp or conversion per scalar
     instruction. Row reductions count their binary combines.
     """
+    groups = row_simdgroups(spec, cu)
     reads = perm_reads = ops = 0
     for st in _encoding_stages(spec):
         k = st.k_len
+        cached = _lane_block_values(st, cu.warp_size * groups)
+        if groups > 1 and cached > cu.max_regs_per_thread // 4:
+            cached = 0
         rs = st.activation_radix_spec
         pack = rs.row_pack if rs else 1
         if rs and st.residual_of is not None:
@@ -190,7 +207,7 @@ def activation_encode_work(
         if st.stratum_kind == StratumKind.BF16:
             nreads, work = elements, elements
         elif st.stratum_kind == StratumKind.FP16:
-            nreads = elements if _lane_block_values(st, simd_width) else 2 * elements
+            nreads = elements if cached else 2 * elements
             work = 4 * elements + blocks
         elif oz := st.ozaki_spec:
             cp = oz.active_phase_channels
@@ -207,7 +224,7 @@ def activation_encode_work(
             ntt = (2 * cp - 1) if cp > 1 else 0
             work = reduction + scale + to_int + residue_count * (barrett + ntt)
         elif st.residual_of is not None or st.radix_spec is None:
-            nreads = elements if _lane_block_values(st, simd_width) else 2 * elements
+            nreads = elements if cached else 2 * elements
             work = elements * 2 + blocks
             if st.residual_of is None:
                 work += elements * (quant + 1)
@@ -245,6 +262,8 @@ def emit_activation_seam(
     source_args: SourceArgs = (("buf_r", "bfloat", "X"),),
     coherent_in_va: bool = False,
     subgroups: int = 1,
+    row_groups: int = 1,
+    cache_values: int = 0,
     cacheline_bytes: int = 0,
     source_layout: tuple[int, int, int] | None = None,
 ) -> tuple[AirKernelSpec, str]:
@@ -252,10 +271,16 @@ def emit_activation_seam(
     em = _AirFuncEmitter(name, strict_ieee=True)
     ret = em.extract_group_and_guard(2, (("block_group", None), ("row_idx", rows)))
     em.emit(f"  %lane = urem i32 %tid, {simd_width}")
-    subgroup = em.op("subgroup", f"udiv i32 %tid, {simd_width}")
-    group_col = em.i32_add(em.i32_mul("%block_group", subgroups), subgroup)
+    em.emit(f"  %sg = udiv i32 %tid, {simd_width}")
+    group_col = em.i32_add(em.i32_mul("%block_group", subgroups), "%sg")
     zero, one = _f32_llvm_hex(0), _f32_llvm_hex(1)
-    lane0 = em.i32_cmp("eq", "%lane", 0)
+    lane, width, partial = "%lane", simd_width, ""
+    if row_groups > 1:
+        lane, width, group_col = "%tid", simd_width * row_groups, "0"
+        partial = em.add_tg_array("partial_max", row_groups)
+    lane0 = em.i32_cmp("eq", lane, 0)
+    contiguous = (eval_col is None and source_args[0][1] == "float" and
+                  (source_layout is None or source_layout == (spec.k_dim, 1, 0)))
     if eval_col is None:
         _, src_ty, src_name = source_args[0]
         if coherent_in_va:
@@ -297,16 +322,16 @@ def emit_activation_seam(
             )
 
         vals = em.emit_for_loop(
-            "%lane",
+            lane,
             length,
-            simd_width,
+            width,
             accumulate,
             carried=tuple(
                 (f"r{i}", "float", init) for i, (_, init, _) in enumerate(terms)
             ),
         )
         return tuple(
-            (_emit_wg_sum_f32 if op == "sum" else _emit_wg_max_f32)(em, v, 1, "", "red")
+            (_emit_wg_sum_f32 if op == "sum" else _emit_wg_max_f32)(em, v, row_groups, partial, "red")
             for v, (op, _, _) in zip(vals, terms)
         )
 
@@ -417,12 +442,24 @@ def emit_activation_seam(
                         return em.i64_add(em.i64_add(off, within), em.zext32(i))
                     return em.linear_offset_i64([(row, k), (start, 1), (i, 1)])
 
-                per_lane = _lane_block_values(st, simd_width)
+                per_lane = _lane_block_values(st, width)
+                if row_groups > 1 and per_lane > cache_values:
+                    per_lane = 0
+                vector = row_groups > 1 and contiguous and not st.permutations and not st.k_start and k % 4 == 0
                 pairs = st.stratum_kind == StratumKind.FP16 and per_lane and per_lane % 2 == 0
+                span = 4 if vector and per_lane % 4 == 0 else (2 if pairs else 1)
                 lane_columns = tuple(
-                    em.i32_add(em.i32_mul("%lane", 2), (i//2)*2*simd_width + i%2)
-                    if pairs else em.i32_add("%lane", i*simd_width) for i in range(per_lane)
+                    em.i32_add(em.i32_mul(lane, span), (i//span)*span*width + i%span)
+                    for i in range(per_lane)
                 )
+
+                def load4(row, col):
+                    idx = em.linear_offset_i64([(row, k), (col, 1)])
+                    ptr = em.op("src", f"getelementptr float, float addrspace(1)* %{source_args[0][2]}, i64 {idx}")
+                    ptr = em.op("vec", f"bitcast float addrspace(1)* {ptr} to <4 x float> addrspace(1)*")
+                    vec = em.op("x4", f"load <4 x float>, <4 x float> addrspace(1)* {ptr}, align 4")
+                    return [em.op("x", f"extractelement <4 x float> {vec}, i32 {j}") for j in range(4)]
+
                 digits = []
                 base_fields = []
 
@@ -433,13 +470,24 @@ def emit_activation_seam(
                     x = lambda i, r=safe_row: read(r, em.i32_add(start, i))
                     row_sum = zero
                     if lane_columns:
-                        values = {i: x(i) for i in lane_columns}
+                        if span == 4:
+                            values = dict(zip(lane_columns, (v for i in lane_columns[::4] for v in load4(row, i))))
+                        else:
+                            values = {i: x(i) for i in lane_columns}
                         x = values.__getitem__
                         peaks = [em.air_f32("fast_fabs", v) for v in values.values()]
                         while len(peaks) > 1:
                             peaks = [em.air_fmax(a, b) for a, b in zip(peaks[::2], peaks[1::2])] + (
                                 peaks[-1:] if len(peaks) % 2 else [])
-                        maximum = _emit_wg_max_f32(em, peaks[0], 1, "", "max")
+                        maximum = _emit_wg_max_f32(em, peaks[0], row_groups, partial, "max")
+                    elif vector:
+                        def peak(i, acc):
+                            value, = acc
+                            for v in load4(row, em.i32_mul(i, 4)):
+                                value = em.air_fmax(value, em.air_f32("fast_fabs", v))
+                            return (value,)
+                        local, = em.emit_for_loop(lane, k // 4, width, peak, carried=(("peak", "float", zero),))
+                        maximum = _emit_wg_max_f32(em, local, row_groups, partial, "max")
                     else:
                         (maximum,) = reduce(
                             length, (("max", zero, lambda i: em.air_f32("fast_fabs", x(i))),),
@@ -585,6 +633,33 @@ def emit_activation_seam(
                         store(data, "i8", idx, em.op("packed", f"trunc i32 {byte} to i8"))
                     count = em.op("bytes", f"udiv i32 {em.i32_add(length, lanes-1)}, {lanes}")
                     em.emit_for_loop("%lane", count, simd_width, pack_byte)
+                elif span == 4:
+                    load_x, scale, _ = digits[0]
+                    half = st.stratum_kind == StratumKind.FP16
+                    ty = "half" if half else "i8"
+                    divisor = em.f32_sel(em.f32_cmp("oeq", scale, zero), one, scale)
+
+                    def store4(col, values):
+                        packed = "undef"
+                        for j, x in enumerate(values):
+                            if half:
+                                v = em.op("half_q", f"fptrunc float {em.f32_div(x, divisor)} to half")
+                            else:
+                                v = em.op("byte", f"fptosi float {quant(x, scale, limit)} to i8")
+                            packed = em.op("pack", f"insertelement <4 x {ty}> {packed}, {ty} {v}, i32 {j}")
+                        idx = data_index(st, "%row_idx", col)
+                        dst = em.op("dst", f"getelementptr {ty}, {ty} addrspace(1)* %{data}, i64 {idx}")
+                        ptr = em.op("dst4", f"bitcast {ty} addrspace(1)* {dst} to <4 x {ty}> addrspace(1)*")
+                        em.emit(f"  store <4 x {ty}> {packed}, <4 x {ty}> addrspace(1)* {ptr}, align 4")
+
+                    if lane_columns:
+                        for j in range(0, per_lane, 4):
+                            store4(lane_columns[j], map(load_x, lane_columns[j:j+4]))
+                    else:
+                        def write4(i, _):
+                            col = em.i32_mul(i, 4)
+                            store4(col, load4("%row_idx", col))
+                        em.emit_for_loop(lane, k // 4, width, write4)
                 elif pairs:
                     load_x, scale, _ = digits[0]
                     divisor = em.f32_sel(em.f32_cmp("oeq", scale, zero), one, scale)
@@ -604,7 +679,7 @@ def emit_activation_seam(
                     for i in lane_columns:
                         write(i, ())
                 else:
-                    em.emit_for_loop("%lane", length, simd_width, write)
+                    em.emit_for_loop(lane, length, width, write)
 
             encode_block(group, ())
 

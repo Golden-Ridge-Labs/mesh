@@ -15,6 +15,24 @@ if TYPE_CHECKING:
     from .hardware_model import NodeArch
 
 
+def persistent_state_words(cu, cap, ring_in, ring_out):
+    # CTRL, PTR_TAB, active ring pointers, sequence and barrier sense.
+    pointers = 2 + bool(ring_in) + bool(ring_out)
+    return ceil((pointers * cap.pointer_bytes + 2 * 4) / cu.reg_word_bytes)
+
+
+def persistent_sram(frame, grid, nsg, worksteal, probe):
+    # Aliased helper frame plus the i32 abort, command, tile and domain arrays.
+    return frame + 4 * (1 + 2 * (grid == 1) + (nsg > 1) * (int(worksteal) + 3 * probe))
+
+
+def sm120_warp_grid(bm: int, bn: int, n_warps: int, mma_m: int, mma_n: int) -> tuple[int, int] | None:
+    """Minimize replicated A and B fragment rows over integral MMA grids."""
+    grids = ((wm, n_warps // wm) for wm in range(1, n_warps + 1) if n_warps % wm == 0)
+    return min(((wm, wn) for wm, wn in grids if bm % (wm * mma_m) == bn % (wn * mma_n) == 0),
+               key=lambda g: (bm * g[1] + bn * g[0], -g[0]), default=None)
+
+
 @dataclass(frozen=True)
 class KChunkStage:
     chunk_k: int
@@ -67,6 +85,10 @@ class ProductSchedule:
     scale_planes: int
     direct_scale: bool
     fold_sram_bytes_per_tile: int
+    device_i4: bool
+    aliases_owner: bool
+    partial_tiles: int
+    pack: int
 
     def physical_mma_macs(self) -> int:
         return self.tiles * self.native_mma_instructions_per_tile * self.mma_m * self.mma_n * self.mma_k
@@ -86,6 +108,12 @@ class ScheduledTileProgram:
     products: tuple[ProductSchedule, ...]
     n_active_rows: int
 
+    def accumulator_words(self, threads: int) -> int:
+        area = self.bm * self.bn
+        return ceil(area / threads) + max((
+            p.partial_tiles * ceil(area / (threads * p.pack)) for p in self.products
+        ), default=0)
+
     def physical_mma_macs(self) -> int:
         return sum(p.physical_mma_macs() for p in self.products)
 
@@ -102,6 +130,11 @@ class ScheduledTileProgram:
 
     def fold_sram_bytes(self) -> int:
         return sum(p.tiles * p.fold_sram_bytes_per_tile for p in self.products)
+
+    def unpack_sram_bytes(self) -> int:
+        return sum(2 * p.k_len * (self.m * self.grid_n * bool(p.stage.unpack_a_bytes)
+                                  + self.n_active_rows * self.grid_m * bool(p.stage.unpack_w_bytes))
+                   for p in self.products)
 
     def unpack_ops(self) -> int:
         return sum(p.unpack for p in self.products)
@@ -267,7 +300,12 @@ def schedule_stratum_contraction(
         planes = scale_planes(a, term.a_stratum != term.w_stratum)
         scales = 0 if direct or is_sm120 else 4 * planes * (bm + bn) * (2 if fused else 1)
         ab, wb = a.residual_bits, w.weight_bits
-        ua, uw = ab < 8, wb < 8
+        device_i4 = (ts.device_i4 and not is_sm120 and len(ts.products) == 1
+                     and w.stratum_kind == StratumKind.DIRECT_I8 and wb == 4 and ab == 8
+                     and not isinstance(w.codec, StreamLutCode) and w.residual_of is None
+                     and not w.sparse_count and not rad and not oz and k % ak == block % ak == 0
+                     and k % 2 == block % 2 == 0)
+        ua, uw = ab < 8, wb < 8 and not device_i4
         if fused:
             ua = uw = ts.strata[ts.products[1].w_stratum].residual_bits < 8
         stage = _stage(block, ak, sram_bytes, 4 * bm * bn * exchange, scales, blocks,
@@ -316,7 +354,9 @@ def schedule_stratum_contraction(
         elif packed:
             barriers = 2 * blocks * grid_rows * grid_cols
         lut = isinstance(w.codec, StreamLutCode)
-        ops = unpack_operations(ab, m * gn, k, True, False) + unpack_operations(wb, active * gm, k, w.residual_of is not None, lut)
+        ops = unpack_operations(ab, m * gn, k, True, False)
+        if not device_i4:
+            ops += unpack_operations(wb, active * gm, k, w.residual_of is not None, lut)
         elem = 2 if operand in (HwOperand.BF16, HwOperand.F16) else 1
         sa = 2 if a.activation_scale_type(ts) == ExecCodomain.F16 else 4
         sw = weight_scale_bytes(w, term.w_coarse)
@@ -330,11 +370,15 @@ def schedule_stratum_contraction(
         # and reads one FP32 value for each redistributed element.
         scale_pairs = 0 if direct else planes * (2 if fused else 1)
         fold_bytes = 0 if is_sm120 else folds * bm * bn * 2 * 4 * (scale_pairs + exchange)
+        scaled = operand == HwOperand.I8 or a.scale_fmt is not None
+        alias = not exchange and not w.gain_stream and (not scaled or publish_scale)
+        partials = len(ts.products) if fused else (0 if alias else passes)
         products.append(ProductSchedule(
             i, term.a_stratum, term.w_stratum, k, block, chunk, am, an, ak, window, subdivisions,
             blocks, ceil(block / chunk), atoms * issues * passes, ab, wb, lut, w.sparse_count,
             ceil(barriers / blocks), folds * bm * bn, exchange, stage, tiles, barriers, ops,
-            0 if ax in seen_a else data_a, 0 if wx in seen_w else data_w, operand, planes, direct, fold_bytes))
+            0 if ax in seen_a else data_a, 0 if wx in seen_w else data_w, operand, planes, direct, fold_bytes,
+            device_i4, alias, partials, rp * cp))
         seen_a.add(ax)
         seen_w.add(wx)
     return ScheduledTileProgram(m, n, bm, bn, gm, gn, split_k, sram_bytes,

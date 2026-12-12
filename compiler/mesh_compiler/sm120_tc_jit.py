@@ -64,7 +64,6 @@ from .tile_monoid_ir import (
     MapCoordNode,
     ParetoTilePlan,
     TileMonoidProgram,
-    _solve_sm120_warp_grid,
     resolve_canonical_epilogue,
 )
 
@@ -224,26 +223,14 @@ def _build_smem_layout(
     return LayoutMorphism((int(rows), int(cols)), (int(cols), 1), int(elem_bytes), eff_bits, sbase, eff_shift)
 
 
-def _warp_layout(bm: int, bn: int, num_subgroups: int, warp_grid: tuple[int, int] = (0, 0)) -> tuple[int, int, int, int, int, int]:
-    wg_m, wg_n = int(warp_grid[0]), int(warp_grid[1])
-    if (wg_m, wg_n) != (0, 0):
-        wm, wn = wg_m, wg_n
-        if wm <= 0 or wn <= 0:
-            raise ValueError(f"warp_grid dimensions must be positive, got {warp_grid!r}")
-        if wm * wn != int(num_subgroups):
-            raise ValueError(f"Solved warp_grid={warp_grid!r} disagrees with num_subgroups={int(num_subgroups)}")
-    else:
-        nsg = int(num_subgroups)
-        if nsg <= 0:
-            raise ValueError(f"num_subgroups must be positive, got {nsg}")
-        solved_wg = _solve_sm120_warp_grid(bm, bn, nsg)
-        if solved_wg is None:
-            raise ValueError(f"No valid SM120 TC warp layout for bm={bm}, bn={bn}, num_subgroups={nsg}")
-        wm, wn = solved_wg
-    tm, tn = bm // wm // 16, bn // wn // 8
-    if tm <= 0 or tn <= 0 or wm * 16 * tm != bm or wn * 8 * tn != bn:
-        raise ValueError(f"Invalid SM120 TC warp layout ({wm}x{wn}) for tile {bm}x{bn}")
-    return wm, wn, wm * wn, wm * wn * 32, tm, tn
+def _warp_layout(bm: int, bn: int, plan: ParetoTilePlan) -> tuple[int, int, int, int, int, int]:
+    from .scheduled_tile_ir import sm120_warp_grid
+    mm, mn, width = plan.mma_layout
+    grid = sm120_warp_grid(bm, bn, plan.num_subgroups, mm, mn)
+    if grid is None or grid != plan.warp_grid:
+        raise ValueError(f"Inconsistent solved SM120 warp grid {plan.warp_grid} for {bm}x{bn}")
+    wm, wn = grid
+    return wm, wn, wm * wn, wm * wn * width, bm // wm // mm, bn // wn // mn
 
 
 # ---- 1. Shared TC GEMM Building Blocks ----
@@ -748,7 +735,7 @@ def _emit_unified_tc_gemm(
     eff_out_bf16 = False if eff_sk > 1 else _resolve_out_bf16(prog, out_bf16)
     eff_eps = () if eff_sk > 1 else _collect_epilogues(prog, epilogue_ops)
     ep_fn, ep_params, ep_feats, ep_call = _emit_epilogue_fn(eff_eps, res_is_bf16=eff_out_bf16)
-    wm, wn, total_warps, threads, tm, tn = _warp_layout(eff_bm, eff_bn, int(eff_plan.num_subgroups), eff_plan.warp_grid)
+    wm, wn, total_warps, threads, tm, tn = _warp_layout(eff_bm, eff_bn, eff_plan)
 
     # Mode A: Ozaki-III / Ozaki-IIIC multi-slice s8 CRT contraction (zero plan clamps)
     if tspec is not None and isinstance(tspec.ozaki_spec, OzakiCrtCode):

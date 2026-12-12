@@ -71,7 +71,7 @@ class _Body:
     def jump(self, name):
         self.emit(f"  br label %{name}")
 
-    def loop(self, tag, start, limit, step, body):
+    def loop(self, tag, start, limit, step, body, *, unroll_full=False):
         pred = self.block
         self.jump(tag)
         self.label(tag)
@@ -83,7 +83,7 @@ class _Body:
         self.jump(f"{tag}_latch")
         self.label(f"{tag}_latch")
         self.emit(f"  %{tag}_next = add nuw i32 {i}, {advance if step is None else step}")
-        self.jump(tag)
+        self.emit(f"  br label %{tag}" + (", !llvm.loop !99" if unroll_full else ""))
         self.label(f"{tag}_end")
 
     def ptr(self, ty, space, base, index):
@@ -195,15 +195,15 @@ def _emit_unpack(b, stream, st, bits, data, buf, k, offset, width, origin, exten
                 start = b.value(f"mul nuw i32 {row}, {stride}")
                 def expand_word(col):
                     expand(row, col, b.value(f"add nuw i32 {start}, {col}"))
-                b.loop(label + "_word", "%tid", stride, wg, expand_word)
+                b.loop(label + "_word", "%tid", stride, wg, expand_word, unroll_full=True)
             b.loop(label, 0, extent, 1, expand_row)
         else:
             def expand_word(i):
                 row = b.value(f"lshr i32 {i}, {stride.bit_length()-1}")
                 col = b.value(f"and i32 {i}, {stride-1}")
                 expand(row, col, i)
-            count = b.value(f"mul nuw i32 {extent}, {stride}")
-            b.loop(label, "%tid", count, wg, expand_word)
+            count = extent * stride if isinstance(extent, int) else b.value(f"mul nuw i32 {extent}, {stride}")
+            b.loop(label, "%tid", count, wg, expand_word, unroll_full=isinstance(count, int))
     else:
         # Partial packed bytes at either end of a ragged window.
         end = b.value(f"add nuw i32 {offset}, {width}")
@@ -298,7 +298,8 @@ def emit_stratum_gemm(
     if owner != ExecCodomain.I8 or not native_k or owner_k % native_k:
         owner_k = _BK_FULL
     single_chunked = len(schedule.products) == 1 and schedule.products[0].k_chunk < schedule.products[0].scale_block_k
-    acc_ct = _CtCfg(bm, bn, owner_k, dc[owner.value], dc[owner.value], dc["f32" if owner != ExecCodomain.I8 else "i32"],
+    owner_b = "i4" if any(p.device_i4 for p in schedule.products) else owner.value
+    acc_ct = _CtCfg(bm, bn, owner_k, dc[owner.value], dc[owner_b], dc["f32" if owner != ExecCodomain.I8 else "i32"],
                     mode=int(owner != ExecCodomain.I8 or single_chunked))
     words = schedule.sram_bytes // 4
     if sram_bytes is not None and 4 * words > sram_bytes:
@@ -344,11 +345,7 @@ def emit_stratum_gemm(
     b.emit(_ct_setup(acc_ct, "%acc_raw", "%acc_desc", acc_desc, "%nt", "%acc_base", "%acc_ne", "acc"))
     acc_count = b.value("zext i16 %acc_ne to i32")
 
-    first = ts.products[0] if ts.products else None
-    uniform = (len(ts.products) == 1 and not exchanges[0]
-               and not ts.strata[first.w_stratum].gain_stream
-               and all(ts.strata[i].single_scale(ts.strata[i].k_len)
-                       for i in (first.a_stratum, first.w_stratum)))
+    uniform = len(schedule.products) == 1 and schedule.products[0].aliases_owner and schedule.products[0].direct_scale
     native_int = uniform and owner == ExecCodomain.I8
     publish_scale = None
     if owner == ExecCodomain.I8 and not native_int:
@@ -409,15 +406,15 @@ def emit_stratum_gemm(
         scheduled = schedule.products[pi]
         chunk = scheduled.k_chunk
         chunked = chunk < scheduled.scale_block_k
-        ct = _CtCfg(bm // ra, bn // rw, _BK_FULL if exchanges[pi] else owner_k, dc[atom.value], dc[atom.value], dc["f32" if atom != ExecCodomain.I8 else "i32"], mode=int(chunked))
+        b_type = "i4" if scheduled.device_i4 else atom.value
+        ct = _CtCfg(bm // ra, bn // rw, _BK_FULL if exchanges[pi] else owner_k, dc[atom.value], dc[b_type], dc["f32" if atom != ExecCodomain.I8 else "i32"], mode=int(chunked))
         tag = f"p{pi}"
         desc, raw, base = f"%{tag}_desc", f"%{tag}_raw", f"%{tag}_base"
         global_desc, szfn = f"@{name}_{tag}_desc", f"@{name}_{tag}_size"
         same_owner = not exchanges[pi]
         has_scales = atom == ExecCodomain.I8 or ast.scale_fmt is not None
         direct = scheduled.direct_scale
-        first_half = direct and atom == ExecCodomain.F16 and pi == 0
-        native_accumulate = uniform or (same_owner and not wst.gain_stream and (not has_scales or first_half))
+        native_accumulate = scheduled.aliases_owner
         if native_accumulate:
             desc, raw, base = "%acc_desc", "%acc_raw", "%acc_base"
         else:
@@ -470,8 +467,11 @@ def emit_stratum_gemm(
                     scale = stream(prefix + suffix, scale_ty, StreamBinding(side, path + suffix))
                 origin, ext, _, _ = axes[side]
                 physical_origin = b.value(f"udiv i32 {origin}, {pack}")
-                rounded = b.value(f"add nuw i32 {ext}, {pack - 1}")
-                physical_ext = b.value(f"udiv i32 {rounded}, {pack}")
+                if isinstance(ext, int):
+                    physical_ext = (ext + pack - 1) // pack
+                else:
+                    rounded = b.value(f"add nuw i32 {ext}, {pack - 1}")
+                    physical_ext = b.value(f"udiv i32 {rounded}, {pack}")
                 operands[key] = (data, scale, scale_ty, physical_origin, physical_ext)
                 if has_scales and not direct:
                     scale_buffers[key] = b.ptr("float", 3, workspace, scale_base)
@@ -566,8 +566,9 @@ def emit_stratum_gemm(
                         p = b.ptr("float", 3, scale_buffers[key], pos)
                         b.emit(f"  store float {value}, float addrspace(3)* {p}")
 
-                count = b.value(f"mul nuw i32 {ext}, {preload_count}")
-                b.loop(f"{tag}_{side}{key[1]}_sc", "%tid", count, wg, preload)
+                count = (ext * preload_count if isinstance(ext, int) and isinstance(preload_count, int)
+                         else b.value(f"mul nuw i32 {ext}, {preload_count}"))
+                b.loop(f"{tag}_{side}{key[1]}_sc", "%tid", count, wg, preload, unroll_full=isinstance(count, int))
 
             if has_scales and not direct:
                 group_span = batch * block
@@ -608,7 +609,7 @@ def emit_stratum_gemm(
                 for key, (data, _, _, origin, extent) in operands.items():
                     st = ts.strata[key[1]]
                     bits = st.weight_bits if key[0] == OperandSide.W else st.residual_bits
-                    if bits == 8:
+                    if bits == 8 or scheduled.device_i4:
                         continue
                     buf = b.ptr("float", 3, workspace, cursor)
                     cursor += (axes[key[0]][2] * chunk + 3) // 4
@@ -621,7 +622,7 @@ def emit_stratum_gemm(
 
                 for mi, (craw, cbase) in enumerate(tiles):
                     term_index, modulus_index = divmod(mi, len(moduli))
-                    run = _NAX_OP_RUN[(atom.value, atom.value)]
+                    run = _NAX_OP_RUN[(atom.value, b_type)]
                     for key, tag_ab in zip(term_keys[term_index], ("A", "B")):
                         side = key[0]
                         data, _, _, row0, extent = operands[key]
@@ -647,10 +648,12 @@ def emit_stratum_gemm(
                             r = b.value(f"add nuw i64 {row64}, {modulus_index * ((dim + pack - 1) // pack)}")
                             off = b.value(f"mul nuw i64 {r}, {k}")
                             off = b.value(f"add nuw i64 {off}, {offset64}")
+                        if scheduled.device_i4 and side == OperandSide.W:
+                            off = b.value(f"lshr i64 {off}, 1")
                         ptr = b.value(f"getelementptr inbounds {ty}, {ty} addrspace(1)* {data}, i64 {off}")
                         if ty != "i8":
                             ptr = b.value(f"bitcast {ty} addrspace(1)* {ptr} to i8 addrspace(1)*")
-                        b.emit(_emit_tensor_init_2d(tag_ab, ptr, width, extent, 1, stride, tc[atom.value]))
+                        b.emit(_emit_tensor_init_2d(tag_ab, ptr, width, extent, 1, stride, tc[b_type if side == OperandSide.W else atom.value]))
                     b.emit(_ct_run(run, overwrite if first_chunk else desc, "%tA_raw", "%tB_raw", cbase, "%nt"))
                 if chunked:
                     b.barrier()

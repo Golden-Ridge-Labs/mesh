@@ -3861,6 +3861,7 @@ class CodecTransducerSpec:
     codebook_group_dim: int = 1
     is_hadamard: bool = False
     unfolded_diag: bool = False
+    device_i4: bool = False
     direct_hw_i4: bool = False
     direct_hw_i8: bool = False
     uses_e4m3_scale: bool = False
@@ -4371,7 +4372,7 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
         bilinear_terms=to_bilinear_terms(codec, total_width=int(k_dim) or None),
         codebook_space_s=cb_s, codebook_group_dim=cb_g,
         is_hadamard=is_had_top, unfolded_diag=unfolded_diag,
-        direct_hw_i4=dir_i4, direct_hw_i8=dir_i8, uses_e4m3_scale=uses_e4m3_any,
+        device_i4=hw_i4_ok, direct_hw_i4=dir_i4, direct_hw_i8=dir_i8, uses_e4m3_scale=uses_e4m3_any,
         is_direct_bf16=is_direct_bf16, is_direct_f32=is_direct_f32,
         peak_live_vregs=peak_vregs, num_input_streams=len(micro_top.inputs),
         final_gain_path=final_gain_path,
@@ -4529,17 +4530,21 @@ def describe_transducer_footprint(
             sram_b = stages * (bm + bn) * bk + lut_b
         else:
             sram_b = sm120_staged_workspace(spec, bm, bn, bk, stages, ec, lut_b)
-        wm_r = max(1, int(math.isqrt(nsg)))
-        while wm_r > 1 and (nsg % wm_r) != 0:
-            wm_r -= 1
-        wn_r = max(1, nsg // wm_r)
-        k_frag = min(bk, 32)
-        if mr is not None and ec == ExecCodomain.I8:
-            mr_frag_regs = int(((wn_r * bm + wm_r * bn) * k_frag / 4.0 + threads - 1) // threads)
-            est_regs = min(cu.max_regs_per_thread + 64, ((bm * bn + threads - 1) // threads) * (mr.row_pack * mr.col_pack + 1) + mr_frag_regs + frame_regs + decode_vregs)
-        else:
-            frag_regs = int(((wn_r * bm * ab_bpe + wm_r * bn * max(0.5, wb_bpe)) * k_frag / 4.0 + threads - 1) // threads)
-            est_regs = min(cu.max_regs_per_thread + 64, (bm * bn + threads - 1) // threads + frag_regs + frame_regs + decode_vregs)
+        from .scheduled_tile_ir import sm120_warp_grid
+        from .hardware_model import CODOMAIN_TO_HW_OPERAND
+        mma = cu.mma_for(CODOMAIN_TO_HW_OPERAND.get(ec, HwOperand.BF16)) or cu.mma_for(HwOperand.BF16)
+        grid = sm120_warp_grid(bm, bn, nsg, mma.tile_m, mma.tile_n)
+        if grid is None:
+            return None
+        wm_r, wn_r = grid
+        k_frag = min(bk, mma.tile_k)
+        radix = mr is not None and ec == ExecCodomain.I8
+        replicated = (wn_r * bm + wm_r * bn if radix else
+                      wn_r * bm * ab_bpe + wm_r * bn * wb_bpe)
+        fragment_words = math.ceil(replicated * k_frag / (threads * cu.reg_word_bytes))
+        tiles = mr.row_pack * mr.col_pack + 1 if radix else 1
+        accum_words = math.ceil(bm * bn * mma.acc_bits / (threads * cu.reg_word_bytes * 8))
+        est_regs = tiles * accum_words + fragment_words + frame_regs + decode_vregs
 
     if sram_b > cu.usable_sram_bytes or est_regs > cu.max_regs_per_thread:
         return None
