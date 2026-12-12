@@ -23,7 +23,7 @@
   2. Fix `codec_micro_ir.py`, `nax_activation.py`, `air_stratum_gemm.py`, `metal_solved_exec.py`, and `codec_optimizer.py` so `ATOM_ZERO` strata emit **0 contraction products**, **0 packed weight bytes**, and **0 activation encode work**, preserving exact K support maps through `BlockSplit`!
   3. Implement structural **dead N-row elimination** (explicit N-row support map: dead/negligible output rows store `0` weight bytes, execute `0` MMA work, and scatter/zero-fill output rows cleanly in the epilogue)!
   4. Verify on Metal: `50% dead K + 5% outliers`, `30% dead K`, `70% dead K`, `50% dead N rows`, and `50% 1e-5 energy K` assign `ATOM_ZERO` (`0 bpe`, `0 FLOPs`) to dead/negligible support with exact numerical verification!
-- [\] **Z3 (Unify Sub-Byte Bulk & Outlier Codecs in Measured Search & Lowering: `int4`/`int2`, `StreamLutCode`, `RVQ`, `SparseOutlier`, Proven `MixedRadixPack` — `gpt-6.3-astra`):**
+- [X] **Z3 (Unify Sub-Byte Bulk & Outlier Codecs in Measured Search & Lowering: `int4`/`int2`, `StreamLutCode`, `RVQ`, `SparseOutlier`, Proven `MixedRadixPack` — `gpt-6.3-astra`):**
   1. Admit standalone sub-byte block codecs (`int4_bk64`/`int4_bk128`/`int4_bk512` at `4.03–4.25 bpe`, `int2_bk64`/`int2_bk128`/`int2_bk512` at `2.03–2.25 bpe`), `StreamLutCode` (`lut2`/`lut4_16`/`rvq2_2b`/`rvq2_4b`), `SparseOutlier` (`topk` outlier separation + low-bit bulk), and proven carry-free `MixedRadixPack` (`1×2`, `2×2`, `2×3`) into `native_nax_codec_pool`, `contraction_strata`, pure K-space calibration (`codec_optimizer.py`), and executable AIR lowering (`air_stratum_gemm.py` / `nax_activation.py` / `metal_solved_exec.py`)!
   2. Remove the structural split preventing `BlockSplit` from composing `ATOM_ZERO` + sub-byte bulk (`int2`/`int4`/`StreamLutCode`/`MR`) + high-precision outlier strata (`int8`/`Residual`/`fp16`) under one unified rate-distortion objective!
   3. Verify on Metal across `ref_ridge_auto54_ht_m2048_4096` (`0.0185%` bulk energy), `50% dead + 5% outlier` matrices, and real checkpoint weights (`~/models/gemma-4-E2B-it` / DeepSeek-V4.1-Flash-1017): weights compress genuinely into **`2–5.5` weight bpe** where supported by the tensor spectrum while satisfying the `54 dB` budget!
@@ -33,7 +33,7 @@
 
 ## Z1 and Z2 evidence
 
-Independent Review #11 signed off Z2 (Codex gpt-6.3-astra session 01a26c2d, 03746077d, 2026-12-12, structural zero elimination). Z1 and Z3 remain pending independent review of the T6 changes in Checklist 15.
+Independent Review #11 signed off Z2 (Codex gpt-6.3-astra session 01a26c2d, 03746077d, 2026-12-12, structural zero elimination). Independent Review #13 signed off Z3 (Codex gpt-6.3-astra session 01a26c4b, fdc4b0d4b, 2026-12-12, unified bulk and outlier codecs). Z1 remains open for R13-1.
 
 Implementation `65f6ab0c8332daa165d8ebb32373840aa4e121b6`, 2026-12-12. The measurements below used an Apple M5 Max and nine Metal trials per program. Both native percentages divide mean logical throughput by the GPU INT8 peak of 131.072 TOP/s. Physical utilization counts scheduled products including packing, padding, windows and correction passes against the selected engine. These are schedule-derived counts. The host input was 32 bpe and the output was 16 bpe. Domain v12 records resident weight rate on the Pareto axis. The legacy graph rates were 19.200000 for BF16 and 14.568303 for HT.
 

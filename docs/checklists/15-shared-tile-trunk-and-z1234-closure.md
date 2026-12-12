@@ -6,7 +6,7 @@
 
 ## Checklist Items (Committed `[ ]` A Priori)
 
-- [\] **T1 (Close Review #10 Blockers on `Z1`, `Z2`, `Z3` — Exact Certification, Cancellation Safety, Zero Heuristic Pruning, Multi-Op Coupling Interface):**
+- [X] **T1 (Close Review #10 Blockers on `Z1`, `Z2`, `Z3` — Exact Certification, Cancellation Safety, Zero Heuristic Pruning, Multi-Op Coupling Interface):**
   1. **Z1 telemetry soundness (`bin/mesh_pareto_dist.py`):** Require real `weight_bytes` and `encoded_act_bpe` on successful ranks; fail loudly on missing telemetry instead of silently defaulting to `0.0`.
   2. **Z2 cancellation soundness (`codec_optimizer.py`, `codec_algebra.py`):** When the FP32 signal Gram cancels or its outward-rounded lower bound is non-positive / relative-error upper bound is `inf`, NEVER assign `rel_mse = 0.0` and NEVER insert `ATOM_ZERO` (or any uncertified candidate) into `points` before checking the outward-rounded upper bound. Independently verify on the Review #10 cancellation counterexample (`M=64, N=128, K=64`, `a = 1`, `w[:,0] = 1`, `w[:,1] = -1 + 2^-15`: `ATOM_ZERO` is NOT certified!).
   3. **Z3 no heuristic radix proxy (`codec_algebra.py`):** Delete `lambda r: (-r.k_window, 1/r.q_a_max + 1/r.q_w_max)` pre-measurement elimination; replace with mathematically lossless universal dominance over `(>= k_window, >= q_a_max, >= q_w_max, <= storage_bpe)` within identical `(row_pack, col_pack, unsigned_intra_block, phase_bits)`.
@@ -35,7 +35,11 @@
 
 - [\] **T6 (Independent Review #11, session `01a26c2d` on `03746077d`)** Unify mixed SM120 staging (B1), admit cancelling K runs (B2), preserve compact N supports (B3) and size row activation against register residency (B4).
 
-- [\] **T7 (Review #12)** Skip ZERO staging and CUDA pipelines (R12-1) and discover arbitrary cancelling K-block sets for joint codec assignment (R12-2).
+- [X] **T7 (Review #12)** Skip ZERO staging and CUDA pipelines (R12-1) and discover arbitrary cancelling K-block sets for joint codec assignment (R12-2).
+
+- [ ] **T8 (Review #13)** Share SM120 product passes (R13-1) and staging across planning, scheduling and CUDA emission (R13-2).
+
+Independent Review #13 signed off T1 (telemetry, cancellation and coupling) and T7 (ZERO staging and cancelling sets) (Codex gpt-6.3-astra session 01a26c4b, fdc4b0d4b, 2026-12-12).
 
 Independent Review #12 signed off T5 (Codex gpt-6.3-astra session 01a26c3e, b5a7ea29a, 2026-12-12, register accounting, native I4 lowering and row activation).
 
@@ -170,7 +174,7 @@ Used the vLLM environment with `PYTHONPATH=compiler:bin:/tmp` and `python -Bu` o
 
 ## T7 verification on M5 Max, 2026-12-12
 
-Implementation `b07adb2612e8e6062b5a12a5b5f07c267936c748`. Independent review of T7 is pending.
+Implementation `b07adb2612e8e6062b5a12a5b5f07c267936c748`.
 
 ### R12-1 and B1
 
