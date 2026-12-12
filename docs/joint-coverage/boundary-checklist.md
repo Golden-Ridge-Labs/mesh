@@ -307,8 +307,9 @@ The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with 
 
 - [ ] [BND114](boundaries.tsv#L115) [L39](../../compiler/mesh_compiler/dyadic_refinement.py#L39) `_run` · Specialization · N08
   - `any((a.dtype != torch.int64 or a.device.type != 'cpu' for a in args))`. Preserve lattice and radius semantics across carrier placement and RMS refinement.
-- [ ] [BND115](boundaries.tsv#L116) [L157](../../compiler/mesh_compiler/dyadic_refinement.py#L157) `Ball.rms` · Specialization · N08
-  - `self.r`. Preserve lattice and radius semantics across carrier placement and RMS refinement.
+- [X] [BND115](boundaries.tsv#L116) [L155](../../compiler/mesh_compiler/dyadic_refinement.py#L155) `Ball.rms` · Specialization · N08
+  - Independent review by Codex boundary agent, 628457518, 2026-12-12. Positive-epsilon RMS now carries input uncertainty through normalization. For a row of length k, energy E and coordinate radius r, Cauchy–Schwarz bounds the cross term by 2r√(kE). The squared perturbation lies in [0, kr²]. The inverse scale decreases over the resulting energy interval. Rounding the upper endpoint outward and applying the existing product radius encloses each result.
+  - Independent arithmetic check with `PYTHONPATH=compiler /Users/mdot/vllm/.venv/bin/python` compared 63,392 coordinates by exact signed integer inequalities after squaring. Widths 1, 2, 3 and 5, radii 0, 1, 17 and 2³⁰, epsilons 1e−5, 1e−6, 1 and 2⁻²⁴, and all combinations of negative, zero and positive endpoint perturbations passed. The implementer's M5 Max run reported that ood_00 went from the archived error to 31.6 dB in three dispatches with rolling seed 123 and two trials. This closes the nonzero-radius rejection for representable scales. Carrier limits remain under N08.
 
 ## compiler/mesh_compiler/fabric_flow_ir.py (6)
 
