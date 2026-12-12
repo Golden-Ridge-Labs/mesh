@@ -17,6 +17,12 @@ These findings apply to the named diagnostic only. A correct ABI check cannot es
 - **BND121**. This [source comment](../../compiler/mesh_compiler/fabric_flow_ir.py#L1670) cannot alter control flow. The enclosing solver builds W−1 reduce-scatter steps followed by W−1 gather steps. Runtime rank participation remains a separate D07 observation.
 - **BND250–251**. The [launch contract](../../compiler/mesh_compiler/vreg_verifier.py#L56) compares a specified block tuple with the required tuple. Shared memory must reach the fixed minimum and the shape-dependent requirement when supplied. Equality passes both checks. The [graph builder](../../compiler/mesh_compiler/sm120_backend.py#L1587) passes dimensions and bytes before descriptor construction, and the [runtime](../../compiler/mesh_compiler/sm120_nvrtc_runtime.py#L327) passes them before launch when a contract is present. Neither check proves device capacity, validates an absent contract or establishes recovery after a failed launch.
 
+### Review record
+
+BND007, BND012–015, BND055, BND075, BND121 and BND250–251 await independent review of the diagnostic reconciliation in 8abaa91f0. These ten entries concern the local checks and retired diagnostics. They do not certify a backend or a workload.
+
+On 2026-12-12, `python3` with `csv.DictReader`, `ast.parse` and `ast.unparse` matched the 251 archived IDs to their owners and normalized diagnostics on main, including the comment and changed guard above. Rechecking at ff5825b0b found the subsequent BND115 change in 628457518 and 12 shifted line numbers, updated below. With `PYTHONPATH=compiler:bin /Users/mdot/vllm/.venv/bin/python`, direct calls yielded one trial for a singleton sample, the three canonical geometry names from all three codes and eight aliases, and 64, 128, 68 and 52 bytes for 64 columns of wire formats 0–3. Empty and reversed K permutations were preserved. Empty products yielded a BF16 owner, zero exchanges and no residual fusion. A launch specifying (128, 1, 1) and 128 bytes met that block contract and the maximum of 64 static bytes and 4 × 32 shape-dependent bytes.
+
 ## How to read the entries
 
 The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with the same enclosing owner and normalized AST, one rewritten condition and one comment. Archived IDs link to original text. Source links below locate the current check at inspection time. A predicate gives the local branch, subject to earlier returns and enclosing dispatch. A textual fallthrough describes the remaining cases. The reference after each category identifies shared work in checklist 14. Multiple sites can be reconciled by one change.
@@ -52,7 +58,7 @@ The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with 
 
 ## bin/mesh_pareto_stats.py (1)
 
-- [ ] [BND007](boundaries.tsv#L8) [L162](../../bin/mesh_pareto_stats.py#L162) `KVectorMoments.from_samples` · Invariant · C08
+- [\] [BND007](boundaries.tsv#L8) [L162](../../bin/mesh_pareto_stats.py#L162) `KVectorMoments.from_samples` · Invariant · C08
   - `not samples`. The mean indexes the first sample or divides by n. One trial already has a separate covariance branch. The distributed and TP [failure paths](../../bin/mesh_pareto_dist.py#L1615) now retain zero trials, including [TP](../../bin/mesh_pareto_dist.py#L1722).
 
 ## compiler/mesh_compiler/abi_schema.py (10)
@@ -65,13 +71,13 @@ The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with 
   - Neither an integer mode nor a normalized index alias matched. Reconcile tile gather, scatter and contiguous encodings with indirect routing modes.
 - [ ] [BND011](boundaries.tsv#L12) [L601](../../compiler/mesh_compiler/abi_schema.py#L601) `resolve_tile_monoid_op` · Vocabulary · D13
   - Recognized monoid absent from the wire operation table. Map custom and product reductions through the same wire combine algebra as standard folds.
-- [ ] [BND012](boundaries.tsv#L13) [L762](../../compiler/mesh_compiler/abi_schema.py#L762) `wire_row_bytes` · Invariant · B05
+- [\] [BND012](boundaries.tsv#L13) [L762](../../compiler/mesh_compiler/abi_schema.py#L762) `wire_row_bytes` · Invariant · B05
   - `isinstance(wire_codec, bool)`. Preserve the integer ABI, canonical labels and documented aliases without accepting a boolean as a code.
-- [ ] [BND013](boundaries.tsv#L14) [L769](../../compiler/mesh_compiler/abi_schema.py#L769) `normalize_rope_layout` · Invariant · B05
+- [\] [BND013](boundaries.tsv#L14) [L769](../../compiler/mesh_compiler/abi_schema.py#L769) `normalize_rope_layout` · Invariant · B05
   - `isinstance(layout, bool)`. Preserve the integer ABI, canonical labels and documented aliases without accepting a boolean as a code.
-- [ ] [BND014](boundaries.tsv#L15) [L771](../../compiler/mesh_compiler/abi_schema.py#L771) `normalize_rope_layout` · Invariant · B05
+- [\] [BND014](boundaries.tsv#L15) [L771](../../compiler/mesh_compiler/abi_schema.py#L771) `normalize_rope_layout` · Invariant · B05
   - `layout not in ROPE_CODE_TO_LAYOUT`. Preserve the integer ABI, canonical labels and documented aliases without accepting a boolean as a code.
-- [ ] [BND015](boundaries.tsv#L16) [L774](../../compiler/mesh_compiler/abi_schema.py#L774) `normalize_rope_layout` · Invariant · B05
+- [\] [BND015](boundaries.tsv#L16) [L774](../../compiler/mesh_compiler/abi_schema.py#L774) `normalize_rope_layout` · Invariant · B05
   - String outside normalized layout aliases. Preserve the integer ABI, canonical labels and documented aliases without accepting a boolean as a code.
 - [ ] [BND016](boundaries.tsv#L17) [L791](../../compiler/mesh_compiler/abi_schema.py#L791) `kv_half_data_bytes` · Vocabulary · B04
   - `isinstance(bits, bool) or bits not in _SUPPORTED_KV_BITS or quantum * bits % 8 != 0`. Derive KV payload and scale bytes for every generated codec, including tail blocks.
@@ -157,7 +163,7 @@ The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with 
 
 ## compiler/mesh_compiler/air_stratum_gemm.py (4)
 
-- [ ] [BND055](boundaries.tsv#L56) [L221](../../compiler/mesh_compiler/air_stratum_gemm.py#L221) `emit_stratum_gemm` · Retired · Z2
+- [\] [BND055](boundaries.tsv#L56) [L221](../../compiler/mesh_compiler/air_stratum_gemm.py#L221) `emit_stratum_gemm` · Retired · Z2
   - `m is None`. The old product-count condition is gone. Only missing m triggers the replacement here. Follow zero initialization through publication below.
 - [ ] [BND056](boundaries.tsv#L57) [L223](../../compiler/mesh_compiler/air_stratum_gemm.py#L223) `emit_stratum_gemm` · Handoff · B03
   - `simd_width is None or simd_width <= 0`. Pass the target SIMD width through the solved launch.
@@ -209,7 +215,7 @@ The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with 
   - `self.mode == KVViewMode.SHARED_PAYLOAD_DUAL_VIEW and (not (self.has_k_norm or self.has_k_rope))`. Bind the actual shared normalized or rotary key view and its consumer.
 - [ ] [BND074](boundaries.tsv#L75) [L205](../../compiler/mesh_compiler/codec_algebra.py#L205) `CodecAtom.__post_init__` · Specialization · N01
   - `self.scale_fmt is not None and (self.kind not in (AtomKind.INT8, AtomKind.FP16, AtomKind.INT4, AtomKind.INT2) or self.scale_fmt not in INT8_SCALE_LAYOUTS)`. Preserve scale format and block geometry as a joint choice through packing.
-- [ ] [BND075](boundaries.tsv#L76) [L347](../../compiler/mesh_compiler/codec_algebra.py#L347) `_checked_k_permutation` · Invariant · N03
+- [\] [BND075](boundaries.tsv#L76) [L347](../../compiler/mesh_compiler/codec_algebra.py#L347) `_checked_k_permutation` · Invariant · N03
   - `perm and (len(perm) != width or set(perm) != set(range(width)))`. A length-K permutation covering K distinct indices is bijective. Empty means implicit identity. Both packing and transduction retain this choice.
 - [ ] [BND076](boundaries.tsv#L77) [L1177](../../compiler/mesh_compiler/codec_algebra.py#L1177) `_bpe_of` · Vocabulary · N01
   - Codec constructor outside this visitor. Reconcile the codec constructor set across rate, moments, roofline, adjoint, homomorphism, encode, decode and stream packing.
@@ -260,9 +266,9 @@ The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with 
   - `op.op != MicroOpKind.ADD`. Compare integer and floating codomains for each direction, atom, scale, transform and combine operation.
 - [ ] [BND098](boundaries.tsv#L99) [L3737](../../compiler/mesh_compiler/codec_micro_ir.py#L3737) `emit_codec_air_ssa` · Specialization · B02
   - No destination atom handler matched. Compare integer and floating codomains for each direction, atom, scale, transform and combine operation.
-- [ ] [BND099](boundaries.tsv#L100) [L4606](../../compiler/mesh_compiler/codec_micro_ir.py#L4606) `emit_waterfilling_dispatch_air_ssa` · Handoff · N06
+- [ ] [BND099](boundaries.tsv#L100) [L4635](../../compiler/mesh_compiler/codec_micro_ir.py#L4635) `emit_waterfilling_dispatch_air_ssa` · Handoff · N06
   - `nb == 0`. Retain a zero-work identity for empty data and prove nonempty legal tables reach both dispatchers.
-- [ ] [BND100](boundaries.tsv#L101) [L4708](../../compiler/mesh_compiler/codec_micro_ir.py#L4708) `emit_waterfilling_dispatch_cuda` · Handoff · N06
+- [ ] [BND100](boundaries.tsv#L101) [L4737](../../compiler/mesh_compiler/codec_micro_ir.py#L4737) `emit_waterfilling_dispatch_cuda` · Handoff · N06
   - `nb == 0`. Retain a zero-work identity for empty data and prove nonempty legal tables reach both dispatchers.
 
 ## compiler/mesh_compiler/codec_optimizer.py (10)
@@ -316,7 +322,7 @@ The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with 
   - `ref_arch is None`. Derive live nodes and directed links from measured topology and include the local-only alternative.
 - [ ] [BND120](boundaries.tsv#L121) [L2094](../../compiler/mesh_compiler/fabric_flow_ir.py#L2094) `solve_mixed_stratum_tp_plan` · Handoff · D07
   - `not inter_lks`. Derive live nodes and directed links from measured topology and include the local-only alternative.
-- [ ] [BND121](boundaries.tsv#L122) [L1670](../../compiler/mesh_compiler/fabric_flow_ir.py#L1670) `solve_collective_execution_plan` · Retired · D07
+- [\] [BND121](boundaries.tsv#L122) [L1670](../../compiler/mesh_compiler/fabric_flow_ir.py#L1670) `solve_collective_execution_plan` · Retired · D07
   - Comment only. The matched string is a comment inside solve_collective_execution_plan. The adjacent loop constructs actual ring stages.
 
 ## compiler/mesh_compiler/fx_lower.py (2)
@@ -525,23 +531,23 @@ The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with 
   - `eff is None`. Supply the priced subgroup, split and swizzle choices to every stage.
 - [ ] [BND208](boundaries.tsv#L209) [L214](../../compiler/mesh_compiler/sm120_tc_jit.py#L214) `_build_smem_layout` · Handoff · D09
   - `plan is None and (swizzle_bits is None or swizzle_base is None or swizzle_shift is None)`. Supply the priced subgroup, split and swizzle choices to every stage.
-- [ ] [BND209](boundaries.tsv#L210) [L736](../../compiler/mesh_compiler/sm120_tc_jit.py#L736) `_emit_unified_tc_gemm` · Specialization · B06
+- [ ] [BND209](boundaries.tsv#L210) [L757](../../compiler/mesh_compiler/sm120_tc_jit.py#L757) `_emit_unified_tc_gemm` · Specialization · B06
   - `(tspec is not None and isinstance(tspec.ozaki_spec, OzakiCrtCode)) and (eff_bk < 32 or eff_bk % 32 != 0)`. Price K steps and pipeline stages with register, shared memory and codec constraints before choosing a tile.
-- [ ] [BND210](boundaries.tsv#L211) [L738](../../compiler/mesh_compiler/sm120_tc_jit.py#L738) `_emit_unified_tc_gemm` · Specialization · B06
+- [ ] [BND210](boundaries.tsv#L211) [L759](../../compiler/mesh_compiler/sm120_tc_jit.py#L759) `_emit_unified_tc_gemm` · Specialization · B06
   - `(tspec is not None and isinstance(tspec.ozaki_spec, OzakiCrtCode)) and (eff_stages < 2)`. Price K steps and pipeline stages with register, shared memory and codec constraints before choosing a tile.
-- [ ] [BND211](boundaries.tsv#L212) [L914](../../compiler/mesh_compiler/sm120_tc_jit.py#L914) `_emit_unified_tc_gemm` · Specialization · B06
+- [ ] [BND211](boundaries.tsv#L212) [L935](../../compiler/mesh_compiler/sm120_tc_jit.py#L935) `_emit_unified_tc_gemm` · Specialization · B06
   - `(mr_entries) and (eff_bk < 32 or eff_bk % 32 != 0)`. Price K steps and pipeline stages with register, shared memory and codec constraints before choosing a tile.
-- [ ] [BND212](boundaries.tsv#L213) [L916](../../compiler/mesh_compiler/sm120_tc_jit.py#L916) `_emit_unified_tc_gemm` · Specialization · B06
+- [ ] [BND212](boundaries.tsv#L213) [L937](../../compiler/mesh_compiler/sm120_tc_jit.py#L937) `_emit_unified_tc_gemm` · Specialization · B06
   - `(mr_entries) and (eff_stages < 2)`. Price K steps and pipeline stages with register, shared memory and codec constraints before choosing a tile.
-- [ ] [BND213](boundaries.tsv#L214) [L921](../../compiler/mesh_compiler/sm120_tc_jit.py#L921) `_emit_unified_tc_gemm` · Specialization · B06
+- [ ] [BND213](boundaries.tsv#L214) [L942](../../compiler/mesh_compiler/sm120_tc_jit.py#L942) `_emit_unified_tc_gemm` · Specialization · B06
   - `(mr_entries) and (any((int(mc.row_pack) != ra or int(mc.col_pack) != rw for _, _, mc in mr_entries)))`. Retain heterogeneous pack factors and compatible matrix instructions or account for the cost of separate stages.
-- [ ] [BND214](boundaries.tsv#L215) [L1284](../../compiler/mesh_compiler/sm120_tc_jit.py#L1284) `_emit_unified_tc_gemm` · Specialization · B06
+- [ ] [BND214](boundaries.tsv#L215) [L1317](../../compiler/mesh_compiler/sm120_tc_jit.py#L1317) `_emit_unified_tc_gemm` · Specialization · B06
   - `is_w_mxfp8 and (not use_w8a8_mxfp8_tc)`. Retain heterogeneous pack factors and compatible matrix instructions or account for the cost of separate stages.
-- [ ] [BND215](boundaries.tsv#L216) [L1334](../../compiler/mesh_compiler/sm120_tc_jit.py#L1334) `_emit_unified_tc_gemm` · Specialization · B06
+- [ ] [BND215](boundaries.tsv#L216) [L1369](../../compiler/mesh_compiler/sm120_tc_jit.py#L1369) `_emit_unified_tc_gemm` · Specialization · B06
   - `(weight_micro is not None) and (eff_bk < 64 or eff_bk % 64 != 0)`. Price K steps and pipeline stages with register, shared memory and codec constraints before choosing a tile.
-- [ ] [BND216](boundaries.tsv#L217) [L1729](../../compiler/mesh_compiler/sm120_tc_jit.py#L1729) `_resolve_fa_config` · Specialization · B04
+- [ ] [BND216](boundaries.tsv#L217) [L1780](../../compiler/mesh_compiler/sm120_tc_jit.py#L1780) `_resolve_fa_config` · Specialization · B04
   - `require_bkv64 and (bq != 64 or bkv != 64)`. Include forward and backward attention geometries and tail handling in the shared schedule.
-- [ ] [BND217](boundaries.tsv#L218) [L1731](../../compiler/mesh_compiler/sm120_tc_jit.py#L1731) `_resolve_fa_config` · Specialization · B04
+- [ ] [BND217](boundaries.tsv#L218) [L1782](../../compiler/mesh_compiler/sm120_tc_jit.py#L1782) `_resolve_fa_config` · Specialization · B04
   - `bq != 64 or bkv not in (32, 64)`. Include forward and backward attention geometries and tail handling in the shared schedule.
 
 ## compiler/mesh_compiler/solved_graph_executor.py (2)
@@ -621,7 +627,7 @@ The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with 
 
 - [ ] [BND247](boundaries.tsv#L248) [L223](../../compiler/mesh_compiler/tile_monoid_ir.py#L223) `LayoutMorphism.emit_swizzle_expr` · Vocabulary · S05
   - `t not in ('cuda', 'msl', 'air')`. Preserve permutation and alignment when expressing the solved swizzle in each terminal.
-- [ ] [BND248](boundaries.tsv#L249) [L2368](../../compiler/mesh_compiler/tile_monoid_ir.py#L2368) `_price_tile_candidates` · Feasibility · J07
+- [ ] [BND248](boundaries.tsv#L249) [L2376](../../compiler/mesh_compiler/tile_monoid_ir.py#L2376) `_price_tile_candidates` · Feasibility · J07
   - `not cands`. Attach local failures to the candidate and reconsider the surviving joint plans before concluding infeasibility.
 
 ## compiler/mesh_compiler/tile_morphism_ir.py (1)
@@ -631,7 +637,7 @@ The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with 
 
 ## compiler/mesh_compiler/vreg_verifier.py (2)
 
-- [ ] [BND250](boundaries.tsv#L251) [L76](../../compiler/mesh_compiler/vreg_verifier.py#L76) `KernelLaunchContract.validate_launch` · Invariant · B07
+- [\] [BND250](boundaries.tsv#L251) [L76](../../compiler/mesh_compiler/vreg_verifier.py#L76) `KernelLaunchContract.validate_launch` · Invariant · B07
   - `self.required_block_dim is not None and block_dim is not None and (tuple((int(x) for x in block_dim)) != self.required_block_dim)`. Check the concrete launch against the selected block and memory floor. Distinguish local consistency from device capacity and plan recovery.
-- [ ] [BND251](boundaries.tsv#L252) [L82](../../compiler/mesh_compiler/vreg_verifier.py#L82) `KernelLaunchContract.validate_launch` · Invariant · B07
+- [\] [BND251](boundaries.tsv#L252) [L82](../../compiler/mesh_compiler/vreg_verifier.py#L82) `KernelLaunchContract.validate_launch` · Invariant · B07
   - `int(smem_bytes) < need`. Check the concrete launch against the selected block and memory floor. Distinguish local consistency from device capacity and plan recovery.
