@@ -66,22 +66,20 @@ Two pure, rank-invariant lookup APIs replace all hardcoded constants and EWMA ov
        link_gen: str           # "tb4" | "tb5" | "eth"
        transport: str          # "direct-nhi" | "ibv"
        bandwidth_bps: int      # 40_000_000_000 or 80_000_000_000
-       effective_bw_gbs: float # calibrated unidirectional wire payload GB/s
-       hop_alpha_us: float     # calibrated 1-hop wire latency (µs)
-       post_alpha_us: float    # calibrated doorbell/WR post latency (µs)
+       effective_bw_gbs: float # nominal unidirectional capacity in decimal GB/s
+       hop_alpha_us: float     # modeled one-hop lower bound (µs)
+       post_alpha_us: float    # modeled post lower bound (µs)
        lane_wr_depth: int      # hardware/driver WR ring depth
        db_gather_alpha_us: float
 
    resolve_link_transport_profile(bandwidth_bps: int, transport: str) -> LinkTransportProfile
    ```
-   Calibrated deterministic profiles (measured on live M6 TB4 and M4/M5 TB5 hardware):
-
-   | Cell | `bandwidth_bps` | `effective_bw_gbs` | `hop_alpha_us` | `post_alpha_us` | `lane_wr_depth` | `db_gather_alpha_us` |
-   |---|---:|---:|---:|---:|---:|---:|
-   | `tb4` + `ibv` | `40e9` | `4.74` | `4.92` | `0.190` | `256` | `8.0` |
-   | `tb4` + `direct-nhi` | `40e9` | `4.74` | `2.60` | `0.015` | `254` | `2.0` |
-   | `tb5` + `ibv` | `80e9` | `9.48` | `4.40` | `0.190` | `256` | `8.0` |
-   | `tb5` + `direct-nhi` | `80e9` | `9.48` | `2.35` | `0.015` | `254` | `2.0` |
+   The 2026-12-12 [evidence rule](SPEC-13-annotated-program-and-joint-allocation.md#direction-of-evidence--2026-12-12)
+   supersedes the measured profile table. Use negotiated bits per second,
+   transport kind and queue resources. TB4 and TB5 nominal 40 and 80 Gbit/s
+   yield 5 and 10 decimal GB/s of wire capacity. A missing startup bound
+   contributes zero to the lower bound. Actual startup remains unknown.
+   Per-port timing observations remain available to external reporting.
 
 3. **Rank-invariant `DmaDriverCaps`:**
    ```python

@@ -19,7 +19,7 @@ These findings apply to the named diagnostic only. A correct ABI check cannot es
 
 ### Review record
 
-BND007, BND012–015, BND055, BND075, BND121 and BND250–251 await independent review of the diagnostic reconciliation in 8abaa91f0. These ten entries concern the local checks and retired diagnostics. They do not certify a backend or a workload.
+BND007, BND012–015, BND055, BND075, BND121 and BND250–251 passed independent review by Codex parent on 2026-12-12 for 8abaa91f0 and 71181f35d. I checked the sample denominator, ABI mappings, product loop, permutation predicate, ring iteration count and launch contract against the evidence below. These ten entries concern the local checks and retired diagnostics. They do not certify a backend or a workload.
 
 On 2026-12-12, `python3` with `csv.DictReader`, `ast.parse` and `ast.unparse` matched the 251 archived IDs to their owners and normalized diagnostics on main, including the comment and changed guard above. Rechecking at ff5825b0b found the subsequent BND115 change in 628457518 and 12 shifted line numbers, updated below. With `PYTHONPATH=compiler:bin /Users/mdot/vllm/.venv/bin/python`, direct calls yielded one trial for a singleton sample, the three canonical geometry names from all three codes and eight aliases, and 64, 128, 68 and 52 bytes for 64 columns of wire formats 0–3. Empty and reversed K permutations were preserved. Empty products yielded a BF16 owner, zero exchanges and no residual fusion. A launch specifying (128, 1, 1) and 128 bytes met that block contract and the maximum of 64 static bytes and 4 × 32 shape-dependent bytes.
 
@@ -58,7 +58,7 @@ The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with 
 
 ## bin/mesh_pareto_stats.py (1)
 
-- [\] [BND007](boundaries.tsv#L8) [L162](../../bin/mesh_pareto_stats.py#L162) `KVectorMoments.from_samples` · Invariant · C08
+- [X] [BND007](boundaries.tsv#L8) [L162](../../bin/mesh_pareto_stats.py#L162) `KVectorMoments.from_samples` · Invariant · C08
   - `not samples`. The mean indexes the first sample or divides by n. One trial already has a separate covariance branch. The distributed and TP [failure paths](../../bin/mesh_pareto_dist.py#L1615) now retain zero trials, including [TP](../../bin/mesh_pareto_dist.py#L1722).
 
 ## compiler/mesh_compiler/abi_schema.py (10)
@@ -71,13 +71,13 @@ The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with 
   - Neither an integer mode nor a normalized index alias matched. Reconcile tile gather, scatter and contiguous encodings with indirect routing modes.
 - [ ] [BND011](boundaries.tsv#L12) [L601](../../compiler/mesh_compiler/abi_schema.py#L601) `resolve_tile_monoid_op` · Vocabulary · D13
   - Recognized monoid absent from the wire operation table. Map custom and product reductions through the same wire combine algebra as standard folds.
-- [\] [BND012](boundaries.tsv#L13) [L762](../../compiler/mesh_compiler/abi_schema.py#L762) `wire_row_bytes` · Invariant · B05
+- [X] [BND012](boundaries.tsv#L13) [L762](../../compiler/mesh_compiler/abi_schema.py#L762) `wire_row_bytes` · Invariant · B05
   - `isinstance(wire_codec, bool)`. Preserve the integer ABI, canonical labels and documented aliases without accepting a boolean as a code.
-- [\] [BND013](boundaries.tsv#L14) [L769](../../compiler/mesh_compiler/abi_schema.py#L769) `normalize_rope_layout` · Invariant · B05
+- [X] [BND013](boundaries.tsv#L14) [L769](../../compiler/mesh_compiler/abi_schema.py#L769) `normalize_rope_layout` · Invariant · B05
   - `isinstance(layout, bool)`. Preserve the integer ABI, canonical labels and documented aliases without accepting a boolean as a code.
-- [\] [BND014](boundaries.tsv#L15) [L771](../../compiler/mesh_compiler/abi_schema.py#L771) `normalize_rope_layout` · Invariant · B05
+- [X] [BND014](boundaries.tsv#L15) [L771](../../compiler/mesh_compiler/abi_schema.py#L771) `normalize_rope_layout` · Invariant · B05
   - `layout not in ROPE_CODE_TO_LAYOUT`. Preserve the integer ABI, canonical labels and documented aliases without accepting a boolean as a code.
-- [\] [BND015](boundaries.tsv#L16) [L774](../../compiler/mesh_compiler/abi_schema.py#L774) `normalize_rope_layout` · Invariant · B05
+- [X] [BND015](boundaries.tsv#L16) [L774](../../compiler/mesh_compiler/abi_schema.py#L774) `normalize_rope_layout` · Invariant · B05
   - String outside normalized layout aliases. Preserve the integer ABI, canonical labels and documented aliases without accepting a boolean as a code.
 - [ ] [BND016](boundaries.tsv#L17) [L791](../../compiler/mesh_compiler/abi_schema.py#L791) `kv_half_data_bytes` · Vocabulary · B04
   - `isinstance(bits, bool) or bits not in _SUPPORTED_KV_BITS or quantum * bits % 8 != 0`. Derive KV payload and scale bytes for every generated codec, including tail blocks.
@@ -163,7 +163,7 @@ The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with 
 
 ## compiler/mesh_compiler/air_stratum_gemm.py (4)
 
-- [\] [BND055](boundaries.tsv#L56) [L221](../../compiler/mesh_compiler/air_stratum_gemm.py#L221) `emit_stratum_gemm` · Retired · Z2
+- [X] [BND055](boundaries.tsv#L56) [L221](../../compiler/mesh_compiler/air_stratum_gemm.py#L221) `emit_stratum_gemm` · Retired · Z2
   - `m is None`. The old product-count condition is gone. Only missing m triggers the replacement here. Follow zero initialization through publication below.
 - [ ] [BND056](boundaries.tsv#L57) [L223](../../compiler/mesh_compiler/air_stratum_gemm.py#L223) `emit_stratum_gemm` · Handoff · B03
   - `simd_width is None or simd_width <= 0`. Pass the target SIMD width through the solved launch.
@@ -215,7 +215,7 @@ The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with 
   - `self.mode == KVViewMode.SHARED_PAYLOAD_DUAL_VIEW and (not (self.has_k_norm or self.has_k_rope))`. Bind the actual shared normalized or rotary key view and its consumer.
 - [ ] [BND074](boundaries.tsv#L75) [L205](../../compiler/mesh_compiler/codec_algebra.py#L205) `CodecAtom.__post_init__` · Specialization · N01
   - `self.scale_fmt is not None and (self.kind not in (AtomKind.INT8, AtomKind.FP16, AtomKind.INT4, AtomKind.INT2) or self.scale_fmt not in INT8_SCALE_LAYOUTS)`. Preserve scale format and block geometry as a joint choice through packing.
-- [\] [BND075](boundaries.tsv#L76) [L347](../../compiler/mesh_compiler/codec_algebra.py#L347) `_checked_k_permutation` · Invariant · N03
+- [X] [BND075](boundaries.tsv#L76) [L347](../../compiler/mesh_compiler/codec_algebra.py#L347) `_checked_k_permutation` · Invariant · N03
   - `perm and (len(perm) != width or set(perm) != set(range(width)))`. A length-K permutation covering K distinct indices is bijective. Empty means implicit identity. Both packing and transduction retain this choice.
 - [ ] [BND076](boundaries.tsv#L77) [L1177](../../compiler/mesh_compiler/codec_algebra.py#L1177) `_bpe_of` · Vocabulary · N01
   - Codec constructor outside this visitor. Reconcile the codec constructor set across rate, moments, roofline, adjoint, homomorphism, encode, decode and stream packing.
@@ -323,7 +323,7 @@ The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with 
   - `ref_arch is None`. Derive live nodes and directed links from measured topology and include the local-only alternative.
 - [ ] [BND120](boundaries.tsv#L121) [L2094](../../compiler/mesh_compiler/fabric_flow_ir.py#L2094) `solve_mixed_stratum_tp_plan` · Handoff · D07
   - `not inter_lks`. Derive live nodes and directed links from measured topology and include the local-only alternative.
-- [\] [BND121](boundaries.tsv#L122) [L1670](../../compiler/mesh_compiler/fabric_flow_ir.py#L1670) `solve_collective_execution_plan` · Retired · D07
+- [X] [BND121](boundaries.tsv#L122) [L1670](../../compiler/mesh_compiler/fabric_flow_ir.py#L1670) `solve_collective_execution_plan` · Retired · D07
   - Comment only. The matched string is a comment inside solve_collective_execution_plan. The adjacent loop constructs actual ring stages.
 
 ## compiler/mesh_compiler/fx_lower.py (2)
@@ -638,7 +638,7 @@ The source pass on main at 6ef0ae853 found 249 matching Python diagnostics with 
 
 ## compiler/mesh_compiler/vreg_verifier.py (2)
 
-- [\] [BND250](boundaries.tsv#L251) [L76](../../compiler/mesh_compiler/vreg_verifier.py#L76) `KernelLaunchContract.validate_launch` · Invariant · B07
+- [X] [BND250](boundaries.tsv#L251) [L76](../../compiler/mesh_compiler/vreg_verifier.py#L76) `KernelLaunchContract.validate_launch` · Invariant · B07
   - `self.required_block_dim is not None and block_dim is not None and (tuple((int(x) for x in block_dim)) != self.required_block_dim)`. Check the concrete launch against the selected block and memory floor. Distinguish local consistency from device capacity and plan recovery.
-- [\] [BND251](boundaries.tsv#L252) [L82](../../compiler/mesh_compiler/vreg_verifier.py#L82) `KernelLaunchContract.validate_launch` · Invariant · B07
+- [X] [BND251](boundaries.tsv#L252) [L82](../../compiler/mesh_compiler/vreg_verifier.py#L82) `KernelLaunchContract.validate_launch` · Invariant · B07
   - `int(smem_bytes) < need`. Check the concrete launch against the selected block and memory floor. Distinguish local consistency from device capacity and plan recovery.

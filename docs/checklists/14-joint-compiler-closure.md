@@ -2,6 +2,10 @@
 
 Use the [coverage audit](../joint-coverage/README.md) for the 72 original findings and [checklist 13](13-true-compression-dead-zero-and-native-mma-flops.md) for the four subsequent commitments. Heading labels describe their state at inventory time. Each box below tracks a separate obligation in the integrated pipeline. A risk calls for investigation, an evidence gap for measurement, and a research claim for a discriminating comparison. A negative result can resolve a question while leaving a performance target open.
 
+[Timing evidence rule](../../design/SPEC-13-annotated-program-and-joint-allocation.md#direction-of-evidence--2026-12-12) · [Implementation and review record](../joint-coverage/capability-evidence.md)
+
+All solver time objectives are analytical. Calibration below concerns numerical error on present operands. Elapsed times belong to external reports only.
+
 ## Work together
 
 Run these combinations through the ordinary compiler. Use the same annotated program, inputs, target resources and observable for automatic and explicitly constrained comparisons. Keep every feature available in both runs except the stated experimental constraint. A hand-selected kernel only establishes an isolated reference. Every detailed box and linked record remains in scope even if these examples pass.
@@ -25,6 +29,8 @@ Use [ ] for open work, [\] after implementation, commit and programmatic verific
 
 | IDs | Revision and commands | Program, demand and comparison | Plan, launch and measurement records | Remaining gaps | Reviewer and date |
 |---|---|---|---|---|---|
+
+B07.1–B07.3 and 16 OBS records have [independent review at the named anchor scope](../joint-coverage/sm120-resolution.md#independent-review). The 2,048-row residual regression stays open under B09 and C12.
 
 ## Detailed obligations
 
@@ -125,14 +131,14 @@ Use [ ] for open work, [\] after implementation, commit and programmatic verific
 
 ### [J07](../joint-coverage/README.md#L52) Feedback after failure · Gap
 
-- [ ] **J07.1** Return failed numerical or resource witnesses to allocation.
+- [ ] **J07.1** Return numerical and resource constraint witnesses from the current problem to allocation.
 - [ ] **J07.2** Reprice affected dependencies and search remaining alternatives.
 - [ ] **J07.3** Distinguish an exhausted candidate set from proven global infeasibility.
 - [ ] **J07.4** Record the unresolved search space and bound when available.
 
 ### [J08](../joint-coverage/README.md#L53) Objective fidelity · Partial
 
-- [ ] **J08.1** Carry elapsed time, resident bytes, traffic and physical work independently.
+- [ ] **J08.1** Carry predicted duration, resident bytes, traffic and physical work independently.
 - [ ] **J08.2** Include scratch, energy and tail risk where requested and expose missing measurements.
 - [ ] **J08.3** Propagate downstream costs through every consumer and branch.
 - [ ] **J08.4** Show the influence of the requested objective on the terminal witness.
@@ -307,7 +313,7 @@ Use [ ] for open work, [\] after implementation, commit and programmatic verific
 ### [D07](../joint-coverage/README.md#L90) Routing · Partial
 
 - [ ] **D07.1** Explore placements beyond contiguous cuts of one ring.
-- [ ] **D07.2** Use measured heterogeneous links, startup costs, queues and contention.
+- [ ] **D07.2** Derive routing from link capacities, structural startup bounds, queue occupancy and contention.
 - [ ] **D07.3** Charge relay, merge and return traffic for each feasible placement.
 - [ ] **D07.4** Preserve independent K, M and output ownership.
 
@@ -388,9 +394,9 @@ Use [ ] for open work, [\] after implementation, commit and programmatic verific
 
 ### [B07](../joint-coverage/README.md#L108) SM120 failures · Evidence
 
-- [ ] **B07.1** Reproduce the recorded residual NVRTC failures and resolve each undefined identifier.
-- [ ] **B07.2** Reconcile the 116736-byte shared-memory request with per-device launch capacity.
-- [ ] **B07.3** Record corrected compile, launch, readout and budget for each affected host and shape.
+- [X] **B07.1** Reproduce the recorded residual NVRTC failures and resolve each undefined identifier.
+- [X] **B07.2** Reconcile the 116736-byte shared-memory request with per-device launch capacity.
+- [X] **B07.3** Record corrected compile, launch, readout and budget for each affected host and shape.
 
 ### [B08](../joint-coverage/README.md#L109) Binding parity · Evidence
 
@@ -443,7 +449,7 @@ Use [ ] for open work, [\] after implementation, commit and programmatic verific
 ### [C06](../joint-coverage/README.md#L121) Resource placement · Evidence
 
 - [ ] **C06.1** Bind actual shared cache, local SRAM and queue capacity to compute units.
-- [ ] **C06.2** Use measured cross-die and microsecond link costs.
+- [ ] **C06.2** Derive cross-die and link costs from declared hardware and traffic, then compare independently.
 - [ ] **C06.3** Compare modeled occupancy and traffic with concurrent physical work.
 
 ### [C07](../joint-coverage/README.md#L122) Fair comparisons · Partial
@@ -541,7 +547,7 @@ Use [ ] for open work, [\] after implementation, commit and programmatic verific
 ### [Z4](13-true-compression-dead-zero-and-native-mma-flops.md#L30) Hardware efficiency · Open
 
 - [ ] **Z4.1** Measure activation encoding and contraction separately on M5 Ultra.
-- [ ] **Z4.2** Correct FP16 block-128 barrier and spill pricing against observed timing.
+- [ ] **Z4.2** Price FP16 block-128 barriers and spills from instructions, dependencies and storage limits.
 - [ ] **Z4.3** Compare BK, tile geometry, activation fusion, scale amortization and zero skipping jointly.
 - [ ] **Z4.4** Track dense utilization against 54.6% of native peak and sparse useful throughput against 210 TF/s.
 - [ ] **Z4.5** Compare flat automatic 54 dB execution with BF16 at the same shape.

@@ -1,6 +1,6 @@
 # SM120 launch and readout evidence · 12 December 2026
 
-[Checklist 14](../checklists/14-joint-compiler-closure.md) B07.1–B07.3 and [comparison records](comparison-checklist.md) OBS268–OBS352 as enumerated below. Pending independent review.
+[Checklist 14](../checklists/14-joint-compiler-closure.md) B07.1–B07.3 and [comparison records](comparison-checklist.md) OBS268–OBS352 as enumerated below. See independent review below.
 
 ## Diagnosis
 
@@ -62,3 +62,7 @@ At `21057b5ae`, [tile selection](../../compiler/mesh_compiler/tile_monoid_ir.py)
 | [OBS352](observations.tsv#L353) | ws-2 | 2048 | heavy | auto | 65536 | 4 | 2 | 55.5645 | pass | 3.5959 |
 
 The 512-row residual cases became faster with eight K splits and a smaller tile. The 2048-row residual cases became about twice as slow on both hosts. The same reported M/N tile dimensions, split count and shared bytes do not establish the same warp grid or machine code. The regression remains open for scheduling and instruction analysis. No observed runtime entered the solver.
+
+## Independent review
+
+Codex boundary agent, 2026-12-12, reviewed ff5825b0b, 06ba0d1cd and 21057b5ae against dea9c6ed5 and 6fac4176d. B07.1–B07.3 and OBS268, 269, 272, 273, 275, 276, 279, 280, 340, 341, 344, 345, 347, 348, 351 and 352 are reconciled for these anchors. The reviewer inspected the E4M3 loader, aligned scale tail, encoder and batch declaration, reproduced 49,152, 65,536 and 81,920 bytes against 101,376 usable bytes and checked both tables and the RMSE threshold. The reviewer did not replay GPU dispatches. Historical runs remain unmatched because the domains and seeds differ. The archive lacks the old rejected tile. The 2,048-row residual slowdown remains open.

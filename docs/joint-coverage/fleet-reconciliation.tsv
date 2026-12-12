@@ -1,0 +1,365 @@
+archive_id	host	program	archive_domain	worker_domain	disposition	status	requested	realized	codecs	requested_max_rel_rmse	budget_satisfied	snr_db	weight_bytes	dispatches	median_gpu_us	median_wall_us	error_excerpt
+OBS001	m4-mini	ref_lin_bf16_m16	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16			50.81643858716614	8388608	1		48.875	—
+OBS002	m4-mini	ref_lin_bf16_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16			50.872479639015495	8388608	1		156.166	—
+OBS003	m4-mini	ref_lin_bf16_m512	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16			50.80148269484323	8388608	2	806.333	849.25	—
+OBS004	m4-mini	ref_lin_bf16_m2048	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16			50.59759304376952	8388608	2		3304.75	—
+OBS005	m4-mini	ref_lin_fp8_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	fp8_e4m3			30.747880548909862	4325376	1		179.125	—
+OBS006	m4-mini	ref_lin_fp8_m512	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	fp8_e4m3			30.740085796701507	4325376	2	851.542	896.458	—
+OBS007	m4-mini	ref_lin_nvfp4_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	nvfp4			19.77291635891107	2375680	2	195.167	237.417	—
+OBS008	m4-mini	ref_lin_nvfp4_m512	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	nvfp4			19.66092157568135	2375680	2	1044.292	1089.583	—
+OBS009	m4-mini	ref_lin_int4_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	int4_asym			23.933729158656206	2359296	1		166.334	—
+OBS010	m4-mini	ref_lin_lut4had_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	lut4_16_had			17.052461140258607	2113536	2	157.417	199.041	—
+OBS011	m4-mini	ref_lin_mr1x2_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	mr1x2_i8			5.742666836928647	2113536	2	256.25	295.75	—
+OBS012	m4-mini	ref_lin_umr1x2_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	umr1x2_i8			1.259537333552849	2113536	2	110.917	149.667	—
+OBS013	m4-mini	ref_lin_mr2x2_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	mr2x2_i8			1.3422107321995234	2113536	2	416.792	461.25	—
+OBS014	m4-mini	ref_lin_ozaki3c_p2_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	ozaki3c_p2_m4			55.32240096173149	16973824	1		810.959	—
+OBS015	m4-mini	ref_decode_splitk_mr1x2_m16	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	mr1x2_i8			5.722261367034084	8404992	1		411.916	—
+OBS016	m4-mini	ref_decode_splitk_mr2x2_m16	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	mr2x2_i8			1.4653958977942723	8404992	1		590.208	—
+OBS017	m4-mini	ref_decode_splitk_lut4had_m16	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	lut4_16_had			16.583303698920997	8421376	1		275.333	—
+OBS018	m4-mini	ref_ridge_bf16_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16			50.73731507764652	33554432	2		9524.125	—
+OBS019	m4-mini	ref_ridge_fp8_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	fp8_e4m3			31.768921646162095	17301504	2	12965.583	13021.041	—
+OBS020	m4-mini	ref_ridge_lut4had_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	lut4_16_had			16.53083886972346	8421376	2	14435.042	14505.375	—
+OBS021	m4-mini	ref_ridge_mr1x2_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	mr1x2_i8			5.660851835860808	8404992	2	21534.333	21587.208	—
+OBS022	m4-mini	ref_ridge_ozaki3_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	ozaki3_p1_m4			55.439335299920536	67895296	2	13430.208	13480.25	—
+OBS023	m4-mini	ref_ridge_bs64_res_mr1x2_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bs64_bf16__res_mr1x2_i8__mr1x2_i8			11.32737807680525	17088512	2	110238.625	110290.541	—
+OBS024	m4-mini	ref_ridge_carry_mr1x2_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	carry_mr1x2_i8__mr1x2_i8			11.269416831374382	16809984	2	51174.792	51228.875	—
+OBS025	m4-mini	ref_ridge_autosynth_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	auto					0			ValueError: Unsupported TensorAtom for NAX lowering: <TensorAtom.FP32: 6>
+OBS026	m4-mini	ref_chain2_had	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	lut4_16_had,lut4_16_had			15.408139433692176	1114112	1		90.333	—
+OBS027	m4-mini	ref_chain4_had	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had			13.053202566001175	2260992	1		161.458	—
+OBS028	m4-mini	ref_chain8_had	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had			10.268570746789429	1179648	1		116.625	—
+OBS029	m4-mini	ref_chain2_bf16	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16,bf16			48.83352943411089	4194304	1		86.958	—
+OBS030	m4-mini	ref_rms_linear	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	fp8_e4m3			31.680335825403816	1097728	2	48.958	88.541	—
+OBS031	m4-mini	ref_swiglu_mlp	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	fp8_e4m3,fp8_e4m3,bf16			28.549486413258425	8519680	1		226.375	—
+OBS032	m4-mini	ref_res_diamond	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	fp8_e4m3,fp8_e4m3			35.03961117465799	2162688	1		95.25	—
+OBS033	m4-mini	ref_slice_linear	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16			-3.262751778132986	2097152	3	48.625	94.625	—
+OBS034	m4-mini	ref_transpose_linear	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	bf16					0			ArithmeticError: nonfinite wire value
+OBS035	m4-mini	ref_shared_w_dual	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16,lut4_16_had			23.29169370267197	2637824	1		98.459	—
+OBS036	m4-mini	ref_egraph_ortho_bypass	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	lut4_16_had,lut4_16_had			15.318564885113439	1114112	1		91.125	—
+OBS037	m4-mini	ref_ad_bf16_linear_bwd	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	bf16					0			ValueError: Unsupported TensorAtom for NAX lowering: <TensorAtom.FP32: 6>
+OBS038	m4-mini	ref_ad_coded_fwht64_bwd	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	had_bf16					0			ValueError: Unsupported TensorAtom for NAX lowering: <TensorAtom.FP32: 6>
+OBS039	m4-mini	ref_ad_bf16_swiglu_bwd	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	bf16,bf16					0			ValueError: Unsupported TensorAtom for NAX lowering: <TensorAtom.FP32: 6>
+OBS040	m4-mini	ref_ad_coded_swiglu_bwd	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	had_bf16,had_bf16					0			ValueError: Unsupported TensorAtom for NAX lowering: <TensorAtom.FP32: 6>
+OBS041	m4-mini	ref_tp_w1	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	fp8_e4m3			32.02510374961519	8110080	2	436.042	475.542	—
+OBS042	m4-mini	ref_tp_w2	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	2	0	fp8_e4m3					0			Multi-rank TP measurements require the live fleet launcher
+OBS043	m4-mini	ref_tp_w4	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	4	0	fp8_e4m3					0			Multi-rank TP measurements require the live fleet launcher
+OBS044	m4-mini	ref_tp_w5	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	5	0	fp8_e4m3					0			Multi-rank TP measurements require the live fleet launcher
+OBS045	m4-mini	ref_ridge_bf16_m512_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16			50.65866832645844	33554432	2		2931.459	—
+OBS046	m4-mini	ref_ridge_res_i8_m512_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	res_i8_bk64__i8_bk64			55.55174855318553	35127296	2	10830.292	10900.0	—
+OBS047	m4-mini	ref_ridge_auto54_flat_m512_4096	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS048	m4-mini	ref_ridge_bf16_ht_m512_4096	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS049	m4-mini	ref_ridge_ozaki3_ht_m512_4096	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS050	m4-mini	ref_ridge_res_i8_ht_m512_4096	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS051	m4-mini	ref_ridge_auto54_ht_m512_4096	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS052	m4-mini	ref_ridge_ozaki3_m2048_4096	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS053	m4-mini	ref_ridge_res_i8_4096	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS054	m4-mini	ref_ridge_auto54_flat_m2048_4096	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS055	m4-mini	ref_ridge_bf16_ht_m2048_4096	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS056	m4-mini	ref_ridge_ozaki3_ht_m2048_4096	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS057	m4-mini	ref_ridge_res_i8_ht_m2048_4096	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS058	m4-mini	ref_ridge_auto54_ht_m2048_4096	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS059	m4-mini	rand_00	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS060	m4-mini	rand_01	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS061	m4-mini	rand_02	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS062	m4-mini	rand_03	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS063	m4-mini	rand_04	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS064	m4-mini	rand_05	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS065	m4-mini	rand_06	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS066	m4-mini	rand_07	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS067	m4-mini	fresh_00	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS068	m4-mini	fresh_01	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS069	m4-mini	fresh_02	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS070	m4-mini	fresh_03	ed397333589c	99372c3816cf59cd6ba820b7	worker_incomplete												—
+OBS071	m4-mini	ref_dist_packed_tree_relay_3n	ed397333589c	99372c3816cf59cd6ba820b7	pool_followup_separate												—
+OBS072	m4-mini	ref_dist_packed_tree_relay_5n	ed397333589c	99372c3816cf59cd6ba820b7	pool_followup_separate												—
+OBS073	m4-mini	ref_dist_vcoll_allgatherv	ed397333589c	99372c3816cf59cd6ba820b7	pool_followup_separate												—
+OBS074	m4-mini	ref_dist_vcoll_reducescatterv	ed397333589c	99372c3816cf59cd6ba820b7	pool_followup_separate												—
+OBS075	m6v1	ref_lin_bf16_m16	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	bf16			50.815817011885756	8388608	1		120.042	—
+OBS076	m6v1	ref_lin_bf16_m64	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	bf16			50.872479639015495	8388608	2	60.708	97.334	—
+OBS077	m6v1	ref_lin_bf16_m512	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	bf16			50.802204913747495	8388608	2	286.167	323.25	—
+OBS078	m6v1	ref_lin_bf16_m2048	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	bf16			50.76059238370905	8388608	2	1292.167	1330.917	—
+OBS079	m6v1	ref_lin_fp8_m64	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	fp8_e4m3			30.74813683782024	4325376	2	71.625	108.917	—
+OBS080	m6v1	ref_lin_fp8_m512	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	fp8_e4m3			30.740084498509844	4325376	2	372.583	408.583	—
+OBS081	m6v1	ref_lin_nvfp4_m64	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	nvfp4			19.77291635891107	2375680	2	77.375	115.584	—
+OBS082	m6v1	ref_lin_nvfp4_m512	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	nvfp4			19.66092157568135	2375680	2	329.708	364.625	—
+OBS083	m6v1	ref_lin_int4_m64	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	int4_asym			23.933730377619714	2359296	2	55.833	94.959	—
+OBS084	m6v1	ref_lin_lut4had_m64	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	lut4_16_had			17.052461140258607	2113536	2	47.417	85.875	—
+OBS085	m6v1	ref_lin_mr1x2_m64	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	mr1x2_i8			5.742666836928647	2113536	2	103.083	139.208	—
+OBS086	m6v1	ref_lin_umr1x2_m64	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	umr1x2_i8			1.259537333552849	2113536	2	48.292	86.459	—
+OBS087	m6v1	ref_lin_mr2x2_m64	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	mr2x2_i8			1.3422107321995234	2113536	2	247.458	284.417	—
+OBS088	m6v1	ref_lin_ozaki3c_p2_m64	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	ozaki3c_p2_m4			55.32240624941863	16973824	2	212.917	246.875	—
+OBS089	m6v1	ref_decode_splitk_mr1x2_m16	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	mr1x2_i8			5.722261367034084	8404992	1		187.542	—
+OBS090	m6v1	ref_decode_splitk_mr2x2_m16	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	mr2x2_i8			1.4653958977942723	8404992	2	503.333	538.583	—
+OBS091	m6v1	ref_decode_splitk_lut4had_m16	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	lut4_16_had			16.583303698920997	8421376	1		254.667	—
+OBS092	m6v1	ref_ridge_bf16_4096	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	bf16			51.02831967808846	33554432	2	4516.375	4556.125	—
+OBS093	m6v1	ref_ridge_fp8_4096	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	fp8_e4m3			31.768921646162095	17301504	2	5459.958	5499.625	—
+OBS094	m6v1	ref_ridge_lut4had_4096	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	lut4_16_had			16.53083886972346	8421376	2	3247.292	3285.083	—
+OBS095	m6v1	ref_ridge_mr1x2_4096	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	mr1x2_i8			5.660851835860808	8404992	2	8412.5	8457.833	—
+OBS096	m6v1	ref_ridge_ozaki3_4096	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	ozaki3_p1_m4			55.439335299920536	67895296	2	3486.958	3523.541	—
+OBS097	m6v1	ref_ridge_bs64_res_mr1x2_4096	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	bs64_bf16__res_mr1x2_i8__mr1x2_i8			11.32737807680525	17088512	2	104472.833	104530.709	—
+OBS098	m6v1	ref_ridge_carry_mr1x2_4096	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	carry_mr1x2_i8__mr1x2_i8			11.269416831374382	16809984	2	20256.333	20305.875	—
+OBS099	m6v1	ref_ridge_autosynth_4096	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	auto			0.8753304326516502	16809984	2	226707.792	226770.709	—
+OBS100	m6v1	ref_chain2_had	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	lut4_16_had,lut4_16_had			15.408130512850809	1114112	1		133.25	—
+OBS101	m6v1	ref_chain4_had	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had			13.053230801053811	2260992	1		181.625	—
+OBS102	m6v1	ref_chain8_had	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had			10.268657360105024	1179648	1		165.834	—
+OBS103	m6v1	ref_chain2_bf16	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	bf16,bf16			48.83329960068213	4194304	1		122.125	—
+OBS104	m6v1	ref_rms_linear	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	fp8_e4m3			31.68020620725569	1097728	2	31.292	69.0	—
+OBS105	m6v1	ref_swiglu_mlp	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	fp8_e4m3,fp8_e4m3,bf16			28.549536692455888	8519680	1		210.458	—
+OBS106	m6v1	ref_res_diamond	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	fp8_e4m3,fp8_e4m3			35.03962561645724	2162688	1		140.375	—
+OBS107	m6v1	ref_slice_linear	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	bf16			-3.262751778132986	2097152	3	25.875	59.208	—
+OBS108	m6v1	ref_transpose_linear	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	ERROR	1	0	bf16					0			ArithmeticError: nonfinite wire value
+OBS109	m6v1	ref_shared_w_dual	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	bf16,lut4_16_had			23.291694084568093	2637824	1		130.875	—
+OBS110	m6v1	ref_egraph_ortho_bypass	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	lut4_16_had,lut4_16_had			15.318571286624689	1114112	1		133.125	—
+OBS111	m6v1	ref_ad_bf16_linear_bwd	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	ERROR	1	0	bf16					0			ValueError: Unsupported TensorAtom for NAX lowering: <TensorAtom.FP32: 6>
+OBS112	m6v1	ref_ad_coded_fwht64_bwd	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	ERROR	1	0	had_bf16					0			ValueError: Unsupported TensorAtom for NAX lowering: <TensorAtom.FP32: 6>
+OBS113	m6v1	ref_ad_bf16_swiglu_bwd	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	ERROR	1	0	bf16,bf16					0			ValueError: Unsupported TensorAtom for NAX lowering: <TensorAtom.FP32: 6>
+OBS114	m6v1	ref_ad_coded_swiglu_bwd	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	ERROR	1	0	had_bf16,had_bf16					0			ValueError: Unsupported TensorAtom for NAX lowering: <TensorAtom.FP32: 6>
+OBS115	m6v1	ref_tp_w1	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	fp8_e4m3			32.02509508159054	8110080	2	179.625	214.5	—
+OBS116	m6v1	ref_tp_w2	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	ERROR	2	0	fp8_e4m3					0			Multi-rank TP measurements require the live fleet launcher
+OBS117	m6v1	ref_tp_w4	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	ERROR	4	0	fp8_e4m3					0			Multi-rank TP measurements require the live fleet launcher
+OBS118	m6v1	ref_tp_w6	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	ERROR	6	0	fp8_e4m3					0			Multi-rank TP measurements require the live fleet launcher
+OBS119	m6v1	ref_tp_w12	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	ERROR	12	0	fp8_e4m3					0			Multi-rank TP measurements require the live fleet launcher
+OBS120	m6v1	ref_ridge_bf16_m512_4096	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	bf16			50.963012964280125	33554432	2	1074.375	1111.5	—
+OBS121	m6v1	ref_ridge_res_i8_m512_4096	970beb9943e8	5cdd792598ec25be2bd599ee	different_domain	OK	1	1	res_i8_bk64__i8_bk64			55.55174855318553	35127296	2	2282.042	2324.458	—
+OBS122	m6v1	ref_ridge_auto54_flat_m512_4096	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS123	m6v1	ref_ridge_bf16_ht_m512_4096	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS124	m6v1	ref_ridge_ozaki3_ht_m512_4096	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS125	m6v1	ref_ridge_res_i8_ht_m512_4096	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS126	m6v1	ref_ridge_auto54_ht_m512_4096	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS127	m6v1	ref_ridge_ozaki3_m2048_4096	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS128	m6v1	ref_ridge_res_i8_4096	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS129	m6v1	ref_ridge_auto54_flat_m2048_4096	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS130	m6v1	ref_ridge_bf16_ht_m2048_4096	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS131	m6v1	ref_ridge_ozaki3_ht_m2048_4096	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS132	m6v1	ref_ridge_res_i8_ht_m2048_4096	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS133	m6v1	ref_ridge_auto54_ht_m2048_4096	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS134	m6v1	rand_00	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS135	m6v1	rand_01	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS136	m6v1	rand_02	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS137	m6v1	rand_03	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS138	m6v1	rand_04	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS139	m6v1	rand_05	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS140	m6v1	rand_06	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS141	m6v1	rand_07	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS142	m6v1	fresh_00	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS143	m6v1	fresh_01	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS144	m6v1	fresh_02	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS145	m6v1	fresh_03	970beb9943e8	5cdd792598ec25be2bd599ee	worker_incomplete												—
+OBS146	m6v1	ref_dist_packed_tree_relay_12n	970beb9943e8	5cdd792598ec25be2bd599ee	pool_followup_separate												—
+OBS147	m6v1	ref_dist_vcoll_allgatherv	970beb9943e8	5cdd792598ec25be2bd599ee	pool_followup_separate												—
+OBS148	m6v1	ref_dist_vcoll_reducescatterv	970beb9943e8	5cdd792598ec25be2bd599ee	pool_followup_separate												—
+OBS149	m6v1	ref_dist_rdma_vcoll_allgatherv	970beb9943e8	5cdd792598ec25be2bd599ee	pool_followup_separate												—
+OBS150	studio-1	ref_lin_bf16_m16	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16			50.815817011885756	8388608	1		74.792	—
+OBS151	studio-1	ref_lin_bf16_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16			50.872479639015495	8388608	1		83.416	—
+OBS152	studio-1	ref_lin_bf16_m512	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16			50.802204913747495	8388608	2	84.458	127.5	—
+OBS153	studio-1	ref_lin_bf16_m2048	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16			50.76059238370905	8388608	2	265.333	300.0	—
+OBS154	studio-1	ref_lin_fp8_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	fp8_e4m3			30.74813683782024	4325376	1		109.542	—
+OBS155	studio-1	ref_lin_fp8_m512	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	fp8_e4m3			30.740084498509844	4325376	2	109.625	155.625	—
+OBS156	studio-1	ref_lin_nvfp4_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	nvfp4			19.77291635891107	2375680	1		94.458	—
+OBS157	studio-1	ref_lin_nvfp4_m512	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	nvfp4			19.66092157568135	2375680	2	107.417	146.708	—
+OBS158	studio-1	ref_lin_int4_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	int4_asym			23.933730377619714	2359296	1		103.291	—
+OBS159	studio-1	ref_lin_lut4had_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	lut4_16_had			17.052461140258607	2113536	1		82.083	—
+OBS160	studio-1	ref_lin_mr1x2_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	mr1x2_i8			5.742666836928647	2113536	1		97.5	—
+OBS161	studio-1	ref_lin_umr1x2_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	umr1x2_i8			1.259537333552849	2113536	1		56.0	—
+OBS162	studio-1	ref_lin_mr2x2_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	mr2x2_i8			1.342210732167086	2113536	3	84.208	125.042	—
+OBS163	studio-1	ref_lin_ozaki3c_p2_m64	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	ozaki3c_p2_m4			55.32240096173149	16973824	1		135.958	—
+OBS164	studio-1	ref_decode_splitk_mr1x2_m16	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	mr1x2_i8			5.722261367034084	8404992	1		147.833	—
+OBS165	studio-1	ref_decode_splitk_mr2x2_m16	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	mr2x2_i8			1.4653958976213557	8404992	3	210.5	252.708	—
+OBS166	studio-1	ref_decode_splitk_lut4had_m16	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	lut4_16_had			16.583303698920997	8421376	1		115.0	—
+OBS167	studio-1	ref_ridge_bf16_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16			51.02831967808846	33554432	2	861.583	909.5	—
+OBS168	studio-1	ref_ridge_fp8_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	fp8_e4m3			31.768921646162095	17301504	2	1198.458	1243.792	—
+OBS169	studio-1	ref_ridge_lut4had_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	lut4_16_had			16.53083886972346	8421376	2	615.25	664.166	—
+OBS170	studio-1	ref_ridge_mr1x2_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	mr1x2_i8			5.660851835860808	8404992	2	1743.875	1791.792	—
+OBS171	studio-1	ref_ridge_ozaki3_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	ozaki3_p1_m4			55.439335299920536	67895296	2	859.667	908.792	—
+OBS172	studio-1	ref_ridge_bs64_res_mr1x2_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bs64_bf16__res_mr1x2_i8__mr1x2_i8			11.32737807680525	17088512	2	22074.083	22138.667	—
+OBS173	studio-1	ref_ridge_carry_mr1x2_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	carry_mr1x2_i8__mr1x2_i8			11.269416831374382	16809984	2	4088.083	4142.25	—
+OBS174	studio-1	ref_ridge_autosynth_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	auto			-3.944342009459301	33619968	2	43414.417	43491.625	—
+OBS175	studio-1	ref_chain2_had	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	lut4_16_had,lut4_16_had			15.408130512850809	1114112	1		69.875	—
+OBS176	studio-1	ref_chain4_had	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had			13.053230801053811	2260992	1		124.459	—
+OBS177	studio-1	ref_chain8_had	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had			10.268657360105024	1179648	1		115.083	—
+OBS178	studio-1	ref_chain2_bf16	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16,bf16			48.83329960068213	4194304	1		73.625	—
+OBS179	studio-1	ref_rms_linear	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	fp8_e4m3			31.680331666120285	1097728	2	45.125	84.417	—
+OBS180	studio-1	ref_swiglu_mlp	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	fp8_e4m3,fp8_e4m3,bf16			28.549536692455888	8519680	1		170.5	—
+OBS181	studio-1	ref_res_diamond	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	fp8_e4m3,fp8_e4m3			35.03962561645724	2162688	1		108.458	—
+OBS182	studio-1	ref_slice_linear	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16			-3.262751778132986	2097152	3	36.25	76.959	—
+OBS183	studio-1	ref_transpose_linear	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	bf16					0			ArithmeticError: nonfinite wire value
+OBS184	studio-1	ref_shared_w_dual	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16,lut4_16_had			23.291694084568093	2637824	1		90.75	—
+OBS185	studio-1	ref_egraph_ortho_bypass	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	lut4_16_had,lut4_16_had			15.318571286624689	1114112	1		70.0	—
+OBS186	studio-1	ref_ad_bf16_linear_bwd	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	bf16					0			ValueError: Unsupported TensorAtom for NAX lowering: <TensorAtom.FP32: 6>
+OBS187	studio-1	ref_ad_coded_fwht64_bwd	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	had_bf16					0			ValueError: Unsupported TensorAtom for NAX lowering: <TensorAtom.FP32: 6>
+OBS188	studio-1	ref_ad_bf16_swiglu_bwd	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	bf16,bf16					0			ValueError: Unsupported TensorAtom for NAX lowering: <TensorAtom.FP32: 6>
+OBS189	studio-1	ref_ad_coded_swiglu_bwd	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	had_bf16,had_bf16					0			ValueError: Unsupported TensorAtom for NAX lowering: <TensorAtom.FP32: 6>
+OBS190	studio-1	ref_tp_w1	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	fp8_e4m3			32.02509508159054	8110080	2	120.333	163.666	—
+OBS191	studio-1	ref_tp_w2	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	2	0	fp8_e4m3					0			Multi-rank TP measurements require the live fleet launcher
+OBS192	studio-1	ref_tp_w4	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	4	0	fp8_e4m3					0			Multi-rank TP measurements require the live fleet launcher
+OBS193	studio-1	ref_tp_w5	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	5	0	fp8_e4m3					0			Multi-rank TP measurements require the live fleet launcher
+OBS194	studio-1	ref_ridge_bf16_m512_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	bf16			50.963012964280125	33554432	2	220.792	264.5	—
+OBS195	studio-1	ref_ridge_res_i8_m512_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	OK	1	1	res_i8_bk64__i8_bk64			55.55174855318553	35127296	2	819.375	860.375	—
+OBS196	studio-1	ref_ridge_auto54_flat_m512_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	auto	0.001995				0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS197	studio-1	ref_ridge_bf16_ht_m512_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	bf16					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS198	studio-1	ref_ridge_ozaki3_ht_m512_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	ozaki3_p1_m4					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS199	studio-1	ref_ridge_res_i8_ht_m512_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	res_i8_bk64__i8_bk64					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS200	studio-1	ref_ridge_auto54_ht_m512_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	auto	0.001995				0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS201	studio-1	ref_ridge_ozaki3_m2048_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	ozaki3_p1_m4					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS202	studio-1	ref_ridge_res_i8_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	res_i8_bk64__i8_bk64					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS203	studio-1	ref_ridge_auto54_flat_m2048_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	auto	0.001995				0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS204	studio-1	ref_ridge_bf16_ht_m2048_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	bf16					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS205	studio-1	ref_ridge_ozaki3_ht_m2048_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	ozaki3_p1_m4					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS206	studio-1	ref_ridge_res_i8_ht_m2048_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	res_i8_bk64__i8_bk64					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS207	studio-1	ref_ridge_auto54_ht_m2048_4096	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	auto	0.001995				0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS208	studio-1	rand_00	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	nvfp4,lut4_16_had					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS209	studio-1	rand_01	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	lut4_16_had					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS210	studio-1	rand_02	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	mr1x2_i8,int4_asym,mr1x2_i8					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS211	studio-1	rand_03	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	int4_asym					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS212	studio-1	rand_04	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	mr1x2_i8,bf16					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS213	studio-1	rand_05	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	bf16,mr1x2_i8					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS214	studio-1	rand_06	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	int4_asym,int4_asym					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS215	studio-1	rand_07	ed397333589c	99372c3816cf59cd6ba820b7	different_domain	ERROR	1	0	fp8_e4m3,lut4_16_had,bf16					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS216	studio-1	fresh_00	ed397333589c	99372c3816cf59cd6ba820b7	different_domain|fresh_draw	ERROR	1	0	lut4_16_had,bf16					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS217	studio-1	fresh_01	ed397333589c	99372c3816cf59cd6ba820b7	different_domain|different_topology|fresh_draw	ERROR	1	0	nvfp4,bf16					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS218	studio-1	fresh_02	ed397333589c	99372c3816cf59cd6ba820b7	different_domain|different_topology|fresh_draw	ERROR	1	0	mr1x2_i8,fp8_e4m3					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS219	studio-1	fresh_03	ed397333589c	99372c3816cf59cd6ba820b7	different_domain|fresh_draw	ERROR	1	0	int4_asym,nvfp4					0			FileNotFoundError: [Errno 2] No such file or directory: '/Users/mdot/mesh-pareto-stage/etc/air-capabilities.json'
+OBS220	studio-1	ref_dist_packed_tree_relay_3n	ed397333589c	99372c3816cf59cd6ba820b7	pool_followup_separate												—
+OBS221	studio-1	ref_dist_packed_tree_relay_5n	ed397333589c	99372c3816cf59cd6ba820b7	pool_followup_separate												—
+OBS222	studio-1	ref_dist_vcoll_allgatherv	ed397333589c	99372c3816cf59cd6ba820b7	pool_followup_separate												—
+OBS223	studio-1	ref_dist_vcoll_reducescatterv	ed397333589c	99372c3816cf59cd6ba820b7	pool_followup_separate												—
+OBS224	ws-1	ref_lin_bf16_m16	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			50.81585648622696	8388608	3	10.374	10.984	—
+OBS225	ws-1	ref_lin_bf16_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			50.872479639015495	8388608	3	10.512	11.144	—
+OBS226	ws-1	ref_lin_bf16_m512	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			50.79841708231075	8388608	2	43.158	43.78	—
+OBS227	ws-1	ref_lin_bf16_m2048	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			50.76144858016135	8388608	2	121.786	122.394	—
+OBS228	ws-1	ref_lin_fp8_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	fp8_e4m3			28.129541290914815	4325376	3	10.368	10.995	—
+OBS229	ws-1	ref_lin_fp8_m512	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	fp8_e4m3			28.140798320662338	4325376	2	24.086	24.724	—
+OBS230	ws-1	ref_lin_nvfp4_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	nvfp4			16.87039331586515	2367744	3	8.33	8.947	—
+OBS231	ws-1	ref_lin_nvfp4_m512	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	nvfp4			16.77576306279811	2367744	2	16.701	17.342	—
+OBS232	ws-1	ref_lin_int4_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	int4_asym			22.317428569667904	2359296	3	24.736	25.333	—
+OBS233	ws-1	ref_lin_lut4had_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	lut4_16_had			19.26789468537144	2228480	3	18.477	19.105	—
+OBS234	ws-1	ref_lin_mr1x2_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	mr1x2_i8			5.150328735972714	2105344	3	19.728	20.324	—
+OBS235	ws-1	ref_lin_umr1x2_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	umr1x2_i8			4.646596335799651	2113536	3	14.653	15.285	—
+OBS236	ws-1	ref_lin_mr2x2_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	mr2x2_i8			4.783003465345828	2105344	3	182.534	183.208	—
+OBS237	ws-1	ref_lin_ozaki3c_p2_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	ozaki3c_p2_m4			55.32262914993916	16973824	2	53.117	53.787	—
+OBS238	ws-1	ref_decode_splitk_mr1x2_m16	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	mr1x2_i8			5.233794750218381	8404992	3	41.04	41.647	—
+OBS239	ws-1	ref_decode_splitk_mr2x2_m16	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	mr2x2_i8			4.725839778435647	8404992	3	358.144	364.19	—
+OBS240	ws-1	ref_decode_splitk_lut4had_m16	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	lut4_16_had			19.391050194766834	8913152	3	28.976	29.643	—
+OBS241	ws-1	ref_ridge_bf16_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			51.02815088168696	33554432	2	444.16	450.854	—
+OBS242	ws-1	ref_ridge_fp8_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	fp8_e4m3			28.727256830572774	17301504	2	263.392	269.611	—
+OBS243	ws-1	ref_ridge_lut4had_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	lut4_16_had			19.239698699273987	8913152	2	450.656	456.876	—
+OBS244	ws-1	ref_ridge_mr1x2_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	mr1x2_i8			5.1713890045178355	8404992	2	1115.488	1121.714	—
+OBS245	ws-1	ref_ridge_ozaki3_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	ozaki3_p1_m4			55.43948491455496	67895296	2	531.68	537.959	—
+OBS246	ws-1	ref_ridge_bs64_res_mr1x2_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	ERROR	1	0	bs64_bf16__res_mr1x2_i8__mr1x2_i8					0			UnsupportedMeshIROpError: Op 'lin0' ptr_binding 'A_hi' missing required sideband 'hi_data'
+OBS247	ws-1	ref_ridge_carry_mr1x2_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	carry_mr1x2_i8__mr1x2_i8			10.219040011773801	16809984	2	2090.528	2097.463	—
+OBS248	ws-1	ref_ridge_autosynth_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	auto			6.710129424893427	33603840	2	26096.832	26103.067	—
+OBS249	ws-1	ref_chain2_had	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	lut4_16_had,lut4_16_had			16.655346035454567	1114624	5	16.64	17.239	—
+OBS250	ws-1	ref_chain4_had	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had			13.69652616841421	2229248	9	32.858	33.523	—
+OBS251	ws-1	ref_chain8_had	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had			10.540761620256237	1116160	17	47.376	47.969	—
+OBS252	ws-1	ref_chain2_bf16	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16,bf16			48.83305218674731	4194304	5	12.614	13.254	—
+OBS253	ws-1	ref_rms_linear	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	fp8_e4m3			28.731985843018386	1085440	3	8.429	9.045	—
+OBS254	ws-1	ref_swiglu_mlp	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	fp8_e4m3,fp8_e4m3,bf16			25.617245144005434	8519680	8	20.618	21.235	—
+OBS255	ws-1	ref_res_diamond	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	fp8_e4m3,fp8_e4m3			32.03272639590063	2162688	7	14.592	15.194	—
+OBS256	ws-1	ref_slice_linear	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	ERROR	1	0	bf16					0			ArithmeticError: nonfinite wire value
+OBS257	ws-1	ref_transpose_linear	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	ERROR	1	0	bf16					0			ArithmeticError: nonfinite wire value
+OBS258	ws-1	ref_shared_w_dual	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16,lut4_16_had			25.33663233950724	6848768	7	16.627	17.248	—
+OBS259	ws-1	ref_egraph_ortho_bypass	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	lut4_16_had,lut4_16_had			16.536067409802495	1114624	5	16.659	17.272	—
+OBS260	ws-1	ref_ad_bf16_linear_bwd	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			-1.6783258828812853	524288	5	26.893	27.54	—
+OBS261	ws-1	ref_ad_coded_fwht64_bwd	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	had_bf16			-5.124263763980883	524288	7	28.925	29.522	—
+OBS262	ws-1	ref_ad_bf16_swiglu_bwd	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16,bf16			-1.5875406320666414	1048576	13	55.536	56.157	—
+OBS263	ws-1	ref_ad_coded_swiglu_bwd	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	had_bf16,had_bf16			-1.5881414361136703	1048576	16	57.606	58.198	—
+OBS264	ws-1	ref_tp_w1	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	fp8_e4m3			28.87773374925959	8110080	3	15.242	15.821	—
+OBS265	ws-1	ref_tp_w2	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	ERROR	2	0	fp8_e4m3					0			Multi-rank TP measurements require the live fleet launcher
+OBS266	ws-1	ref_tp_w4	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	ERROR	4	0	fp8_e4m3					0			Multi-rank TP measurements require the live fleet launcher
+OBS267	ws-1	ref_ridge_bf16_m512_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			50.96237293892137	33554432	2	145.744	146.372	—
+OBS268	ws-1	ref_ridge_res_i8_m512_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	res_i8_bk64__i8_bk64			31.64544037543778	35127296	3	2513.92	2520.273	—
+OBS269	ws-1	ref_ridge_auto54_flat_m512_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	auto	0.001995	True	55.5526991973041	67108864	2	1944.448	1951.045	—
+OBS270	ws-1	ref_ridge_bf16_ht_m512_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			51.2438780605566	33554432	2	145.754	146.375	—
+OBS271	ws-1	ref_ridge_ozaki3_ht_m512_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	ozaki3_p1_m4			55.474524915091195	67895296	2	531.808	538.039	—
+OBS272	ws-1	ref_ridge_res_i8_ht_m512_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	res_i8_bk64__i8_bk64			31.97021311277345	35127296	3	2489.408	2495.866	—
+OBS273	ws-1	ref_ridge_auto54_ht_m512_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	auto	0.001995	True	55.579593899790105	67108864	2	1945.056	1951.626	—
+OBS274	ws-1	ref_ridge_ozaki3_m2048_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	ozaki3_p1_m4			55.499148817248255	67895296	2	1076.384	1082.801	—
+OBS275	ws-1	ref_ridge_res_i8_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	res_i8_bk64__i8_bk64			31.678759606074777	35127296	3	19781.376	19788.889	—
+OBS276	ws-1	ref_ridge_auto54_flat_m2048_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	auto	0.001995	True	55.618489391814244	67108864	2	7296.416	7303.301	—
+OBS277	ws-1	ref_ridge_bf16_ht_m2048_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			51.15183858237351	33554432	2	447.968	454.14	—
+OBS278	ws-1	ref_ridge_ozaki3_ht_m2048_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	ozaki3_p1_m4			55.46510415140261	67895296	2	1079.168	1085.737	—
+OBS279	ws-1	ref_ridge_res_i8_ht_m2048_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	res_i8_bk64__i8_bk64			31.956406452510834	35127296	3	19577.951	19584.301	—
+OBS280	ws-1	ref_ridge_auto54_ht_m2048_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	auto	0.001995	True	55.56446539536619	67108864	2	7300.0	7306.528	—
+OBS281	ws-1	rand_00	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	nvfp4,lut4_16_had			14.741817439933165	292352	5	14.675	15.298	—
+OBS282	ws-1	rand_01	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	lut4_16_had			19.3173327561569	420096	3	18.474	19.165	—
+OBS283	ws-1	rand_02	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	mr1x2_i8,int4_asym,mr1x2_i8			1.5080479505563658	2701312	8	119.536	120.146	—
+OBS284	ws-1	rand_03	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	int4_asym			23.948712365946065	593920	3	9.286	9.916	—
+OBS285	ws-1	rand_04	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	mr1x2_i8,bf16			11.11664076398954	1314816	7	16.461	17.046	—
+OBS286	ws-1	rand_05	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16,mr1x2_i8			12.04894486866685	1311744	6	24.81	25.436	—
+OBS287	ws-1	rand_06	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	int4_asym,int4_asym			20.10612277930059	589824	5	20.758	21.349	—
+OBS288	ws-1	rand_07	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	fp8_e4m3,lut4_16_had,bf16			18.776501330102985	4358400	8	28.944	29.544	—
+OBS289	ws-1	fresh_00	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain|different_topology|fresh_draw	OK	1	1	bf16			51.04301649188212	787456	3	6.688	7.326	—
+OBS290	ws-1	fresh_01	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain|different_topology|fresh_draw	OK	1	1	nvfp4,bf16			23.044177858681056	2017536	7	16.496	17.136	—
+OBS291	ws-1	fresh_02	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain|different_topology|fresh_draw	OK	1	1	bf16,int4_asym			23.910940248459575	819200	5	14.47	15.094	—
+OBS292	ws-1	fresh_03	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain|fresh_draw	OK	1	1	lut4_16_had,mr1x2_i8,int4_asym			4.778695396834247	2511104	9	36.89	37.526	—
+OBS293	ws-1	ref_dist_vcoll_allgatherv	714d2a849e16	2be15f8b3d0103a28225eeaa	pool_followup_separate												—
+OBS294	ws-1	ref_dist_vcoll_reducescatterv	714d2a849e16	2be15f8b3d0103a28225eeaa	pool_followup_separate												—
+OBS295	ws-1	ref_dist_packed_tree_relay_4n	714d2a849e16	2be15f8b3d0103a28225eeaa	pool_followup_separate												—
+OBS296	ws-2	ref_lin_bf16_m16	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			50.81585648622696	8388608	3	10.365	10.981	—
+OBS297	ws-2	ref_lin_bf16_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			50.872479639015495	8388608	3	10.515	11.15	—
+OBS298	ws-2	ref_lin_bf16_m512	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			50.79841708231075	8388608	2	43.341	43.948	—
+OBS299	ws-2	ref_lin_bf16_m2048	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			50.76144858016135	8388608	2	120.963	121.573	—
+OBS300	ws-2	ref_lin_fp8_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	fp8_e4m3			28.129541290914815	4325376	3	10.358	11.001	—
+OBS301	ws-2	ref_lin_fp8_m512	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	fp8_e4m3			28.140798320662338	4325376	2	24.726	25.357	—
+OBS302	ws-2	ref_lin_nvfp4_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	nvfp4			16.87039331586515	2367744	3	8.339	8.949	—
+OBS303	ws-2	ref_lin_nvfp4_m512	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	nvfp4			16.77576306279811	2367744	2	16.733	17.358	—
+OBS304	ws-2	ref_lin_int4_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	int4_asym			22.317428569667904	2359296	3	24.749	25.417	—
+OBS305	ws-2	ref_lin_lut4had_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	lut4_16_had			19.26789468537144	2228480	3	18.538	19.18	—
+OBS306	ws-2	ref_lin_mr1x2_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	mr1x2_i8			5.150328735972714	2105344	3	20.595	21.23	—
+OBS307	ws-2	ref_lin_umr1x2_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	umr1x2_i8			4.646596335799651	2113536	3	14.669	15.318	—
+OBS308	ws-2	ref_lin_mr2x2_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	mr2x2_i8			4.783003465345828	2105344	3	186.509	187.132	—
+OBS309	ws-2	ref_lin_ozaki3c_p2_m64	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	ozaki3c_p2_m4			55.32262914993916	16973824	2	54.259	173.404	—
+OBS310	ws-2	ref_decode_splitk_mr1x2_m16	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	mr1x2_i8			5.233794750218381	8404992	3	41.235	41.828	—
+OBS311	ws-2	ref_decode_splitk_mr2x2_m16	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	mr2x2_i8			4.725839778435647	8404992	3	366.144	372.585	—
+OBS312	ws-2	ref_decode_splitk_lut4had_m16	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	lut4_16_had			19.391050194766834	8913152	3	30.806	31.42	—
+OBS313	ws-2	ref_ridge_bf16_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			51.02815088168696	33554432	2	441.92	448.498	—
+OBS314	ws-2	ref_ridge_fp8_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	fp8_e4m3			28.727256830572774	17301504	2	265.12	271.664	—
+OBS315	ws-2	ref_ridge_lut4had_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	lut4_16_had			19.239698699273987	8913152	2	456.192	462.245	—
+OBS316	ws-2	ref_ridge_mr1x2_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	mr1x2_i8			5.1713890045178355	8404992	2	1112.896	1118.607	—
+OBS317	ws-2	ref_ridge_ozaki3_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	ozaki3_p1_m4			55.43948491455496	67895296	2	563.072	1888.664	—
+OBS318	ws-2	ref_ridge_bs64_res_mr1x2_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	ERROR	1	0	bs64_bf16__res_mr1x2_i8__mr1x2_i8					0			UnsupportedMeshIROpError: Op 'lin0' ptr_binding 'A_hi' missing required sideband 'hi_data'
+OBS319	ws-2	ref_ridge_carry_mr1x2_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	carry_mr1x2_i8__mr1x2_i8			10.219040011773801	16809984	2	2072.384	2078.864	—
+OBS320	ws-2	ref_ridge_autosynth_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	auto			6.710129424893427	33603840	2	33125.793	33289.497	—
+OBS321	ws-2	ref_chain2_had	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	lut4_16_had,lut4_16_had			16.655346035454567	1114624	5	18.464	47.418	—
+OBS322	ws-2	ref_chain4_had	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had			13.69652616841421	2229248	9	33.77	152.408	—
+OBS323	ws-2	ref_chain8_had	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had,lut4_16_had			10.540761620256237	1116160	17	49.312	78.365	—
+OBS324	ws-2	ref_chain2_bf16	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16,bf16			48.83305218674731	4194304	5	14.285	33.09	—
+OBS325	ws-2	ref_rms_linear	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	fp8_e4m3			28.731985843018386	1085440	3	8.438	9.051	—
+OBS326	ws-2	ref_swiglu_mlp	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	fp8_e4m3,fp8_e4m3,bf16			25.617245144005434	8519680	8	20.621	21.234	—
+OBS327	ws-2	ref_res_diamond	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	fp8_e4m3,fp8_e4m3			32.03272639590063	2162688	7	14.608	15.205	—
+OBS328	ws-2	ref_slice_linear	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	ERROR	1	0	bf16					0			ArithmeticError: nonfinite wire value
+OBS329	ws-2	ref_transpose_linear	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	ERROR	1	0	bf16					0			ArithmeticError: nonfinite wire value
+OBS330	ws-2	ref_shared_w_dual	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16,lut4_16_had			25.33663233950724	6848768	7	16.64	17.266	—
+OBS331	ws-2	ref_egraph_ortho_bypass	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	lut4_16_had,lut4_16_had			16.536067409802495	1114624	5	16.678	17.313	—
+OBS332	ws-2	ref_ad_bf16_linear_bwd	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			-1.6783258828812853	524288	5	28.765	29.424	—
+OBS333	ws-2	ref_ad_coded_fwht64_bwd	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	had_bf16			-5.124263763980883	524288	7	28.989	29.637	—
+OBS334	ws-2	ref_ad_bf16_swiglu_bwd	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16,bf16			-1.5875406320666414	1048576	13	57.459	58.106	—
+OBS335	ws-2	ref_ad_coded_swiglu_bwd	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	had_bf16,had_bf16			-1.5881414361136703	1048576	16	59.523	60.137	—
+OBS336	ws-2	ref_tp_w1	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	fp8_e4m3			28.87773374925959	8110080	3	16.49	17.15	—
+OBS337	ws-2	ref_tp_w2	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	ERROR	2	0	fp8_e4m3					0			Multi-rank TP measurements require the live fleet launcher
+OBS338	ws-2	ref_tp_w4	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	ERROR	4	0	fp8_e4m3					0			Multi-rank TP measurements require the live fleet launcher
+OBS339	ws-2	ref_ridge_bf16_m512_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			50.96237293892137	33554432	2	148.115	148.729	—
+OBS340	ws-2	ref_ridge_res_i8_m512_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	res_i8_bk64__i8_bk64			31.64544037543778	35127296	3	2552.8	2559.243	—
+OBS341	ws-2	ref_ridge_auto54_flat_m512_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	auto	0.001995	True	55.5526991973041	67108864	2	1973.376	1979.686	—
+OBS342	ws-2	ref_ridge_bf16_ht_m512_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			51.2438780605566	33554432	2	147.747	148.414	—
+OBS343	ws-2	ref_ridge_ozaki3_ht_m512_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	ozaki3_p1_m4			55.474524915091195	67895296	2	539.168	545.973	—
+OBS344	ws-2	ref_ridge_res_i8_ht_m512_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	res_i8_bk64__i8_bk64			31.97021311277345	35127296	3	3824.544	5019.329	—
+OBS345	ws-2	ref_ridge_auto54_ht_m512_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	auto	0.001995	True	55.579593899790105	67108864	2	1969.952	4277.615	—
+OBS346	ws-2	ref_ridge_ozaki3_m2048_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	ozaki3_p1_m4			55.499148817248255	67895296	2	1056.704	3353.887	—
+OBS347	ws-2	ref_ridge_res_i8_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	res_i8_bk64__i8_bk64			31.678759606074777	35127296	3	36801.056	38807.699	—
+OBS348	ws-2	ref_ridge_auto54_flat_m2048_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	auto	0.001995	True	55.618489391814244	67108864	2	13245.12	14739.713	—
+OBS349	ws-2	ref_ridge_bf16_ht_m2048_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16			51.15183858237351	33554432	2	448.448	454.581	—
+OBS350	ws-2	ref_ridge_ozaki3_ht_m2048_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	ozaki3_p1_m4			55.46510415140261	67895296	2	1057.056	2237.635	—
+OBS351	ws-2	ref_ridge_res_i8_ht_m2048_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	res_i8_bk64__i8_bk64			31.956406452510834	35127296	3	35405.727	36591.685	—
+OBS352	ws-2	ref_ridge_auto54_ht_m2048_4096	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	auto	0.001995	True	55.56446539536619	67108864	2	13166.176	14731.772	—
+OBS353	ws-2	rand_00	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	nvfp4,lut4_16_had			14.741817439933165	292352	5	14.666	15.275	—
+OBS354	ws-2	rand_01	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	lut4_16_had			19.3173327561569	420096	3	18.528	19.188	—
+OBS355	ws-2	rand_02	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	mr1x2_i8,int4_asym,mr1x2_i8			1.5080479505563658	2701312	8	120.566	121.181	—
+OBS356	ws-2	rand_03	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	int4_asym			23.948712365946065	593920	3	9.898	10.492	—
+OBS357	ws-2	rand_04	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	mr1x2_i8,bf16			11.11664076398954	1314816	7	16.486	17.12	—
+OBS358	ws-2	rand_05	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	bf16,mr1x2_i8			12.04894486866685	1311744	6	24.813	25.448	—
+OBS359	ws-2	rand_06	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	int4_asym,int4_asym			20.10612277930059	589824	5	22.186	224.703	—
+OBS360	ws-2	rand_07	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain	OK	1	1	fp8_e4m3,lut4_16_had,bf16			18.776501330102985	4358400	8	29.19	30.066	—
+OBS361	ws-2	fresh_00	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain|different_topology|fresh_draw	OK	1	1	bf16			51.04301649188212	787456	3	7.245	7.897	—
+OBS362	ws-2	fresh_01	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain|different_topology|fresh_draw	OK	1	1	nvfp4,bf16			23.044177858681056	2017536	7	16.602	56.86	—
+OBS363	ws-2	fresh_02	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain|different_topology|fresh_draw	OK	1	1	bf16,int4_asym			23.910940248459575	819200	5	14.474	15.118	—
+OBS364	ws-2	fresh_03	714d2a849e16	2be15f8b3d0103a28225eeaa	different_domain|fresh_draw	OK	1	1	lut4_16_had,mr1x2_i8,int4_asym			4.778695396834247	2511104	9	36.979	37.623	—

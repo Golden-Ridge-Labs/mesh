@@ -23,6 +23,8 @@ Probing `IOThunderboltLocalNode` / `IOThunderboltXDomainLink` across all 12 node
 - **8 degraded `TB4_IP` edges** touching `{m6v1, m6v2, m6v4}`: `(v1–v5, v1–v6, v1–v10)`, `(v2–v4, v2–v8, v2–v12)`, `(v4–v3, v4–v7)`.
 - **1 non-uniform 5-port switched Ethernet domain (`sw_eth_en0_10_103`)** over `{m6v2, m6v3, m6v4, m6v5, m6v6}`.
 
+The following table records historical observations. The [2026-12-12 rule](SPEC-13-annotated-program-and-joint-allocation.md#direction-of-evidence--2026-12-12) excludes these measured values from capability files, objective coefficients and solver inputs.
+
 | Transport Profile | Measured BW (`GB/s` / `Gb/s`) | One-Way Latency `α` (`µs`) | RTT (`µs`) | Zero-Copy / GPU Ring | DRAM Amp | Source |
 |---|---:|---:|---:|---|---:|---|
 | `tb4_rdma` | `4.680` / `37.44` | `3.0` | `6.0` | Yes / Yes | `1.0×` | `tb4-rdma-enabler` 40G |

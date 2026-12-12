@@ -49,15 +49,40 @@ corrections, conversion work, communication and numerical readout.
    The scheduler owns lifetimes, overlap and critical-path marginal costs.
    Exchange feasible plans and prices until the selected representation
    and schedule describe the same execution. Preserve the selected plan,
-   alternative costs, constraints and measurement provenance in the IR.
+   alternative costs, constraints and numerical evidence in the IR.
 4. Lowering consumes that solved program. AIR and PTX/SASS paths realize
    the chosen operations, communication, precision and packing. Emission
    cannot change a digit range, rerun a tile search or substitute an
    encoding. An unsupported plan is evidence about the upstream feasible
    set. Return that evidence to planning.
 5. Attribute measured bytes, error, elapsed time and integer work to the
-   actual execution. Feed deviations back to the relevant cost model.
-   Keep verification distinct from candidate generation.
+   actual execution in an external report. Keep verification distinct
+   from candidate generation.
+
+### Direction of evidence · 2026-12-12
+
+> empirical recordings of runtimes can never be used inside of a solver or compiler for any reason
+
+The compiler may derive a duration from the program and its declared
+capabilities. For example, a payload of B bytes on a link of capacity R
+bits per second has a serialization lower bound of 8B/R seconds.
+The units on the result alone cannot establish its provenance. Converting
+a past elapsed time to cycles, effective bandwidth, a multiplier or a
+static profile still carries that measurement into the solve.
+
+Keep physical dimensions, supported instructions, link topology, negotiated
+bit rates, outstanding bytes and resource limits. Compute distortion from
+the current operands and the algebra of the candidate. Reprice a changed
+schedule from its dependencies and resources. Neither a successful run nor
+a failed run supplies a time, preference, candidate exclusion, weight,
+cache key, tie break or stopping criterion to a later compilation. This
+applies within one invocation and across invocations. Replaying a solved
+artifact needs its program and capability identity, never its timings.
+
+A report may compare the prediction with observations, including adverse
+ones. Investigate discrepancies by tracing omitted work, ownership,
+dependencies and constraints. Do not fit the compiler to the report.
+See [the evidence record](../docs/joint-coverage/capability-evidence.md).
 
 Current source landmarks are fx_lower.lift_fx_to_mesh_ir,
 numerics_ir.MeshIRGraph, graph_lowering_dp.solve_graph_lowering_plan,
