@@ -1116,7 +1116,8 @@ def _emit_row_transform_kernel(
         is_tern = q_a_max == 1
         use_rms_q = (not is_tern) and (2 <= q_a_max <= 15)
         rms_alpha = 2.4 if q_a_max <= 3 else (2.9 if q_a_max <= 5 else (3.1 if q_a_max <= 7 else 3.5))
-        emit_o_hi = bool(emit_o_hi_if_k_hi and k_hi > 0)
+        hi_output = meta.get("outlier_output_index", 2 if emit_o_hi_if_k_hi else None)
+        emit_o_hi = hi_output is not None and k_hi > 0
         red_op = "warp_reduce_sum" if (is_tern or use_rms_q) else "warp_reduce_max"
         stat_scale_e = (
             "fmaxf((tot_st * rstd_v) / static_cast<float>(k_lo), 1e-7f)" if is_tern
@@ -1246,7 +1247,7 @@ def _emit_row_transform_kernel(
                 "    }",
             ])
         o_hi_p = [("uint16_t* __restrict__ O_hi", "O_hi", "ptr")] if emit_o_hi else []
-        o_hi_b = (("O_hi", "out_edge", "2"),) if emit_o_hi else ()
+        o_hi_b = (("O_hi", "out_edge", str(hi_output)),) if emit_o_hi else ()
         params = [*eff_in_params, ("int8_t* __restrict__ O", "O", "ptr"), ("float* __restrict__ SX", "SX", "ptr"), *o_hi_p, ("int32_t rows", "rows", "i32"), (f"int32_t {dim_param}", dim_param, "i32"), *ep_params_ev]
         pbinds = (*eff_in_pbinds, ("O", "out_edge", "0"), ("SX", "out_edge", "1"), *o_hi_b, *ep_ptr_binds_ev)
         return _emit_kernel(

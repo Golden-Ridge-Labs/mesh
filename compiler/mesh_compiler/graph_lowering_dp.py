@@ -5545,6 +5545,14 @@ def _compile_physical_graph(
         s_cols = max(1, int(csh[-1])) if csh else max(1, int(cel))
         sprog = lift_repr_convert_to_tile_ir(s_rows, s_cols, src_basis=_basis_str(cur_st), dst_basis=_basis_str(tgt_st), src_codomain=cur_st.exec_codomain, dst_codomain=tgt_st.exec_codomain, src_gauge="unit" if isinstance(cur_st.gauge, UnitGauge) else "diag", dst_gauge="unit" if isinstance(tgt_st.gauge, UnitGauge) else "diag", name=cid)
         seam_md = list(extra_md)
+        emit_hi = False
+        if add_row_scale and tgt_st.has_outlier_split and node.supports_isa(LoweringISA.SM120_SIMT):
+            seam_md.append(("outlier_split_k", tgt_st.outlier_split_k))
+            emit_hi = ce not in hi_edge_of
+            if emit_hi:
+                outputs = (StreamRole.ROW_SCALE, StreamRole.BLK64_SCALE, StreamRole.HI_DATA)
+                roles = tuple(s.role for s in tgt_st.streams if s.role in outputs)
+                seam_md.append(("outlier_output_index", 1 + roles.index(StreamRole.HI_DATA)))
         if cur_st.basis != tgt_st.basis:
             had_b_seam = tgt_st.basis if isinstance(tgt_st.basis, Fwht64Basis) else (cur_st.basis if isinstance(cur_st.basis, Fwht64Basis) else None)
             if had_b_seam is not None:
@@ -5560,7 +5568,7 @@ def _compile_physical_graph(
         if seam_md: sprog = dc_replace(sprog, metadata=tuple(sprog.metadata) + tuple(seam_md))
         ssolved, splan = _solve_program_and_plan(sprog, node)
         sus = float(splan.est_us) if override_us is None else override_us
-        extra_seam_outs = _register_sideband_streams(ce, tgt_st, csh, cel, cid, sus, include_hi=False) if add_row_scale else []
+        extra_seam_outs = _register_sideband_streams(ce, tgt_st, csh, cel, cid, sus, include_hi=emit_hi) if add_row_scale else []
         seam_outs: tuple[str, ...] = (ce, *extra_seam_outs)
         final_ops.append(SolvedTileOp(cid, "repr_convert", ssolved, (inp,), seam_outs, cur_st, tgt_st, splan.lowering_isa, splan, (), True, cur_st, tgt_st, sus, None, tuple(extra_attrs)))
         if isinstance(oz_st, OzakiCrtCode):
