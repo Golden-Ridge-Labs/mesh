@@ -33,7 +33,7 @@
 
 ## Z1 and Z2 evidence
 
-Independent Review #11 signed off Z2 (Codex gpt-6.3-astra session 01a26c2d, 03746077d, 2026-12-12, structural zero elimination). Independent Review #13 signed off Z3 (Codex gpt-6.3-astra session 01a26c4b, fdc4b0d4b, 2026-12-12, unified bulk and outlier codecs). Z1 remains open for R13-1.
+Independent Review #11 signed off Z2 (Codex gpt-6.3-astra session 01a26c2d, 03746077d, 2026-12-12, structural zero elimination). Independent Review #13 signed off Z3 (Codex gpt-6.3-astra session 01a26c4b, fdc4b0d4b, 2026-12-12, unified bulk and outlier codecs). Z1 awaits independent review of the T8 accounting changes in Checklist 15.
 
 Implementation `65f6ab0c8332daa165d8ebb32373840aa4e121b6`, 2026-12-12. The measurements below used an Apple M5 Max and nine Metal trials per program. Both native percentages divide mean logical throughput by the GPU INT8 peak of 131.072 TOP/s. Physical utilization counts scheduled products including packing, padding, windows and correction passes against the selected engine. These are schedule-derived counts. The host input was 32 bpe and the output was 16 bpe. Domain v12 records resident weight rate on the Pareto axis. The legacy graph rates were 19.200000 for BF16 and 14.568303 for HT.
 
@@ -60,7 +60,7 @@ Used the same interpreter with external drivers `/tmp/s1ref.py` (five and twelve
 
 `bin/mesh-pareto-certify.py history` read the existing ledger. `compare` processed 11 historical pairs and returned 1 for seven historical regressions. A round-trip in-memory v12 entry compared against a prior M5 Max certificate returned DOMAIN_MISMATCH. No fleet run or ledger append was performed.
 
-## Z3 evidence pending independent review
+## Z3 evidence reviewed in Independent Review #13
 
 Implementation `db73eda2b33f7447203d0c8baae042d5a3e82998`, 2026-12-12. Local M5 Max, FP32 sources, three trials per Z3 program. The prior DeepSeek 40 dB BF16 run reported 32 resident bpe and no GPU timing. Its rate includes the resident FP32 parameter. Rates count resident weight allocations including scale, index, codebook, permutation and alignment bytes. SNR comes from dyadic refinement of Metal output. The large ridge uses the verifier's Cartesian sample. The budget column reports the compiler certificate at relative RMSE 0.001995 or 0.01. Calibration uses K-space Gram traces only.
 

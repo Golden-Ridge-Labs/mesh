@@ -37,7 +37,7 @@
 
 - [X] **T7 (Review #12)** Skip ZERO staging and CUDA pipelines (R12-1) and discover arbitrary cancelling K-block sets for joint codec assignment (R12-2).
 
-- [ ] **T8 (Review #13)** Share SM120 product passes (R13-1) and staging across planning, scheduling and CUDA emission (R13-2).
+- [\] **T8 (Review #13)** Share SM120 product passes (R13-1) and staging across planning, scheduling and CUDA emission (R13-2).
 
 Independent Review #13 signed off T1 (telemetry, cancellation and coupling) and T7 (ZERO staging and cancelling sets) (Codex gpt-6.3-astra session 01a26c4b, fdc4b0d4b, 2026-12-12).
 
@@ -225,3 +225,36 @@ An additional discovery probe (`/tmp/t7triple.py`) used K320 and three contiguou
 | dead50k | 57.0085 | 59.4646 | 17.5322 | 54.6028 | 4.33984375 |
 
 An earlier timing driver used an obsolete allocation callback and failed before refinement. Its partial timings are excluded. No fleet or ledger write was performed.
+
+## T8 verification on M5 Max, 2026-12-12
+
+Implementation `607321d0523f058fd08dedb515d4f9819f50a2d5` awaits independent review. Review #13 covered the earlier revision `fdc4b0d4b`.
+
+**R13-1.** With BF16 activations and FP32 weights, the CUDA product loop runs twice. Each pass covers 64 × 128 outputs and two BK128 tiles. Both geometries therefore issue 64 × 128 × 256 × 2 = 4,194,304 MACs. The original schedule reported 2,097,152. The planner now prices each scheduled product at its operand's MMA rate, including padding. The local solve no longer retained the previously reported 64×64×128 SG8 point on the FP32 frontier. Both requested geometries were priced and emitted explicitly.
+
+**R13-2.** Sequential pipelines reuse the largest allocation. Concurrent decode scratch and LUT storage follow the pipeline, and the sparse tail reuses the allocation. For BF16 + ZERO + MR, the maximum of two I8 BK64 stages and one BF16 BK32 stage is 128 × (BM + BN) bytes. The earlier planner charged 40,960 and 65,536 bytes. For NVFP4 + MR at BK32 the packed stages use 12,288 bytes. The double-buffered auxiliary pipeline needs 2 × 192 × (32 + 4) = 13,824 bytes including scale words. Automatic pricing also returned the 64×128×32 S2 SG4 SK1 candidate with that allocation.
+
+The 16 rows below each had zero difference in MACs and bytes across the planner's schedule, `schedule_plan`, `mesh_pareto_stats.scheduled_work` and emitted CUDA. The external driver counted loop bounds, native instruction depths, masked fragments, packed-cell repeats and grid tiles from source and compared launch shared memory. CUDA did not run on silicon. Counts assume live NVFP4 scales. M64 N128 K192, two stages, split one, SG8 for BN64 and SG4 for BN128 unless indicated. MR uses 1×2 packing.
+
+| Weight or K strata | BM×BN×BK | Physical MACs | SRAM bytes |
+|---|---|---:|---:|
+| FP32 | 64×64×128 | 4,194,304 | 65,536 |
+| FP32 | 64×128×128 | 4,194,304 | 98,304 |
+| 64 BF16 + 64 ZERO + 64 MR window 5 | 64×64×64 | 2,359,296 | 16,384 |
+| 64 BF16 + 64 ZERO + 64 MR window 5 | 64×128×64 | 4,718,592 | 24,576 |
+| 64 NVFP4 + 128 MR window 5 | 64×128×32 | 8,388,608 | 13,824 |
+| 64 NVFP4 + 128 MR window 62 | 64×128×32 | 2,097,152 | 13,824 |
+| B1, 64 BF16 + 128 NVFP4 | 64×128×128 | 1,572,864 | 49,152 |
+| R12-1, 64 ZERO + 128 NVFP4 | 64×128×128 | 1,048,576 | 27,648 |
+| ZERO | 64×128×128 | 0 | 0 |
+| 64 ZERO + 128 ZERO | 64×128×128 | 0 | 0 |
+| K512 MR window 5 | 64×128×32 | 29,360,128 | 12,288 |
+| K512 MR window 62 | 64×128×32 | 4,194,304 | 12,288 |
+| Ozaki, four moduli, one block | 64×128×64 | 6,291,456 | 24,576 |
+| Ozaki, four moduli, three 64-wide blocks | 64×128×128 | 12,582,912 | 49,152 |
+| NVFP4 + NVFP4 residual | 64×128×64 | 3,145,728 | 13,824 |
+| MR + MR residual, window 5 | 64×128×64 | 22,020,096 | 24,576 |
+
+The K512 ratio was 7× from seven masks per native K32 fragment. The separate 128×64 SG8 grid was 4×2 in both planner and emitter, giving 512/512 replicated rows. B2, R12-2 and the five-block case reproduced 0.75, 1.125 and 0.45 bpe with 524,288, 1,048,576 and 524,288 MACs. B3 retained 1,026 interfaces and selected 3,072 then 4,096 rows at 7.0068359375 bpe and 0.008855385077520551 RMSE. B4 compiled the 256/8/4 KiB layouts with 4/4/2 groups. Review #10 passed 5/5, BufferRole offsets were disjoint for 26/26 roles and alpha-renaming preserved 15/15 observations each for C, D, E and A. All 13 Metal parity records matched T7.
+
+Used the vLLM environment with `PYTHONPATH=compiler:bin:/tmp` and `python -Bu` on external drivers `/tmp/t8probe.py`, `/tmp/t8verify.py`, `/tmp/t7sets.py`, `/tmp/t6rows.py`, `/tmp/t6air.py`, `/tmp/t2b_checks.py`, `/tmp/t2b_couple.py`, `/tmp/t5struct.py`, `/tmp/t6sm.py`, `/tmp/t6modes.py`, `/tmp/t7sm.py`, `/tmp/t5parity.py` and `/tmp/t6alpha.py` for C/D/E/A. Ran `diff -u /tmp/t7parity /tmp/t8-t5parity.log`, `python -m py_compile compiler/mesh_compiler/*.py bin/*.py`, `ruff check --no-cache --select F821,F811 compiler/mesh_compiler bin/*.py`, `git diff --check` and a forbidden-pattern scan of added Python lines. All passed. No fleet run or ledger write.
