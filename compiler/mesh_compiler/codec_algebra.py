@@ -1020,6 +1020,8 @@ class TensorMoments:
         default=None, repr=False, compare=False,
     )
 
+    cancelling_zero_subsets: Callable[[float], tuple[tuple[int, ...], ...]] | None = field(default=None, repr=False, compare=False)
+    contraction_certificate_floor: Callable | None = field(default=None, repr=False, compare=False)
     plan_contraction_splits: Callable[[Iterable[tuple[BlockStratum, ...]]], None] | None = field(
         default=None, repr=False, compare=False,
     )
@@ -1029,24 +1031,25 @@ class TensorMoments:
 
     row_omission_bounds: tuple[float, ...] = field(default=(), repr=False, compare=False)
 
-    def row_support_within(self, mse: float, limit: float) -> tuple[OutputRowSupport | None, float]:
-        # Errors on distinct output rows are orthogonal. Retaining the full
-        # codec error also charges the original error on every omitted row.
-        omitted = set()
-        for cost, i in sorted((cost, i) for i, cost in enumerate(self.row_omission_bounds)):
-            total = math.nextafter(mse + cost, math.inf) if cost else mse
-            if total > limit:
-                break
-            omitted.add(i)
-            mse = total
+    def output_row_support_frontier(self, mse: float, limit: float) -> Iterable[tuple[OutputRowSupport | None, float]]:
+        """Keep the dense interface and the least-error support at each smaller size."""
+        yield None, mse
         n = len(self.row_omission_bounds)
-        if not omitted or len(omitted) == n:
-            return None, mse
-        return OutputRowSupport(n, tuple(i for i in range(n) if i not in omitted)), mse
+        ordered = sorted(range(n), key=self.row_omission_bounds.__getitem__)
+        omitted = set()
+        for rank, row in enumerate(ordered, 1):
+            cost = self.row_omission_bounds[row]
+            mse = math.nextafter(mse + cost, math.inf) if cost else mse
+            if mse > limit or rank == n:
+                break
+            omitted.add(row)
+            if self.row_omission_bounds[ordered[rank]]:
+                yield OutputRowSupport(n, tuple(i for i in range(n) if i not in omitted)), mse
 
     contraction_source_bytes: int = 2
     contraction_strata: tuple[CodecExpr, ...] = ()
     coprocessor_mse: Callable | None = field(default=None, repr=False, compare=False)
+    unresolved_signal: bool = False
     contraction_uniform_interval: Callable | None = field(default=None, repr=False, compare=False)
     contraction_norm_interval: Callable | None = field(default=None, repr=False, compare=False)
     contraction_blocks: Callable[[CodecExpr], tuple[float, ...]] | None = field(default=None, repr=False, compare=False)
@@ -1523,11 +1526,18 @@ def evaluate_operator_moments(expr: CodecExpr, *, channel_energies: Sequence[flo
                     for start, length, codec in intervals
                     for err in measured[codec][start // tm.block_size : math.ceil((start + length) / tm.block_size)]
                 ) ** 2
+        elif tm.contraction_uniform_interval is not None:
+            _, upper = tm.contraction_uniform_interval(expr)
+            mse = math.nextafter(upper * upper, math.inf) if upper else 0.0
         else:
             measured = dict(tm.measured_contraction_mse)
             mse = measured[expr] if expr in measured else dict(tm.deferred_contraction_mse)[expr]()
-        if output_codec is not None and tm.signal_energy > 0:
-            mse += tm.output_codec_mse(output_codec) * (1 + math.sqrt(mse)) ** 2
+        if not math.isfinite(mse):
+            mse = math.inf
+        elif output_codec is not None and tm.signal_energy > 0:
+            scale = math.nextafter(1 + math.nextafter(math.sqrt(mse), math.inf), math.inf)
+            rounding = tm.output_codec_mse(output_codec) * math.nextafter(scale * scale, math.inf)
+            mse = math.nextafter(mse + math.nextafter(rounding, math.inf), math.inf)
         return OperatorMoments(effective_bpe(expr, k_dim=k_dim), 0.0, mse, 0.0, 0.0,
                                -10.0 * math.log10(max(mse, 1e-30)))
 
@@ -1947,7 +1957,7 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
     use_rot = bkey in ("rht64", "rot", "rotation")
     if key in _DIRECT_I8_NAMES: core: CodecExpr = replace(ATOM_INT8, scale_fmt=_DIRECT_I8_NAMES[key])
     elif key == "fp16": core = ATOM_FP16
-    elif key.startswith(("fp16_row", "fp16_bk", "i4_bk", "i2_bk", "int4_bk", "int2_bk")):
+    elif key.startswith(("fp16_row", "fp16_bk", "int4_row", "i4_row", "i4_bk", "i2_bk", "int4_bk", "int2_bk")):
         atom, suffix = key.split("_", 1)
         core = replace({"fp16": ATOM_FP16, "i4": ATOM_INT4, "i2": ATOM_INT2,
                         "int4": ATOM_INT4, "int2": ATOM_INT2}[atom], scale_fmt=_DIRECT_I8_NAMES["i8_"+suffix])
@@ -2996,7 +3006,7 @@ def solve_compositional_codec_dp(
     if tensor_moments is not None and (tensor_moments.measured_contraction_mse or tensor_moments.deferred_contraction_mse):
         max_rel_rmse = math.inf if max_rel_rmse is None else max_rel_rmse
         arch = resolve_target_node(node if node is not None else node_or_link)
-        constrained = pareto_axes == ("time", "bpe") and math.isfinite(max_rel_rmse) and cost_fn is None
+        constrained = pareto_axes == ("time", "bpe") and math.isfinite(max_rel_rmse) and cost_fn is None and not op_chain
         def solve():
             return _solve_nax_contraction_frontier(
                 arch, tensor_moments, m=m, n=n, k=k, max_rel_rmse=max_rel_rmse,
@@ -3237,6 +3247,7 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
     def radix_frontier(pack):
         configs = synthesize_radix_configs(hw_a_bits=i8.bitwidth, hw_w_bits=i8.bitwidth,
                                            acc_bits=mma.acc_bits, k_windows=(block,), pack=pack)
+        # design/SPEC-14-polytopic-no-rejection-and-shared-tile-trunk.md#2
         by_digits = {}
         for rad in configs:
             key = rad.q_a_max, rad.q_w_max
@@ -3244,7 +3255,7 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
             if current is None or (rad.k_window, rad.base_w) > (current.k_window, current.base_w):
                 by_digits[key] = rad
         return [_radix_codec(ATOM_INT8, rad) for rad in pareto_nondominated(
-            tuple(by_digits.values()), lambda r: (-r.k_window, 1/r.q_a_max + 1/r.q_w_max), eps=0.0)]
+            tuple(by_digits.values()), lambda r: (-r.k_window, -r.q_a_max, -r.q_w_max), eps=0.0)]
 
     mrs = radix_frontier((1, 2))
     pool: list[CodecExpr] = [ATOM_ZERO, ATOM_WIRE_BF16, replace(ATOM_INT8, scale_fmt=ScaleFmt.PER_ROW_FP32), base, wide, base_f32, wide_f32,
@@ -3297,6 +3308,8 @@ def _solve_nax_contraction_frontier(
     from .codec_micro_ir import lower_codec_to_transducer
     from .tile_monoid_ir import _nax_product_work, _nax_sram_bytes_per_us, nax_codec_roofline_us
 
+    if tm.unresolved_signal:
+        return ()
     pool = native_nax_codec_pool(node, k)
     output_bytes = effective_bpe(output_codec or ATOM_FP32) / 8
     def cost(codec: CodecExpr) -> float:
@@ -3304,13 +3317,16 @@ def _solve_nax_contraction_frontier(
 
     points: list[CodecFrontierPoint] = []
 
+    def coordinates(point):
+        return point.time_us, point.bpe, point.relative_mse
+
     def finish():
-        objective = (lambda p: (p.time_us, p.bpe)) if constrained else cost_fn or _default_codec_cost_vector
+        objective = (lambda p: (p.time_us, p.bpe)) if constrained else cost_fn or coordinates
         frontier = pareto_nondominated(points, objective, eps=0.0)
         if constrained:
-            frontier = pareto_nondominated(frontier, _default_codec_cost_vector, eps=0.0)
+            frontier = pareto_nondominated(frontier, coordinates, eps=0.0)
         if fastest_split and frontier:
-            return (min(frontier, key=_default_codec_cost_vector),)
+            return (min(frontier, key=coordinates),)
         return tuple(sorted(frontier, key=objective))
 
     def score(codec: CodecExpr, *, time_us: float | None = None, time_floor: float = 0.0) -> bool:
@@ -3320,7 +3336,7 @@ def _solve_nax_contraction_frontier(
         mse = moments.rel_mse()
         kl = calibrate_kl_from_mse(mse, temperature=temperature)
         rate = effective_bpe(codec, k_dim=k, rows=n)
-        if mse <= max_rel_rmse ** 2 and kl <= max_kl and not dominated(time_floor, rate, kl):
+        if math.isfinite(mse) and mse <= max_rel_rmse ** 2 and kl <= max_kl and not dominated(time_floor, rate, mse):
             elapsed = cost(codec) if time_us is None else time_us
             if op_chain:
                 elapsed += price_chain_homomorphic_flow(
@@ -3350,43 +3366,46 @@ def _solve_nax_contraction_frontier(
 
     witnesses = []
 
-    def dominates(p, t, b, kl):
+    def dominates(p, t, b, mse):
         if constrained:
             return p[0] <= t and p[1] <= b and (p[0] < t or p[1] < b)
-        return (p[0] <= t and p[1] <= b and p[2] <= kl
-                and (p[0] < t or p[1] < b or p[2] < kl))
+        return (p[0] <= t and p[1] <= b and p[2] <= mse
+                and (p[0] < t or p[1] < b or p[2] < mse))
 
-    def dominated(t, b, kl):
-        return cost_fn is None and any(dominates(p, t, b, kl) for p in witnesses)
+    def dominated(t, b, mse):
+        return cost_fn is None and any(dominates(p, t, b, mse) for p in witnesses)
 
-    def certify(t, b, kl):
-        if not dominated(t, b, kl):
-            point = t, b, kl
+    def certify(t, b, mse):
+        if not dominated(t, b, mse):
+            point = t, b, mse
             witnesses[:] = [p for p in witnesses if not dominates(point, *p)]
             witnesses.append(point)
+
+    def outside_certificate(codec, start, length, ordered):
+        if tm.contraction_certificate_floor is None:
+            return False
+        floor = tm.contraction_certificate_floor(codec, start, length, ordered)
+        mse, kl = envelope(floor, -math.inf)
+        return mse > max_rel_rmse**2 or kl > max_kl
 
     available = {c for c, _ in tm.measured_contraction_mse} | {c for c, _ in tm.deferred_contraction_mse}
     prices = [item for item in _nax_prices(node, m, n, k, output_bytes, tm.contraction_source_bytes) if item[2] in available]
     for t, b, c in prices:
-        if dominated(t, b, floor_kl):
+        if dominated(t, b, rounding_mse):
             continue
         try:
+            if outside_certificate(c, 0, k, False):
+                continue
             if score(c, time_us=t) and cost_fn is None:
                 point = points[-1]
-                upper = point.kl
-                if tm.contraction_uniform_interval:
-                    _, hi = tm.contraction_uniform_interval(c)
-                    high_mse, upper = envelope(hi, math.inf)
-                    if high_mse > max_rel_rmse**2 or upper > max_kl:
-                        continue
-                certify(point.time_us, point.bpe, upper)
+                certify(*coordinates(point))
         except ScaleRepresentabilityError:
             continue
 
     block = tm.block_size
     blk_mse = dict(tm.measured_contraction_block_mse)
     strata = tm.contraction_strata or tuple(codec for codec in pool if codec in blk_mse)
-    if len(strata) < 2:
+    if len(strata) < 2 or k <= block:
         return finish()
     resources = tuple(nax_codec_roofline_us(codec, node=node, m=m, n=n, k=k,
                                           source_bytes_per_elem=tm.contraction_source_bytes, include_launch=False, include_output=False) / k for codec in strata)
@@ -3431,6 +3450,8 @@ def _solve_nax_contraction_frontier(
         if tm.measure_contraction_split is None:
             return 0.0, math.inf
         try:
+            if outside_certificate(strata[ci], start, length, True):
+                return None
             mse = tm.measure_contraction_split(((start, length, strata[ci]),))
             if tm.contraction_norm_interval:
                 return tm.contraction_norm_interval(strata[ci], start, length, mse)
@@ -3447,9 +3468,13 @@ def _solve_nax_contraction_frontier(
     sram_bw = _nax_sram_bytes_per_us(node)
 
     @cache
+    def transducer(ci):
+        return lower_codec_to_transducer(strata[ci], k, node)
+
+    @cache
     def minimum_work(ci, length):
         codec = strata[ci]
-        ts = lower_codec_to_transducer(codec, k, node)
+        ts = transducer(ci)
         # Packed products have no native accumulator owner. They always
         # exchange, regardless of which owner wins the joint fold.
         products = tuple(_nax_product_work(
@@ -3475,7 +3500,7 @@ def _solve_nax_contraction_frontier(
 
     @cache
     def packed_minimum(ci, length):
-        ts = lower_codec_to_transducer(strata[ci], k, node)
+        ts = transducer(ci)
         return sum(math.ceil(m / (st.activation_radix_spec.row_pack if st.activation_radix_spec else 1))
                    * math.ceil(length * (16 if st.stratum_kind in (StratumKind.BF16, StratumKind.FP16) else st.residual_bits) / 8) for st in ts.strata if st.stratum_kind != StratumKind.ZERO and st.shared_activation is None)
 
@@ -3489,18 +3514,41 @@ def _solve_nax_contraction_frontier(
         return time
 
     def aligned_runs():
+        if tm.cancelling_zero_subsets and ATOM_ZERO in strata:
+            zero = strata.index(ATOM_ZERO)
+            columns = [j for j, ci in enumerate(active) if ci != zero]
+            for subset in tm.cancelling_zero_subsets(max_rel_rmse):
+                live = sorted(set(range(len(distortion))).difference(subset))
+                if not live or not columns:
+                    continue
+                rows = [[distortion[b][j] for j in columns] for b in live]
+                assignment = [zero] * len(distortion)
+
+                def record(choices):
+                    for b, choice in zip(live, choices, strict=True):
+                        assignment[b] = active[columns[choice]]
+                    runs_set.add(tuple((ci, sum(1 for _ in run)) for ci, run in groupby(assignment)))
+
+                for choice in range(len(columns)):
+                    record([choice] * len(live))
+                for axis in axes:
+                    for choices in _waterfilling_assignments([axis[j] for j in columns], rows):
+                        record(choices)
         yield from (runs for runs in sorted(runs_set) if len(runs) > 2)
         nb = math.ceil(k / block)
         for cut in range(1, nb):
             width = cut * block
             legal = [i for i, alignment in enumerate(alignments) if width % alignment == 0]
+            # ||H + T|| <= budget => lo(T) <= hi(H) + budget and conversely.
+            tails = [(lo, norm(lo, width, k-width)) for lo in legal]
             for hi in legal:
-                ht, hb = minimum_work(hi, width)
-                for lo in legal:
-                    if hi == lo:
-                        continue
-                    lt, lb = minimum_work(lo, k-width)
-                    if not dominated(pair_bound(hi, lo, width, ht + lt), (hb + lb)/k, floor_kl):
+                head = norm(hi, 0, width)
+                if head is None:
+                    continue
+                ceiling = math.nextafter(head[1] + max_rel_rmse, math.inf)
+                for lo, tail in tails:
+                    if hi != lo and tail is not None and tail[0] <= ceiling and (
+                            head[0] <= math.nextafter(tail[1] + max_rel_rmse, math.inf)):
                         yield ((hi, cut), (lo, nb-cut))
 
     splits = []
@@ -3523,7 +3571,7 @@ def _solve_nax_contraction_frontier(
         if len(runs) == 2:
             lower_time = pair_bound(runs[0][0], runs[1][0], split[0].width, sum(work))
         rate = sum(bits) / k + (32.0 / n if permuted else 0.0)
-        if dominated(lower_time, rate, floor_kl):
+        if dominated(lower_time, rate, rounding_mse):
             continue
         bounds = [norm(ci, start, length) for (ci, _), (start, length, _) in zip(runs, intervals)]
         if None in bounds:
@@ -3536,33 +3584,30 @@ def _solve_nax_contraction_frontier(
         lower_mse, lower_kl = envelope(lower_norm, -math.inf)
         if lower_mse > max_rel_rmse**2 or lower_kl > max_kl:
             continue
-        if dominated(lower_time, rate, lower_kl):
+        if dominated(lower_time, rate, lower_mse):
             continue
         codec = BlockSplitSum(tuple(split), tm.contraction_permutation, k)
         if candidate_filter is not None and not candidate_filter(codec):
             continue
         upper_norm = math.nextafter(math.fsum(hi for _, hi in bounds), math.inf)
         upper_mse, upper_kl = envelope(upper_norm, math.inf)
-        elapsed = cost(codec) if constrained else None
-        if constrained and dominated(elapsed, rate, lower_kl):
-            continue
+        elapsed = None
         if (cost_fn is None and not op_chain and math.isfinite(upper_mse)
                 and upper_mse <= max_rel_rmse**2 and upper_kl <= max_kl
-                and not dominated(lower_time, rate, upper_kl)):
-            if elapsed is None:
-                elapsed = cost(codec)
-            certify(elapsed, rate, upper_kl)
-        splits.append((elapsed if constrained else lower_time, rate, lower_kl, codec, elapsed))
+                and not dominated(lower_time, rate, upper_mse)):
+            elapsed = cost(codec)
+            certify(elapsed, rate, upper_mse)
+        splits.append((elapsed if elapsed is not None else lower_time, rate, lower_mse, codec, elapsed))
 
-    survivors = [s for s in splits if not dominated(s[4] if s[4] is not None else s[0], s[1], s[2])]
+    survivors = [s for s in splits if not dominated(*s[:3])]
     if tm.plan_contraction_splits is not None:
         tm.plan_contraction_splits(s[3].strata for s in survivors)
-    for time_us, bpe, lower_kl, codec, elapsed in sorted(survivors, key=lambda split: split[:2]):
-        if not dominated(time_us, bpe, lower_kl):
+    for time_us, bpe, lower_mse, codec, elapsed in sorted(survivors, key=lambda split: split[:2]):
+        if not dominated(time_us, bpe, lower_mse):
             try:
                 if score(codec, time_floor=time_us, time_us=elapsed) and cost_fn is None:
                     point = points[-1]
-                    certify(point.time_us, point.bpe, point.kl)
+                    certify(*coordinates(point))
             except ScaleRepresentabilityError:
                 continue
     return finish()

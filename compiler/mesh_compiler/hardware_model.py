@@ -79,6 +79,19 @@ class ComputeUnitArch:
     reg_file_words = property(lambda self: self.reg_file_bytes // max(1, self.reg_word_bytes))
     def mma_for(self, operand: HwOperand) -> MmaUnitSpec | None: return next((s for s in self.mma_units if s.operand == operand), None)
     def sram_per_cta(self, ctas_per_cu: int = 1) -> int: return max(0, (self.sram_bytes // max(1, int(ctas_per_cu))) - self.reserved_sram_bytes)
+    def resident_tgs(self, nsg: int, regs: int, sram: int) -> int:
+        gran = self.reg_alloc_granularity
+        rounded = (regs + gran - 1) // gran * gran
+        threads = nsg * self.warp_size
+        if not threads or rounded > self.max_regs_per_thread or threads > self.max_threads_per_tg:
+            return 0
+        limits = [self.max_resident_tgs_per_cu, self.max_warps_per_cu // nsg]
+        if rounded:
+            limits.append(self.reg_file_words // (rounded * threads))
+        if sram:
+            limits.append(self.usable_sram_bytes // sram)
+        return min(limits)
+
     def max_regs_per_thread_for(self, warps_per_cta: int, ctas_per_cu: int = 1) -> int:
         threads, gran = max(1, int(warps_per_cta) * self.warp_size * max(1, int(ctas_per_cu))), max(1, self.reg_alloc_granularity)
         return (min(self.max_regs_per_thread, self.reg_file_words // threads) // gran) * gran
@@ -564,6 +577,17 @@ class AirCapability:
     target_triple: str; datalayout: str; dtype_codes: dict[str, int]; tensor_dtype_codes: dict[str, int]
     features: dict[str, bool]; sme_units: int = 2; ane_cores: int = 16
     nax_matrix_extents: tuple[int, ...] = (); nax_simdgroups: tuple[int, ...] = ()
+    slc_bytes: int = 0
+    direct_tiles: tuple[tuple[int, int, int], ...] = ()
+
+    @property
+    def general_simdgroups(self):
+        return tuple(sg for sg in self.nax_simdgroups if all(sg != g for g, _, _ in self.direct_tiles))
+
+    @property
+    def pointer_bytes(self):
+        return int(self.datalayout.split("-p:")[1].split(":")[0]) // 8
+
     def has_feature(self, name: str) -> bool: return bool(self.features.get(name, False))
 
 def _cmd_out(cmd: list[str], *, timeout: float = 2.0, env: dict[str, str] | None = None) -> str:
@@ -612,8 +636,8 @@ def air_cache(maxsize, node_index):
     return decorate
 
 
-def _build_air_capability(key: str, rec: dict[str, Any], *, gpu_cores: int | None = None, sme_units: int | None = None, ane_cores: int | None = None, nax_geometry: Mapping[str, Sequence[int]] | None = None) -> AirCapability:
-    geometry = nax_geometry or {}
+def _build_air_capability(key: str, rec: dict[str, Any], *, slc_bytes: int = 0, gpu_cores: int | None = None, sme_units: int | None = None, ane_cores: int | None = None, nax_geometry: Mapping[str, Sequence[int]] | None = None) -> AirCapability:
+    geometry = {**(nax_geometry or {}), **rec.get("nax_geometry", {})}
     abi, av, mv, sv = rec["tensorops_abi"], rec["air_version"], rec["metal_language_version"], rec["sdk_version"]
     return AirCapability(
         key, str(rec["os_product_version"]), str(rec["os_build_version"]), str(rec["apple_silicon_capability"]), str(rec["gpu_arch"]),
@@ -622,7 +646,8 @@ def _build_air_capability(key: str, rec: dict[str, Any], *, gpu_cores: int | Non
         str(rec["target_triple"]), str(rec["datalayout"]), {str(k): int(v) for k, v in abi["dtype_codes"].items()},
         {str(k): int(v) for k, v in abi["tensor_dtype_codes"].items()}, {str(k): bool(v) for k, v in abi["features"].items()},
         int(sme_units) if sme_units is not None else int(rec.get("sme_units", 2)), int(ane_cores) if ane_cores is not None else int(rec.get("ane_cores", 16)),
-        tuple(geometry.get("matrix_extents", ())), tuple(geometry.get("simdgroups", ())),
+        tuple(geometry.get("matrix_extents", ())), tuple(geometry.get("simdgroups", ())), slc_bytes,
+        tuple((int(sg), m, n) for sg, tiles in geometry.get("direct_tiles", {}).items() for m, n in tiles),
     )
 
 def air_capability_for_node(node: NodeArch, *, config_path: Path | None = None) -> AirCapability:
@@ -635,7 +660,7 @@ def air_capability_for_node(node: NodeArch, *, config_path: Path | None = None) 
     match = next(((ck, r) for ck, r in caps.items() if (cs := str(r.get("apple_silicon_capability", "")).strip().lower()) in cands or cs.removeprefix("apple_") in cands), None) or next(((ck, r) for ck, r in caps.items() if sil_gen and str(r.get("apple_silicon_capability", "")).strip().lower().removeprefix("apple_").split("_")[0] == sil_gen), None)
     if match is None: raise ValueError(f"No AirCapability entry for Apple Silicon NodeArch sku_id={node.sku_id!r}")
     mk, mr, nc = match[0], match[1], max(1, int(node.total_cus))
-    return _build_air_capability(mk if nc == int(mr.get("gpu_cores", 0)) else f"{mk}@{norm_sku}:{nc}cu", mr, gpu_cores=nc, nax_geometry=db["nax_geometry"])
+    return _build_air_capability(mk if nc == int(mr.get("gpu_cores", 0)) else f"{mk}@{norm_sku}:{nc}cu", mr, gpu_cores=nc, slc_bytes=node.primary_die.slc_bytes or node.primary_die.l2_bytes, nax_geometry=db["nax_geometry"])
 
 @lru_cache(maxsize=4)
 def find_air_toolchain(developer_dir: str | None = None) -> AirToolchain | None:
@@ -863,8 +888,8 @@ def derive_tiling_and_occupancy(
     eff_u = max(1, min(max_unroll, max(1, (max_regs - regs_per_thread_base) // regs_per_unroll) if regs_per_unroll > 0 else max_unroll))
     max_k, target_tgs = ((sram_cta // max(1, eff_u * elem_bytes)) // alignment) * alignment, 2 * node.total_cus
     rec_sg = next((sg for sg in (4, 2, 1) if n_output is None or n_output <= 0 or (n_output + sg * 2 - 1) // (sg * 2) >= target_tgs or sg == 1), 4)
-    regs_used = min(cu.max_regs_per_thread, regs_per_thread_base + eff_u * regs_per_unroll)
-    res = max(1, min(cu.max_resident_tgs_per_cu, cu.reg_file_words // max(1, regs_used * eff_w * cu.warp_size), cu.max_warps_per_cu // max(1, eff_w)))
+    regs_used = regs_per_thread_base + eff_u * regs_per_unroll
+    res = cu.resident_tgs(eff_w, regs_used, max_k * eff_u * elem_bytes)
     return TilingFeasibility(sram_cta, max_regs, max_k, eff_u, res, eff_w, rec_sg, target_tgs)
 
 def derive_split_k(node: NodeArch, *, base_ctas: int, seq_len: int, tile_k: int = 16, max_splits: int = 64, target_waves: int = 1, min_seq_for_split: int = 0) -> int:

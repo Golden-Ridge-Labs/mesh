@@ -2190,7 +2190,7 @@ def _lower_rms_norm_bwd_kernel(prog: TileMonoidProgram, kernel_name: str, plan: 
 
 def emit_pointwise_nax_activation(
     name: str, transducer: Any, rows: int, producer: TileMonoidProgram, source_dtype: str,
-    input_dtypes: Sequence[str], *, simd_width: int, subgroups: int = 1, cacheline_bytes: int = 0, source_layout: tuple[int, int, int] | None = None,
+    input_dtypes: Sequence[str], *, simd_width: int, subgroups: int = 1, row_groups: int = 1, cache_values: int | None = None, cacheline_bytes: int = 0, source_layout: tuple[int, int, int] | None = None,
 ) -> tuple[AirKernelSpec, str]:
     from .nax_activation import activation_source_index, emit_activation_seam
 
@@ -2207,7 +2207,7 @@ def emit_pointwise_nax_activation(
             value = em.op("f32", f"fpext bfloat {stored} to float")
         return value
 
-    return emit_activation_seam(name, transducer, rows, simd_width=simd_width, subgroups=subgroups, eval_col=eval_col, cacheline_bytes=cacheline_bytes,
+    return emit_activation_seam(name, transducer, rows, simd_width=simd_width, subgroups=subgroups, row_groups=row_groups, cache_values=cache_values, eval_col=eval_col, cacheline_bytes=cacheline_bytes,
                                 source_args=tuple(("buf_r", dtype, arg) for dtype, arg in zip(input_dtypes, names)))
 
 

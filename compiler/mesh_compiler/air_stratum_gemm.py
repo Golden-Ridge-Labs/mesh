@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from .scheduled_tile_ir import (
+    residual_product_basis, schedule_stratum_contraction, stratum_accumulator_layout,
+)
 from .physical_types import OperandSide, StreamBinding
 
 from .codec_types import ExecCodomain, StratumKind
 
+from dataclasses import replace
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
@@ -17,6 +21,7 @@ from .air_emitter import (
     _NAX_TG_RUN_I8,
     AirKernelSpec,
     _ct_run,
+    _ct_desc_copy,
     _ct_setup,
     _CtCfg,
     _emit_coord_ptrs,
@@ -43,10 +48,6 @@ def _radix_places(rad: RadixSpec) -> list[tuple[int, int, int]]:
     )
 
 
-def stratum_radix_window(rad: RadixSpec) -> int:
-    return rad.proven_k_window()
-
-
 class _Body:
     def __init__(self):
         self.workgroup_barrier = False
@@ -70,7 +71,7 @@ class _Body:
     def jump(self, name):
         self.emit(f"  br label %{name}")
 
-    def loop(self, tag, start, limit, step, body):
+    def loop(self, tag, start, limit, step, body, *, unroll_full=False):
         pred = self.block
         self.jump(tag)
         self.label(tag)
@@ -82,7 +83,7 @@ class _Body:
         self.jump(f"{tag}_latch")
         self.label(f"{tag}_latch")
         self.emit(f"  %{tag}_next = add nuw i32 {i}, {advance if step is None else step}")
-        self.jump(tag)
+        self.emit(f"  br label %{tag}" + (", !llvm.loop !99" if unroll_full else ""))
         self.label(f"{tag}_end")
 
     def ptr(self, ty, space, base, index):
@@ -135,62 +136,99 @@ def reconstruction_op_counts(radix: RadixSpec | None, moduli: tuple[int, ...]) -
     return len(body.lines) - float_ops, float_ops
 
 
-def stratum_accumulator_layout(ts: CodecTransducerSpec) -> tuple[ExecCodomain, tuple[bool, ...]]:
-    owners = []
-    folds = dict.fromkeys((ExecCodomain.BF16, ExecCodomain.F16, ExecCodomain.I8), 0)
-    for product in ts.products:
-        ast, wst = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
-        rad = product.radix_spec
-        owner = {StratumKind.BF16: ExecCodomain.BF16, StratumKind.FP16: ExecCodomain.F16}.get(ast.stratum_kind, ExecCodomain.I8)
-        if rad and (rad.row_pack, rad.col_pack) != (1, 1):
-            owner = None
-        owners.append(owner)
-        if owner is not None:
-            block = ast.scale_block_k or wst.scale_block_k or ast.k_len
-            window = min(block, stratum_radix_window(rad)) if rad else block
-            blocks, tail = divmod(ast.k_len, block)
-            folds[owner] += blocks * ((block + window - 1) // window) + (tail + window - 1) // window
-    # Minimize full-tile redistributions across all contraction windows.
-    accumulator = max(folds, key=folds.get)
-    return accumulator, tuple(owner != accumulator for owner in owners)
+def _emit_unpack(b, stream, st, bits, data, buf, k, offset, width, origin, extent, wg, label):
+    """One packed load per thread, with contiguous lane stores in shared memory."""
+    lanes = 8 // bits
+    shift = lanes.bit_length() - 1
+    lut = None
+    if isinstance(st.codec, StreamLutCode):
+        lut = stream(st.stream_prefix + "lut", "i8", StreamBinding(OperandSide.W, st.stream_path + "lut"))
 
+    def decode(packed, lane):
+        high = b.value(f"shl i8 {packed}, {8-bits*(lane+1)}")
+        if lut:
+            code = b.value(f"lshr i8 {high}, {8-bits}")
+            entry = b.value(f"zext i8 {code} to i32")
+            return b.load("i8", 1, b.ptr("i8", 1, lut, entry))
+        digit = b.value(f"ashr i8 {high}, {8-bits}")
+        if bits == 2 and st.residual_of is not None:
+            digit = b.value(f"shl i8 {digit}, 1")
+            digit = b.value(f"or i8 {digit}, 1")
+        return digit
 
-def residual_product_basis(ts):
-    if len(ts.products) != 3:
-        return False
-    p, q, r = ts.products
-    base, residual = p.a_stratum, q.w_stratum
-    if (p.w_stratum, q.a_stratum, r.a_stratum, r.w_stratum) != (base, base, residual, base):
-        return False
-    a, b = ts.strata[base], ts.strata[residual]
-    return (b.residual_of == base and a.stratum_kind == b.stratum_kind == StratumKind.DIRECT_I8
-            and (a.k_start, a.k_len, a.scale_block_k) == (b.k_start, b.k_len, b.scale_block_k)
-            and not (a.gain_stream or b.gain_stream or a.ozaki_spec or b.ozaki_spec)
-            and all(not (p.radix_spec or p.a_coarse or p.w_coarse) for p in ts.products))
+    def load_byte(row, col):
+        row = b.value(f"add nuw i32 {origin}, {row}")
+        start = b.value(f"mul nuw i32 {row}, {(k+lanes-1)//lanes}")
+        idx = b.value(f"add nuw i32 {start}, {col}")
+        return b.load("i8", 1, b.ptr("i8", 1, data, idx))
 
+    first_byte = b.value(f"lshr i32 {offset}, {shift}")
+    if isinstance(width, int) and width % (4 * lanes) == 0:
+        stride = width // (4 * lanes)
+        dst = b.value(f"bitcast i8 addrspace(3)* {buf} to i32 addrspace(3)*")
 
-def stratum_scale_workspace(ts, exchanges, bm, bn, sram_bytes):
-    fused = residual_product_basis(ts)
-    batches = []
-    words = 0
-    for product, exchange in zip(ts.products, exchanges):
-        a, w = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
-        exchange_words = bm * bn if exchange else 0
-        planes = (0 if a.stratum_kind in (StratumKind.BF16, StratumKind.FP16) and not a.scale_fmt else 3 if a.ozaki_spec and a.ozaki_spec.unsigned_intra_block
-                  else 2 if product.radix_spec and product.radix_spec.unsigned_intra_block
-                  and product.a_stratum == product.w_stratum else 1)
-        block = a.scale_block_k or w.scale_block_k or a.k_len
-        blocks = (a.k_len + block - 1) // block
-        scale_words = 0 if not fused and a.single_scale(a.k_len) and w.single_scale(w.k_len) else planes * (bm + bn) * (2 if fused else 1)
-        unpack_words = sum((tile * block + 3) // 4 for bits, tile in ((a.residual_bits, bm), (w.weight_bits, bn))
-                           if bits < 8) if not fused else (
-            (bm+bn)*block//4 if any(st.residual_bits < 8 for st in ts.strata) else 0)
-        exchange_words += unpack_words
-        available = (sram_bytes // 4 - exchange_words) if sram_bytes is not None else scale_words
-        batch = min(blocks, max(1, available // scale_words)) if scale_words else 1
-        batches.append(batch)
-        words = max(words, exchange_words + scale_words * batch)
-    return tuple(batches), words
+        def expand(row, col, i):
+            row = b.value(f"add nuw i32 {origin}, {row}")
+            start = b.value(f"mul nuw i32 {row}, {(k+lanes-1)//lanes}")
+            idx = b.value(f"add nuw i32 {start}, {first_byte}")
+            byte_offset = b.value(f"shl i32 {col}, 2")
+            idx = b.value(f"add nuw i32 {idx}, {byte_offset}")
+            src = b.ptr("i8", 1, data, idx)
+            ptr = b.value(f"bitcast i8 addrspace(1)* {src} to i32 addrspace(1)*")
+            word = b.value(f"load i32, i32 addrspace(1)* {ptr}, align 1")
+            base = b.value(f"mul nuw i32 {i}, {lanes}")
+            for group in range(lanes):
+                value = "undef"
+                for lane in range(4):
+                    digit = group * 4 + lane
+                    if digit % lanes == 0:
+                        byte = b.value(f"lshr i32 {word}, {8 * (digit // lanes)}")
+                        packed = b.value(f"trunc i32 {byte} to i8")
+                    val = decode(packed, digit % lanes)
+                    value = b.value(f"insertelement <4 x i8> {value}, i8 {val}, i32 {lane}")
+                result = b.value(f"bitcast <4 x i8> {value} to i32")
+                dest = b.ptr("i32", 3, dst, b.value(f"add nuw i32 {base}, {group}"))
+                b.emit(f"  store i32 {result}, i32 addrspace(3)* {dest}, align 4")
+
+        if stride & (stride - 1):
+            def expand_row(row):
+                start = b.value(f"mul nuw i32 {row}, {stride}")
+                def expand_word(col):
+                    expand(row, col, b.value(f"add nuw i32 {start}, {col}"))
+                b.loop(label + "_word", "%tid", stride, wg, expand_word, unroll_full=True)
+            b.loop(label, 0, extent, 1, expand_row)
+        else:
+            def expand_word(i):
+                row = b.value(f"lshr i32 {i}, {stride.bit_length()-1}")
+                col = b.value(f"and i32 {i}, {stride-1}")
+                expand(row, col, i)
+            count = extent * stride if isinstance(extent, int) else b.value(f"mul nuw i32 {extent}, {stride}")
+            b.loop(label, "%tid", count, wg, expand_word, unroll_full=isinstance(count, int))
+    else:
+        # Partial packed bytes at either end of a ragged window.
+        end = b.value(f"add nuw i32 {offset}, {width}")
+        rounded = b.value(f"add nuw i32 {end}, {lanes-1}")
+        limit = b.value(f"lshr i32 {rounded}, {shift}")
+        start = b.value(f"add nuw i32 {first_byte}, %tid")
+        def expand_row(row):
+            base_idx = b.value(f"mul nuw i32 {row}, {width}")
+            def expand_tail(col):
+                packed = load_byte(row, col)
+                first = b.value(f"shl i32 {col}, {shift}")
+                rel = b.value(f"sub i32 {first}, {offset}")
+                for lane in range(lanes):
+                    pos = b.value(f"add i32 {rel}, {lane}")
+                    valid = b.value(f"icmp ult i32 {pos}, {width}")
+                    store = f"{label}_lane{lane}"
+                    b.emit(f"  br i1 {valid}, label %{store}, label %{store}_done")
+                    b.label(store)
+                    idx = b.value(f"add nuw i32 {base_idx}, {pos}")
+                    dest = b.ptr("i8", 3, buf, idx)
+                    b.emit(f"  store i8 {decode(packed, lane)}, i8 addrspace(3)* {dest}")
+                    b.jump(store + "_done")
+                    b.label(store + "_done")
+            b.loop(label, start, limit, wg, expand_tail)
+        b.loop(label + "_row", 0, extent, 1, expand_row)
 
 
 def emit_stratum_gemm(
@@ -248,20 +286,22 @@ def emit_stratum_gemm(
         )
 
     owner, exchanges = stratum_accumulator_layout(ts)
-    # All products sharing the accumulator must use the same cooperative layout.
+    schedule = schedule_stratum_contraction(
+        ts, m=m, n=n, bm=bm, bn=bn, sram_bytes=sram_bytes, mma_k=native_k)
     owner_widths = set()
-    for product, exchange in zip(ts.products, exchanges):
-        if not exchange:
-            a, w = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
-            block = a.scale_block_k or w.scale_block_k or a.k_len
-            step = min(block, stratum_radix_window(product.radix_spec)) if product.radix_spec else block
-            owner_widths.add(step if a.k_len % step == 0 and block % step == 0 else _BK_FULL)
+    for product in schedule.products:
+        if not product.exchange_tile:
+            block = product.scale_block_k
+            step = min(product.k_chunk, product.k_window or block)
+            owner_widths.add(step if product.k_len % step == 0 and block % step == 0 else _BK_FULL)
     owner_k = next(iter(owner_widths)) if len(owner_widths) == 1 else _BK_FULL
     if owner != ExecCodomain.I8 or not native_k or owner_k % native_k:
         owner_k = _BK_FULL
-    acc_ct = _CtCfg(bm, bn, owner_k, dc[owner.value], dc[owner.value], dc["f32" if owner != ExecCodomain.I8 else "i32"],
-                    mode=int(owner != ExecCodomain.I8))
-    batches, words = stratum_scale_workspace(ts, exchanges, bm, bn, sram_bytes)
+    single_chunked = len(schedule.products) == 1 and schedule.products[0].k_chunk < schedule.products[0].scale_block_k
+    owner_b = "i4" if any(p.device_i4 for p in schedule.products) else owner.value
+    acc_ct = _CtCfg(bm, bn, owner_k, dc[owner.value], dc[owner_b], dc["f32" if owner != ExecCodomain.I8 else "i32"],
+                    mode=int(owner != ExecCodomain.I8 or single_chunked))
+    words = schedule.sram_bytes // 4
     if sram_bytes is not None and 4 * words > sram_bytes:
         raise ValueError("Per-stratum accumulator and scales exceed solved threadgroup memory")
     workspace = scratch("workspace", words) if words else None
@@ -276,7 +316,7 @@ def emit_stratum_gemm(
     b.emit(f"  %nt = mul nuw i32 %sgsz, {nsg}")
     axes = {}
     gx, gy = (b.value(f"extractelement <2 x i32> %group, i32 {axis}") for axis in range(2))
-    gm, gn = (m + bm - 1) // bm, (n + bn - 1) // bn
+    gm, gn = schedule.grid_m, schedule.grid_n
     embedded = cta_traversal is not None and (cta_traversal.m_tiles, cta_traversal.n_tiles) == (gm, gn)
     if embedded:
         pos = b.value(f"mul nuw i32 {gy}, {gm}")
@@ -305,11 +345,7 @@ def emit_stratum_gemm(
     b.emit(_ct_setup(acc_ct, "%acc_raw", "%acc_desc", acc_desc, "%nt", "%acc_base", "%acc_ne", "acc"))
     acc_count = b.value("zext i16 %acc_ne to i32")
 
-    first = ts.products[0] if ts.products else None
-    uniform = (len(ts.products) == 1 and not exchanges[0]
-               and not ts.strata[first.w_stratum].gain_stream
-               and all(ts.strata[i].single_scale(ts.strata[i].k_len)
-                       for i in (first.a_stratum, first.w_stratum)))
+    uniform = len(schedule.products) == 1 and schedule.products[0].aliases_owner and schedule.products[0].direct_scale
     native_int = uniform and owner == ExecCodomain.I8
     publish_scale = None
     if owner == ExecCodomain.I8 and not native_int:
@@ -367,15 +403,18 @@ def emit_stratum_gemm(
             raise ValueError("Selected tile does not contain integral packed cells")
         atom = {StratumKind.BF16: ExecCodomain.BF16, StratumKind.FP16: ExecCodomain.F16}.get(ast.stratum_kind, ExecCodomain.I8)
         ty, result = ({"bf16": "bfloat", "f16": "half"}[atom.value], "float") if atom != ExecCodomain.I8 else ("i8", "i32")
-        ct = _CtCfg(bm // ra, bn // rw, _BK_FULL if exchanges[pi] else owner_k, dc[atom.value], dc[atom.value], dc["f32" if atom != ExecCodomain.I8 else "i32"])
+        scheduled = schedule.products[pi]
+        chunk = scheduled.k_chunk
+        chunked = chunk < scheduled.scale_block_k
+        b_type = "i4" if scheduled.device_i4 else atom.value
+        ct = _CtCfg(bm // ra, bn // rw, _BK_FULL if exchanges[pi] else owner_k, dc[atom.value], dc[b_type], dc["f32" if atom != ExecCodomain.I8 else "i32"], mode=int(chunked))
         tag = f"p{pi}"
         desc, raw, base = f"%{tag}_desc", f"%{tag}_raw", f"%{tag}_base"
         global_desc, szfn = f"@{name}_{tag}_desc", f"@{name}_{tag}_size"
         same_owner = not exchanges[pi]
         has_scales = atom == ExecCodomain.I8 or ast.scale_fmt is not None
-        direct = len(group) == 1 and ast.single_scale(k) and wst.single_scale(k)
-        first_half = direct and atom == ExecCodomain.F16 and pi == 0
-        native_accumulate = uniform or (same_owner and not wst.gain_stream and (not has_scales or first_half))
+        direct = scheduled.direct_scale
+        native_accumulate = scheduled.aliases_owner
         if native_accumulate:
             desc, raw, base = "%acc_desc", "%acc_raw", "%acc_base"
         else:
@@ -385,15 +424,12 @@ def emit_stratum_gemm(
             allocas.append(f"  {size} = call i64 {szfn}() #11")
             allocas.append(f"  {raw} = alloca i8, i64 {size}, align 4")
             b.emit(_ct_setup(ct, raw, desc, global_desc, "%nt", base, f"%{tag}_nel", tag))
-        cross = product.a_stratum != product.w_stratum
-        block = ast.scale_block_k or wst.scale_block_k or k
-        step = min(block, stratum_radix_window(rad)) if rad else block
+        block = scheduled.scale_block_k
+        step = min(block, scheduled.k_window or block)
         gain = b.load("float", 1, stream(wst.gain_stream, "float", StreamBinding(OperandSide.W, wst.gain_path))) if wst.gain_stream else None
-        blocks = (k + block - 1) // block
-        planes = (
-            3 if oz and oz.unsigned_intra_block else 2 if rad and rad.unsigned_intra_block and not cross else 1
-        )
-        batch = batches[pi]
+        blocks = scheduled.n_scale_blocks
+        planes = scheduled.scale_planes
+        batch = scheduled.stage.scale_batch
         exchange = workspace if not same_owner else None
         scale_base = bm * bn if exchange else 0
         operands = {}
@@ -431,8 +467,11 @@ def emit_stratum_gemm(
                     scale = stream(prefix + suffix, scale_ty, StreamBinding(side, path + suffix))
                 origin, ext, _, _ = axes[side]
                 physical_origin = b.value(f"udiv i32 {origin}, {pack}")
-                rounded = b.value(f"add nuw i32 {ext}, {pack - 1}")
-                physical_ext = b.value(f"udiv i32 {rounded}, {pack}")
+                if isinstance(ext, int):
+                    physical_ext = (ext + pack - 1) // pack
+                else:
+                    rounded = b.value(f"add nuw i32 {ext}, {pack - 1}")
+                    physical_ext = b.value(f"udiv i32 {rounded}, {pack}")
                 operands[key] = (data, scale, scale_ty, physical_origin, physical_ext)
                 if has_scales and not direct:
                     scale_buffers[key] = b.ptr("float", 3, workspace, scale_base)
@@ -454,6 +493,33 @@ def emit_stratum_gemm(
             cbase = f"%{tag}_base{mi}"
             b.emit(ct.ptr(cbase, craw, -1))
             tiles.append((craw, cbase))
+
+        if chunked:
+            overwrite = f"%{tag}_overwrite"
+            first_desc = f"@{name}_{tag}_overwrite"
+            defs.append(replace(ct, mode=0).desc_const(first_desc))
+            allocas.append(f"  {overwrite} = alloca {_DESC_TY}, align 4")
+            b.emit(_ct_desc_copy(overwrite, first_desc, tag + "_overwrite"))
+
+        def coordinates(i):
+            b.emit(ct.coord(raw, i, "%coord_i8", dc["i32"], "%nt"))
+            return b.value("load i32, i32* %coord_0"), b.value("load i32, i32* %coord_1")
+
+        # A balanced full tile has one statically indexed fragment per lane.
+        # Specialize that layout but retain the checked walk for padded fragments.
+        coords = {}
+        if (not native_accumulate and same_owner and blocks > 1 and not (rad or oz or wst.sparse_count)
+                and bm * bn % wg == 0 and m % bm == n % bn == 0):
+            count = bm * bn // wg
+            dense = b.value(f"icmp eq i16 %{tag}_nel, {count}")
+            b.emit(f"  br i1 {dense}, label %{tag}_indices, label %{tag}_ready")
+            pred = b.block
+            b.label(tag + "_indices")
+            indices = [coordinates(i) for i in range(count)]
+            b.jump(tag + "_ready")
+            b.label(tag + "_ready")
+            for i, pair in enumerate(indices):
+                coords[i] = tuple(b.value(f"phi i32 [ {v}, %{tag}_indices ], [ undef, %{pred} ]") for v in pair)
 
         def window(offset):
             remaining = b.value(f"sub nuw i32 {k}, {offset}")
@@ -500,8 +566,9 @@ def emit_stratum_gemm(
                         p = b.ptr("float", 3, scale_buffers[key], pos)
                         b.emit(f"  store float {value}, float addrspace(3)* {p}")
 
-                count = b.value(f"mul nuw i32 {ext}, {preload_count}")
-                b.loop(f"{tag}_{side}{key[1]}_sc", "%tid", count, wg, preload)
+                count = (ext * preload_count if isinstance(ext, int) and isinstance(preload_count, int)
+                         else b.value(f"mul nuw i32 {ext}, {preload_count}"))
+                b.loop(f"{tag}_{side}{key[1]}_sc", "%tid", count, wg, preload, unroll_full=isinstance(count, int))
 
             if has_scales and not direct:
                 group_span = batch * block
@@ -518,100 +585,95 @@ def emit_stratum_gemm(
                     preload_count = b.value(f"select i1 {short}, i32 {left}, i32 {batch}")
                 for key in operands:
                     preload_side(key)
-                b.barrier()
+                if not scheduled.stage.stages_unpack:
+                    b.barrier()
                 if grouped:
                     b.jump(tag + "_sc_ready")
                     b.label(tag + "_sc_ready")
                 slab = b.value(f"urem i32 {bi}, {batch}")
 
             unpacked = {}
-            cursor = scale_base
-            for key, (data, _, _, origin, extent) in operands.items():
-                st = ts.strata[key[1]]
-                bits = st.weight_bits if key[0] == OperandSide.W else st.residual_bits
-                if bits == 8:
-                    continue
-                lanes = 8 // bits
-                buf = b.ptr("float", 3, workspace, cursor)
-                cursor += axes[key[0]][2] * block // 4
-                buf = b.value(f"bitcast float addrspace(3)* {buf} to i8 addrspace(3)*")
-                unpacked[key] = buf
-                def expand(i):
-                    row = b.value(f"udiv i32 {i}, {width}")
-                    col = b.value(f"urem i32 {i}, {width}")
-                    row = b.value(f"add nuw i32 {origin}, {row}")
-                    col = b.value(f"add nuw i32 {offset}, {col}")
-                    start = b.value(f"mul nuw i32 {row}, {(k+lanes-1)//lanes}")
-                    byte = b.value(f"udiv i32 {col}, {lanes}")
-                    idx = b.value(f"add nuw i32 {start}, {byte}")
-                    packed = b.load("i8", 1, b.ptr("i8", 1, data, idx))
-                    lane = b.value(f"urem i32 {col}, {lanes}")
-                    shift = b.value(f"mul nuw i32 {lane}, {bits}")
-                    shift = b.value(f"sub nuw i32 {8-bits}, {shift}")
-                    shift = b.value(f"trunc i32 {shift} to i8")
-                    high = b.value(f"shl i8 {packed}, {shift}")
-                    if isinstance(st.codec, StreamLutCode):
-                        lut = stream(st.stream_prefix + "lut", "i8", StreamBinding(OperandSide.W, st.stream_path + "lut"))
-                        code = b.value(f"lshr i8 {high}, {8-bits}")
-                        entry = b.value(f"zext i8 {code} to i32")
-                        digit = b.load("i8", 1, b.ptr("i8", 1, lut, entry))
-                    else:
-                        digit = b.value(f"ashr i8 {high}, {8-bits}")
-                    if bits == 2 and st.residual_of is not None:
-                        digit = b.value(f"shl i8 {digit}, 1")
-                        digit = b.value(f"or i8 {digit}, 1")
-                    dest = b.ptr("i8", 3, buf, i)
-                    b.emit(f"  store i8 {digit}, i8 addrspace(3)* {dest}")
-                count = b.value(f"mul nuw i32 {extent}, {width}")
-                b.loop(f"{tag}_{key[0]}_expand", "%tid", count, wg, expand)
-            if unpacked:
-                b.barrier()
+            block_offset, block_width = offset, width
 
-            for mi, (craw, cbase) in enumerate(tiles):
-                term_index, modulus_index = divmod(mi, len(moduli))
-                run = _NAX_OP_RUN[(atom.value, atom.value)]
-                for key, tag_ab in zip(term_keys[term_index], ("A", "B")):
-                    side = key[0]
-                    data, _, _, row0, extent = operands[key]
-                    if key in unpacked:
-                        b.emit(_emit_tensor_init_2d(tag_ab, unpacked[key], width, extent, 1, width, tc[atom.value], space="local"))
-                        run = _NAX_TG_DV_RUN[(atom.value, atom.value)] if side == OperandSide.A else _NAX_TG_RUN_I8
-                        continue
-                    pack = ra if side == OperandSide.A else rw
-                    dim = axes[side][3]
-                    row64 = b.value(f"zext i32 {row0} to i64")
-                    offset64 = b.value(f"zext i32 {offset} to i64")
-                    stride = k
-                    if key in block_major:
-                        stride = width
-                        slab_start = b.value(f"mul nuw i64 {offset64}, {dim}")
-                        width64 = b.value(f"zext i32 {width} to i64")
-                        row_start = b.value(f"mul nuw i64 {row64}, {width64}")
-                        off = b.value(f"add nuw i64 {slab_start}, {row_start}")
+            def accumulate(sub_off, first_chunk=False):
+                offset, width = block_offset, block_width
+                if chunked:
+                    offset = b.value(f"add nuw i32 {block_offset}, {sub_off}")
+                    if isinstance(block_width, int) and block_width % chunk == 0:
+                        width = chunk
                     else:
-                        r = b.value(f"add nuw i64 {row64}, {modulus_index * ((dim + pack - 1) // pack)}")
-                        off = b.value(f"mul nuw i64 {r}, {k}")
-                        off = b.value(f"add nuw i64 {off}, {offset64}")
-                    ptr = b.value(f"getelementptr inbounds {ty}, {ty} addrspace(1)* {data}, i64 {off}")
-                    if ty != "i8":
-                        ptr = b.value(f"bitcast {ty} addrspace(1)* {ptr} to i8 addrspace(1)*")
-                    b.emit(_emit_tensor_init_2d(tag_ab, ptr, width, extent, 1, stride, tc[atom.value]))
-                if native_accumulate:
-                    b.emit(
-                        _ct_run(
-                            run, "%acc_desc", "%tA_raw", "%tB_raw", "%acc_base", "%nt"
-                        )
-                    )
-                    return width
-                b.emit(_ct_run(run, desc, "%tA_raw", "%tB_raw", cbase, "%nt"))
+                        left = b.value(f"sub nuw i32 {block_width}, {sub_off}")
+                        short = b.value(f"icmp ult i32 {left}, {chunk}")
+                        width = b.value(f"select i1 {short}, i32 {left}, i32 {chunk}")
+                cursor = scale_base
+                for key, (data, _, _, origin, extent) in operands.items():
+                    st = ts.strata[key[1]]
+                    bits = st.weight_bits if key[0] == OperandSide.W else st.residual_bits
+                    if bits == 8 or scheduled.device_i4:
+                        continue
+                    buf = b.ptr("float", 3, workspace, cursor)
+                    cursor += (axes[key[0]][2] * chunk + 3) // 4
+                    buf = b.value(f"bitcast float addrspace(3)* {buf} to i8 addrspace(3)*")
+                    unpacked[key] = buf
+                    _emit_unpack(b, stream, st, bits, data, buf, k, offset, width, origin, extent,
+                                 wg, f"{tag}_{key[0]}{key[1]}_expand{int(first_chunk)}")
+                if unpacked:
+                    b.barrier()
+
+                for mi, (craw, cbase) in enumerate(tiles):
+                    term_index, modulus_index = divmod(mi, len(moduli))
+                    run = _NAX_OP_RUN[(atom.value, b_type)]
+                    for key, tag_ab in zip(term_keys[term_index], ("A", "B")):
+                        side = key[0]
+                        data, _, _, row0, extent = operands[key]
+                        if key in unpacked:
+                            b.emit(_emit_tensor_init_2d(tag_ab, unpacked[key], width, extent, 1, width, tc[atom.value], space="local"))
+                            run = _NAX_TG_DV_RUN[(atom.value, atom.value)] if side == OperandSide.A else _NAX_TG_RUN_I8
+                            continue
+                        pack = ra if side == OperandSide.A else rw
+                        dim = axes[side][3]
+                        row64 = b.value(f"zext i32 {row0} to i64")
+                        offset64 = b.value(f"zext i32 {offset} to i64")
+                        stride = k
+                        if key in block_major:
+                            stride = block_width
+                            block_offset64 = b.value(f"zext i32 {block_offset} to i64")
+                            slab_start = b.value(f"mul nuw i64 {block_offset64}, {dim}")
+                            width64 = b.value(f"zext i32 {block_width} to i64")
+                            row_start = b.value(f"mul nuw i64 {row64}, {width64}")
+                            sub64 = b.value(f"zext i32 {sub_off} to i64")
+                            row_start = b.value(f"add nuw i64 {row_start}, {sub64}")
+                            off = b.value(f"add nuw i64 {slab_start}, {row_start}")
+                        else:
+                            r = b.value(f"add nuw i64 {row64}, {modulus_index * ((dim + pack - 1) // pack)}")
+                            off = b.value(f"mul nuw i64 {r}, {k}")
+                            off = b.value(f"add nuw i64 {off}, {offset64}")
+                        if scheduled.device_i4 and side == OperandSide.W:
+                            off = b.value(f"lshr i64 {off}, 1")
+                        ptr = b.value(f"getelementptr inbounds {ty}, {ty} addrspace(1)* {data}, i64 {off}")
+                        if ty != "i8":
+                            ptr = b.value(f"bitcast {ty} addrspace(1)* {ptr} to i8 addrspace(1)*")
+                        b.emit(_emit_tensor_init_2d(tag_ab, ptr, width, extent, 1, stride, tc[b_type if side == OperandSide.W else atom.value]))
+                    b.emit(_ct_run(run, overwrite if first_chunk else desc, "%tA_raw", "%tB_raw", cbase, "%nt"))
+                if chunked:
+                    b.barrier()
+
+            if chunked:
+                accumulate(0, True)
+                b.loop(tag + "_chunk", chunk, width, chunk, accumulate)
+            else:
+                accumulate(0)
+            if native_accumulate:
+                if unpacked and not chunked:
+                    b.barrier()
+                return width
 
             def fold(i):
-                b.emit(ct.coord(raw, i, "%coord_i8", dc["i32"], "%nt"))
-                col = b.value("load i32, i32* %coord_0")
-                row = b.value("load i32, i32* %coord_1")
+                col, row = coords[i] if i in coords else coordinates(i)
+                suffix = f"_{i}" if i in coords else ""
                 vals = []
                 for mi, (craw, _) in enumerate(tiles):
-                    ptr = f"%{tag}_cp{mi}"
+                    ptr = f"%{tag}_cp{mi}{suffix}"
                     b.emit(ct.ptr(ptr, craw, i))
                     p = b.value(f"bitcast i8* {ptr} to {result}*")
                     vals.append(b.value(f"load {result}, {result}* {p}"))
@@ -687,7 +749,7 @@ def emit_stratum_gemm(
                         if gain is not None:
                             val = b.value(f"fmul float {val}, {gain}")
                         if same_owner:
-                            ptr = acc_ptr(tag + "_gain", i)
+                            ptr = acc_ptr(tag + "_gain" + suffix, i)
                             prev = b.value(f"load float, float* {ptr}, align 4")
                             total = b.value(f"fadd float {prev}, {val}")
                             b.emit(f"  store float {total}, float* {ptr}, align 4")
@@ -709,7 +771,17 @@ def emit_stratum_gemm(
                 b.jump(tag + "_skip")
                 b.label(tag + "_skip")
 
+            if coords:
+                b.emit(f"  br i1 {dense}, label %{tag}_dense, label %{tag}_ragged")
+                b.label(tag + "_dense")
+                for i in coords:
+                    fold(i)
+                b.jump(tag + "_folded")
+                b.label(tag + "_ragged")
             b.loop(tag + "_el", 0, f"%{tag}_nel32", 1, lambda i: valid_fold(b.value(f"trunc i32 {i} to i16")))
+            if coords:
+                b.jump(tag + "_folded")
+                b.label(tag + "_folded")
             if not same_owner:
                 b.barrier()
 
@@ -724,7 +796,7 @@ def emit_stratum_gemm(
                 visit_acc(tag + "_gather", gather)
             if not same_owner:
                 b.barrier()
-            elif unpacked:
+            elif unpacked and not chunked:
                 b.barrier()
             elif has_scales and not direct:
                 final_product = pi + len(group) == len(ts.products)

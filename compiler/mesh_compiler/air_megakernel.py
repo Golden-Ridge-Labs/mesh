@@ -226,7 +226,7 @@ def _align16(n: int) -> int:
 
 
 def _emit_domain_index_ir(
-    pl: TGPlacementLaw, n_doms: int, dom_tgs: int, wg_size: int, *,
+    pl: TGPlacementLaw, n_doms: int, dom_tgs: int, wg_size: int, *, simd_width: int,
     grid_tgs: int = 1, dom_sm_sym: str = "", dom_counts: Sequence[int] = (),
     range_mds: tuple[int, int, int] = (0, 0, 0),
 ) -> str:
@@ -246,8 +246,8 @@ def _emit_domain_index_ir(
             f"  %dom_threads = add i32 {int(dom_tgs) * int(wg_size)}, 0\n"
             "  %dom_tid = add i32 %gid, 0\n"
         )
-    if pl.mapping_kind == MappingKind.HARDWARE_PROBE and d_cnt == 2 and (wg_size == 32 or dom_sm_sym):
-        use_shfl_bcast = (int(wg_size) == 32)
+    if pl.mapping_kind == MappingKind.HARDWARE_PROBE and d_cnt == 2 and (wg_size == simd_width or dom_sm_sym):
+        use_shfl_bcast = (int(wg_size) == simd_width)
         dsm_geps = "" if use_shfl_bcast else (
             f"  %p_dsm0 = getelementptr inbounds [3 x i32], [3 x i32] addrspace(3)* {dom_sm_sym}, i64 0, i64 0\n"
             f"  %p_dsm1 = getelementptr inbounds [3 x i32], [3 x i32] addrspace(3)* {dom_sm_sym}, i64 0, i64 1\n"
@@ -1007,10 +1007,11 @@ def compile_persistent_megakernel(
     df = node.die_fabric
     pl = df.tg_placement
     line_b = max(1, int(df.coherence_line_bytes))
+    cu = node.primary_cu
     n_tgs = int(kernel_plan.grid_tgs)
     nsg = int(kernel_plan.num_subgroups)
     wg_size = int(kernel_plan.threads_per_tg)
-    if n_tgs < 1 or nsg < 1 or (nsg & (nsg - 1)) != 0 or wg_size != nsg * 32:
+    if n_tgs < 1 or nsg < 1 or (nsg & (nsg - 1)) != 0 or wg_size != nsg * cu.warp_size:
         return None
     dom_counts = kernel_plan.domain_tg_counts or df.domain_tg_counts(n_tgs)
     active_doms = int(kernel_plan.active_domains) if kernel_plan.active_domains > 0 else df.active_domain_count(n_tgs)
@@ -1035,7 +1036,6 @@ def compile_persistent_megakernel(
     cross_die = dom_part
     bar_sc = 3 if cross_die else 2
     total_threads = n_tgs * wg_size
-    cu = node.primary_cu
     eff_gen_slots = max(1, int(gen_slots))
 
     # 1. Lift each unique kernel AIR body via the single unified emitter's output
@@ -1090,7 +1090,8 @@ def compile_persistent_megakernel(
     dynamic_dom_tgs = use_hw_probe or is_multi_disp or (dom_part and not equal_dom_counts)
     dom_tgs_ref: int | str = "%dom_tgs" if dynamic_dom_tgs else dom_tgs
     dom_threads_ref: int | str = "%dom_threads" if dynamic_dom_tgs else dom_threads
-    if max_sram + (8 if n_tgs == 1 else 0) + (16 if any_worksteal else 0) + (16 if use_hw_probe else 0) + 4 > int(cu.usable_sram_bytes):
+    from .scheduled_tile_ir import persistent_sram
+    if persistent_sram(max_sram, n_tgs, wg_size // cu.warp_size, any_worksteal, use_hw_probe) > cu.usable_sram_bytes:
         return None
 
     # 2. Deduplicate all bound MetalBuffers & const slabs into the unbounded GPU Device-Pointer Table (%PTR_TAB)
@@ -1474,9 +1475,9 @@ def compile_persistent_megakernel(
     ]
     if n_tgs == 1:
         top_decls.append(f"@{kernel_name}_sm_cmd = internal unnamed_addr addrspace(3) global [2 x i32] undef, align 4")
-    if any_worksteal and wg_size > 32:
+    if any_worksteal and wg_size > cu.warp_size:
         top_decls.append(f"@{kernel_name}_wtile = internal unnamed_addr addrspace(3) global [1 x i32] undef, align 4")
-    dom_sm_sym = f"@{kernel_name}_dom_sm" if (use_hw_probe and wg_size > 32) else ""
+    dom_sm_sym = f"@{kernel_name}_dom_sm" if (use_hw_probe and wg_size > cu.warp_size) else ""
     if dom_sm_sym:
         top_decls.append(f"{dom_sm_sym} = internal unnamed_addr addrspace(3) global [3 x i32] undef, align 4")
     if max_sram > 0:
@@ -1549,7 +1550,7 @@ def compile_persistent_megakernel(
             f"  %p_smcmd = getelementptr inbounds [2 x i32], [2 x i32] addrspace(3)* @{kernel_name}_sm_cmd, i64 0, i64 0\n"
             f"  %p_smslot = getelementptr inbounds [2 x i32], [2 x i32] addrspace(3)* @{kernel_name}_sm_cmd, i64 0, i64 1\n"
         )
-    if any_worksteal and wg_size > 32:
+    if any_worksteal and wg_size > cu.warp_size:
         entry_ir.append(
             f"  %p_wtile = getelementptr inbounds [1 x i32], [1 x i32] addrspace(3)* @{kernel_name}_wtile, i64 0, i64 0\n"
         )
@@ -1597,7 +1598,7 @@ def compile_persistent_megakernel(
         )
     else:
         dom_idx_ir = (
-            _emit_domain_index_ir(pl, n_doms, dom_tgs, wg_size, grid_tgs=n_tgs, dom_sm_sym=dom_sm_sym, dom_counts=dom_counts, range_mds=probe_range_mds)
+            _emit_domain_index_ir(pl, n_doms, dom_tgs, wg_size, simd_width=cu.warp_size, grid_tgs=n_tgs, dom_sm_sym=dom_sm_sym, dom_counts=dom_counts, range_mds=probe_range_mds)
             + f"  %__e_dom_ok = icmp ult i32 %dom_id, {n_doms}\n  call void @llvm.assume(i1 %__e_dom_ok)\n"
             + f"  %__e_ltg_ok = icmp ult i32 %local_tg, {dom_tgs_ref}\n  call void @llvm.assume(i1 %__e_ltg_ok)\n"
         ) if dom_part else ""
@@ -2082,7 +2083,7 @@ def compile_persistent_megakernel(
                     entry_ir.insert(-1, f"  {wptr} = getelementptr inbounds i32, i32 addrspace(1)* %CTRL, i64 {512 + 32 * di}\n")
                     pending_wctrs.append(wptr)
                     ws_sc = bar_sc
-                if wg_size == 32:
+                if wg_size == cu.warp_size:
                     loop_ir = (
                         f"  br label %d{di}_hdr\nd{di}_hdr:\n"
                         f"  br i1 %is_t0, label %d{di}_steal, label %d{di}_bcast\nd{di}_steal:\n"
@@ -2156,7 +2157,7 @@ def compile_persistent_megakernel(
                 written_since_bar.clear()
                 read_since_bar.clear()
                 pending_wctrs.clear()
-        wg_tg_bar = "  call void @air.wg.barrier(i32 2, i32 1) #15\n" if wg_size > 32 else ""
+        wg_tg_bar = "  call void @air.wg.barrier(i32 2, i32 1) #15\n" if wg_size > cu.warp_size else ""
         op_tg_life_s = (
             f"  call void @llvm.lifetime.start.p3i8(i64 {lk.tg_frame_bytes}, i8 addrspace(3)* %__m_tg_base)\n{wg_tg_bar}"
             if lk.tg_frame_bytes > 0 else ""

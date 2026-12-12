@@ -2159,7 +2159,8 @@ def _weight_codec_candidates_for_node(
     if (moments := _nax_contraction_moments(sp, ir_graph, node)) is not None:
         pts = solve_compositional_codec_dp(
             node, tensor_moments=moments, m=sp.m, n=sp.n, k=sp.k,
-            pareto_axes=("time", "bpe"), max_rel_rmse=max_rmse_op, max_kl=max_kl_op / hessian_trace, output_codec=output_codec or (ATOM_FP32 if sp.out_is_f32 else None),
+            pareto_axes=("time", "bpe", "error") if n_contracts > 1 or len(ir_graph.nodes) > 1 else ("time", "bpe"),
+            max_rel_rmse=max_rmse_op, max_kl=max_kl_op / hessian_trace, output_codec=output_codec or (ATOM_FP32 if sp.out_is_f32 else None),
             temperature=error_budget.temperature,
         )
         # The GPU frontier cannot dominate a different engine's schedule.
@@ -2214,9 +2215,15 @@ def _activation_states(sp, wc, node, include_basis):
         yield image(ATOM_INT8 if rp != (1, 1) else ATOM_INT6, row_scaled=True, radix_pack=rp, q_max=qa, hi_k=hi)
 
 
-def _select_allocation(dp_state, backptrs, topo, ir_graph, domains):
+def _select_allocation(dp_state, backptrs, topo, ir_graph, domains, *, rate_capped=False):
     """Select a terminal witness once, then bind the priced tiles along its path."""
-    cur_k = min(dp_state, key=lambda k: dp_state[k][:2])
+    def objective(key):
+        elapsed, work = dp_state[key][:2]
+        if rate_capped and len(topo) > 1:
+            return elapsed, work, key[-1].rel_rmse_bound, key[-2]
+        return (elapsed, key[-2], work) if len(topo) == 1 else (elapsed, work, key[-2])
+
+    cur_k = min(dp_state, key=objective)
     allocated_error = cur_k[-1]
     policies = []
     seam_savings = 0.0
@@ -2248,8 +2255,9 @@ def solve_graph_lowering_plan(
     dma_caps: DmaDriverCaps | None = None, fabric: Any = None, transport_profile: TransportProfile | None = None,
     error_budget: ErrorBudget | None = None,
     edge_codec_constraints: Mapping[str, Sequence[CodecExpr]] | None = None,
+    memory_budget_bytes: int | None = None, max_weight_bpe: float | None = None,
 ) -> GraphLoweringPlan:
-    """Optimize schedule makespan and work under the shared error budget."""
+    """Minimize makespan under error and storage bounds, breaking single-op ties by rate."""
     if not ir_graph.nodes: return GraphLoweringPlan(node.sku_id, {}, (), 0.0, 0, 0.0)
     cands = dict.fromkeys(candidate_states if candidate_states is not None else default_candidate_states_for_node(node))
     if candidate_states is None and any(int(v.mg_dtype) == 2 for v in (*ir_graph.values.values(), *ir_graph.nodes)):
@@ -2416,24 +2424,28 @@ def solve_graph_lowering_plan(
                             else:
                                 mse = evaluate_operator_moments(wc_cand, tensor_moments=joint_moments,
                                                                 k_dim=sp.k, output_codec=s_out.codec).rel_mse()
+                            if not math.isfinite(mse):
+                                continue
+                            variants = [(choice, mse)]
                             if (choice.plan.exec_mode == ExecutionMode.PER_STRATUM_NAX and sp.weight_codec is None
                                     and wc_cand != ATOM_ZERO and joint_moments.row_omission_bounds):
                                 kl_scale = calibrate_kl_from_mse(1.0, temperature=error_budget.temperature,
                                                                  hessian_trace=curvature[sp.idx])
                                 limit = min(max_rmse_u**2, error_budget.max_total_kl / kl_scale)
                                 if mse not in row_supports:
-                                    row_supports[mse] = joint_moments.row_support_within(mse, limit)
-                                support, mse = row_supports[mse]
-                                choice = dc_replace(choice, output_row_support=support)
-                            kl = calibrate_kl_from_mse(mse, temperature=error_budget.temperature,
-                                                       hessian_trace=curvature[sp.idx])
-                            if mse > max_rmse_u ** 2 or kl > error_budget.max_total_kl:
-                                continue
-                            pair = choice.bilinear_pair or evaluate_bilinear_pair(
-                                s_in.codec, wc_cand, node_arch=node, m=sp.m, n=sp.n, k=sp.k)
-                            bpair = dc_replace(pair, coupled_mse=mse, coupled_snr_db=-10*math.log10(max(mse, 1e-30)),
-                                               coupled_kl=kl, measured_contraction=True, hessian_trace=curvature[sp.idx])
-                            opts_u.append((dc_replace(choice, bilinear_pair=bpair), ep))
+                                    row_supports[mse] = tuple(joint_moments.output_row_support_frontier(mse, limit))
+                                variants = ((dc_replace(choice, output_row_support=support), error)
+                                            for support, error in row_supports[mse])
+                            for variant, mse in variants:
+                                kl = calibrate_kl_from_mse(mse, temperature=error_budget.temperature,
+                                                           hessian_trace=curvature[sp.idx])
+                                if mse > max_rmse_u ** 2 or kl > error_budget.max_total_kl:
+                                    continue
+                                pair = choice.bilinear_pair or evaluate_bilinear_pair(
+                                    s_in.codec, wc_cand, node_arch=node, m=sp.m, n=sp.n, k=sp.k)
+                                bpair = dc_replace(pair, coupled_mse=mse, coupled_snr_db=-10*math.log10(max(mse, 1e-30)),
+                                                   coupled_kl=kl, measured_contraction=True, hessian_trace=curvature[sp.idx])
+                                opts_u.append((dc_replace(variant, bilinear_pair=bpair), ep))
                 continue
             w_rmse = 0.0
             activation_codec = None
@@ -2479,6 +2491,7 @@ def solve_graph_lowering_plan(
             tile = choice.plan
             interface = (choice.input_state, choice.output_state, choice.weight_codec,
                          choice.isa, choice.wire_codec, choice.output_row_support, choice.activation,
+                         choice.bilinear_pair.coupled_mse if choice.bilinear_pair else None,
                          choice.fused_boundary_pack, ep, tile.exec_mode,
                          tile.exec_codomain, tile.split_factor, (tile.bm, tile.bn) if strips else None)
             if interface not in interfaces or choice.node_est_us < interfaces[interface][0].node_est_us:
@@ -2489,8 +2502,9 @@ def solve_graph_lowering_plan(
     SourceRef = tuple[str, int | None]
     SeamKey = tuple[SourceRef, PhysicalEdgeRepr, CodecTransducerSpec, int, tuple[int, int, int]]
     Conversion = tuple[str, PhysicalEdgeRepr, bool]
-    FrontierKey = tuple[tuple[tuple[int, PhysicalEdgeRepr, str], ...], frozenset[SeamKey | Conversion],
-                        tuple[tuple[int, int], ...], tuple, ErrorCertificate]
+    LiveEdge = tuple[int, PhysicalEdgeRepr, str, OutputRowSupport | None]
+    FrontierKey = tuple[tuple[LiveEdge, ...], frozenset[SeamKey | Conversion],
+                        tuple[tuple[int, int], ...], tuple, float, ErrorCertificate]
     identity = ErrorCertificate.identity()
     reps = ir_graph.metadata.get("coded_edge_reps") or {}
     traces = ir_graph.metadata.get("hessian_traces") or {}
@@ -2590,18 +2604,24 @@ def solve_graph_lowering_plan(
                         if uses.get(name, 0) > 1:
                             shared_sources.update(err.sources)
     timed_producers = set(fuseable) | {e.src_idx for e in edges if isinstance(specs[e.dst_idx].op, TransferOp)}
-    dp_state: dict[FrontierKey, FrontierCost] = {((), frozenset(), (), (), identity): (0.0, 0.0, {}, {})}
+    weight_caps = []
+    if max_weight_bpe is not None:
+        weight_caps.append(max_weight_bpe * sum(sp.n * sp.k for sp in specs if isinstance(sp.op, ContractOp)))
+    if memory_budget_bytes is not None and len(topo) == 1 and isinstance(specs[0].op, ContractOp):
+        weight_caps.append(8 * memory_budget_bytes)
+    dp_state: dict[FrontierKey, FrontierCost] = {((), frozenset(), (), (), 0.0, identity): (0.0, 0.0, {}, {})}
     backptrs: list[dict[FrontierKey, Backpointer]] = []
     max_row_strips = max(1, int((edma or DmaDriverCaps()).max_row_strips))
     dram_bw_dp = _eff_dram_bytes_per_us(node)
     for step, u in enumerate(topo):
         sp_u, inc, ein, eout = specs[u], in_by_dst[u], ext_in_map.get(u), ext_out_map.get(u)
+        track_rate = isinstance(sp_u.op, ContractOp) and (len(topo) == 1 or bool(weight_caps))
         nstate: dict[FrontierKey, FrontierCost] = {}
         sbp: dict[FrontierKey, Backpointer] = {}
         for fkey, (cur_ms, cur_work, eng_avail, pred_times) in dp_state.items():
-            live_edges, encoded, pending, _, spent = fkey
-            fmap = {p: (s, eng) for p, s, eng in live_edges}
-            kept = [(p, s, eng) for p, s, eng in live_edges if last_cons[p] > step]
+            live_edges, encoded, pending, _, weight_bits, spent = fkey
+            fmap = {p: (s, eng) for p, s, eng, _ in live_edges}
+            kept = [edge for edge in live_edges if last_cons[edge[0]] > step]
             still_encoded = frozenset(key for key in encoded if last_seam_use[key] > step)
             producers = dict(pending)
             still_pending = tuple(pair for pair in pending if pos_topo[fuseable[pair[0]]] > step)
@@ -2624,6 +2644,11 @@ def solve_graph_lowering_plan(
                             total = total.compose(loss)
                 if error_budget is not None and total is not spent and not total.is_within_budget(error_budget):
                     continue
+                bits = weight_bits
+                if chu.weight_codec is not None and (track_rate or (
+                        chu.bilinear_pair and chu.bilinear_pair.measured_contraction)):
+                    rows = chu.output_row_support.n_active if chu.output_row_support else sp_u.n
+                    bits += rows * sp_u.k * effective_bpe(chu.weight_codec, k_dim=sp_u.k, rows=rows)
                 u_eng, t_dur = ("dma_nhi" if isinstance(sp_u.op, TransferOp) else isa_engine_id(chu.isa)), float(chu.node_est_us)
                 t_start, ssum, pipelined_end = float(eng_avail.get(u_eng, 0.0)), 0.0, None
                 next_encoded, activation_savings, fused_duration = still_encoded, 0.0, None
@@ -2700,9 +2725,9 @@ def solve_graph_lowering_plan(
                 ssum += ext_tail
                 n_eng = dict(eng_avail); n_eng[u_eng] = max(float(n_eng.get(u_eng, 0.0)), t_end)
                 n_ms, n_work = max(cur_ms, t_end + ext_tail), cur_work + t_dur + ssum - fused_producer_us
-                n_pt = {p: pred_times[p] for p, _, _ in kept if p in pred_times}
+                n_pt = {p: pred_times[p] for p, *_ in kept if p in pred_times}
                 if last_cons[u] > step: n_pt[u] = (t_start, t_end, int(getattr(chu.plan, "bm", 32) or 32) if chu.plan is not None else 32, int(getattr(chu.plan, "bn", 64) or 64) if chu.plan is not None else 64)
-                next_edges = tuple(sorted([*kept, (u, chu.output_state, u_eng)], key=lambda x: x[0])) if last_cons[u] > step else tuple(kept)
+                next_edges = tuple(sorted([*kept, (u, chu.output_state, u_eng, chu.output_row_support)], key=lambda x: x[0])) if last_cons[u] > step else tuple(kept)
                 if ir_graph.nodes[u].effects.mutates:
                     next_encoded = frozenset()
                 next_pending = (*still_pending, (u, oi)) if u in fuseable else still_pending
@@ -2711,7 +2736,7 @@ def solve_graph_lowering_plan(
                 timing = tuple((p, n_pt[p]) for p in sorted(n_pt) if p in timed_producers)
                 if len(n_eng) > 1 or next_pending:
                     timing += tuple(sorted(n_eng.items()))
-                nkey = (next_edges, next_encoded, next_pending, timing, total)
+                nkey = (next_edges, next_encoded, next_pending, timing, bits, total)
                 prev = nstate.get(nkey)
                 if prev is None or (n_ms, n_work) < (prev[0] - 1e-9, prev[1]) or (abs(n_ms - prev[0]) <= 1e-9 and n_work < prev[1] - 1e-9):
                     nstate[nkey], sbp[nkey] = (n_ms, n_work, n_eng, n_pt), (fkey, oi, activation_savings, fused_duration, t_start, t_end)
@@ -2724,7 +2749,7 @@ def solve_graph_lowering_plan(
             groups = {}
             for key, (_, _, engines, times) in nstate.items():
                 err = key[-1]
-                signature = (key[:-1], tuple(sorted(engines)), tuple(sorted(times.items())),
+                signature = (key[:-2], tuple(sorted(engines)), tuple(sorted(times.items())),
                              err.witness_tier, err.min_acc_bits, err.row_rmse_buckets,
                              tuple(x for x in err.sources if x in shared_sources))
                 groups.setdefault(signature, []).append(key)
@@ -2733,15 +2758,21 @@ def solve_graph_lowering_plan(
                     continue
                 def costs(k):
                     ms, work, engines, _ = nstate[k]
-                    return (ms, work, k[-1].kl_divergence, k[-1].rel_rmse_bound,
+                    return (ms, work, k[-2], k[-1].kl_divergence, k[-1].rel_rmse_bound,
                             *(engines[e] for e in sorted(engines)))
                 keep = set(survivor_indices((costs(k) for k in keys), 0.0))
                 for i, key in enumerate(keys):
                     if i not in keep:
                         del nstate[key], sbp[key]
         dp_state = nstate; backptrs.append(sbp)
+    if weight_caps:
+        limit = min(weight_caps)
+        minimum = min(key[-2] for key in dp_state)
+        if minimum > limit:
+            raise NoFeasiblePlanError(f"Minimum certified weight size {minimum} bits exceeds {limit} bits under {error_budget}")
+        dp_state = {key: cost for key, cost in dp_state.items() if key[-2] <= limit}
     ch_idx, ep_idx, policies, allocated_error, seam_savings = _select_allocation(
-        dp_state, backptrs, topo, ir_graph, domains,
+        dp_state, backptrs, topo, ir_graph, domains, rate_capped=bool(weight_caps),
     )
     seams, tot_seam, elim_b, elim_us, c_ep, c_ent, c_ext = [], 0.0, 0, 0.0, set(), set(), set()
     for e in edges:
@@ -4022,16 +4053,6 @@ _EXEC_TRANSPORT_TABLE: Mapping[tuple[bool, bool, bool, bool], ExecutionTransport
 }
 
 
-def _pow2_up_to(lo: int, hi: int) -> tuple[int, ...]:
-    vals: list[int] = []
-    v = max(1, int(lo))
-    lim = max(v, int(hi))
-    while v <= lim:
-        vals.append(v)
-        v <<= 1
-    return tuple(vals)
-
-
 def _persistent_barrier_us(node: NodeArch, grid_tgs: int, *, cross_domain: bool | None = None) -> float:
     cu = node.primary_cu
     wg_us = float(cu.barrier_latency_cycles) / (max(0.5, float(node.primary_die.clock_ghz)) * 1e3)
@@ -4238,9 +4259,9 @@ def solve_persistent_kernel_plan(
     pl = df.tg_placement
     total_cus = max(1, int(node.total_cus))
     warp_sz = max(1, int(cu.warp_size))
-    ws = max(1, int(cu.warp_schedulers))
-    max_nsg = min(ws, max(1, int(cu.max_threads_per_tg) // warp_sz))
-    min_tile = 16
+    from .hardware_model import air_capability_for_node
+    cap = air_capability_for_node(node)
+    min_tile = min(cap.nax_matrix_extents)
     dram_bw = max(1.0, float(node.total_dram_bw_gbs))
     l2_bw = max(1.0, sum(float(d.l2_bw_gbs) for d in node.dies))
     in_bytes = sum(int(edges[nm].nbytes) for nm in input_names if nm in edges)
@@ -4248,11 +4269,6 @@ def solve_persistent_kernel_plan(
     wb_bytes = sum(int(sz) for s, d, sz in writeback_pairs if sz > 0 and s != d)
     t_io_base = ((2.0 * float(in_bytes + out_bytes) / (dram_bw * 1e9)) + (float(in_bytes + wb_bytes * 2) / (l2_bw * 1e9))) * 1e6
     has_split_k = any(op.attrs.split_stage == SplitStage.PARTIAL for op in live_ops)
-    n_nax_ops = sum(
-        1 for op in live_ops
-        if op.tile_program is not None and isinstance(op.tile_program.op, ContractOp)
-        and not op.attrs.split_stage == SplitStage.FINAL
-    )
     split_partial_bytes = sum(
         max(1, int(op.tile_program.batch))
         * max(1, int(getattr(op.plan, "split_factor", 1) or 1))
@@ -4270,7 +4286,8 @@ def solve_persistent_kernel_plan(
         ),
         default=1,
     )
-    mega_extra_regs = 32 + 4 * min(4, len(live_ops)) + (28 * (n_nax_ops - 1) if (has_split_k and n_nax_ops >= 2) else 0)
+    from .scheduled_tile_ir import persistent_sram, persistent_state_words
+    shared_regs = persistent_state_words(cu, cap, input_names, output_names)
 
     best_plan: PersistentKernelPlan | None = None
     best_cost = math.inf
@@ -4294,9 +4311,8 @@ def solve_persistent_kernel_plan(
         n_op_bars += 1
     interior_edges_t = tuple(interior_edges)
 
-    for nsg in _pow2_up_to(1, max_nsg):
+    for nsg in cap.general_simdgroups:
         threads = nsg * warp_sz
-        coop_occ_cap = max(1, min(ws, (int(cu.max_warps_per_cu) // nsg) * 3 // 4))
         occ_body_cache: dict[tuple[int, int, int, int, int, int], float] = {}
         op_cands: list[list[tuple[int, int, int, int, int, float, int, int, Any]]] = []
         valid_nsg = True
@@ -4306,45 +4322,40 @@ def solve_persistent_kernel_plan(
             top = prog.op
             cands_i: list[tuple[int, int, int, int, int, float, int, int, Any]] = []
             if isinstance(top, ContractOp) and not op.attrs.split_stage == SplitStage.FINAL:
-                M, N, K = int(prog.m), int(prog.n), int(prog.k)
+                M, N = int(prog.m), int(prog.n)
                 op_cd = op.plan.exec_codomain if op.plan is not None else ExecCodomain.BF16
-                op_bk = int(op.plan.bk) if (op.plan is not None and int(op.plan.bk) > 0) else 64
+                op_bk = int(op.plan.bk) if (op.plan is not None and int(op.plan.bk) > 0) else cu.mma_for(HwOperand.BF16).tile_k
                 op_mode = op.plan.exec_mode if op.plan is not None else ExecutionMode.MMA
                 op_sf = max(1, int(getattr(op.plan, "split_factor", 1) or 1)) if op.plan is not None else 1
-                s1_share = 0.85 if op.attrs.split_stage == SplitStage.PARTIAL else 1.0
-                max_bm = min(128, max(min_tile, 1 << (max(1, M) - 1).bit_length()))
-                max_bn = min(128, max(min_tile, 1 << (max(1, N) - 1).bit_length()))
-                for bm in _pow2_up_to(min_tile, max_bm):
-                    for bn in _pow2_up_to(min_tile, max_bn):
+                max_bm = min(max(cap.nax_matrix_extents), max(min_tile, 1 << (max(1, M) - 1).bit_length()))
+                max_bn = min(max(cap.nax_matrix_extents), max(min_tile, 1 << (max(1, N) - 1).bit_length()))
+                for bm in (m for m in cap.nax_matrix_extents if m <= max_bm):
+                    for bn in (n for n in cap.nax_matrix_extents if n <= max_bn):
                         p0 = _evaluate_candidate_plan(
                             prog, node, bm, bn, op_bk, 2, nsg, False,
                             split_override=op_sf, exec_mode=op_mode,
                             lowering_isa=LoweringISA.APPLE_NAX, exec_codomain_override=op_cd,
-                            extra_regs=mega_extra_regs,
+                            extra_regs=shared_regs,
                         )
                         if p0 is None:
                             continue
-                        safe_occ = max(1, min(int(p0.active_tgs_per_cu), coop_occ_cap))
+                        safe_occ = p0.active_tgs_per_cu
                         n_tiles = max(1, int(prog.batch)) * math.ceil(M / bm) * math.ceil(N / bn) * op_sf
-                        body_us = max(0.0, (float(p0.est_us) - float(node.launch_alpha_us)) * s1_share)
-                        cands_i.append((bm, bn, op_bk, n_tiles, safe_occ, body_us, safe_occ, int(p0.sram_bytes), (prog, op_mode, op_cd, op_sf, s1_share)))
-            elif op.attrs.split_stage == SplitStage.FINAL:
-                numel = max(1, int(prog.batch) * int(prog.m) * int(prog.n))
-                body_us = max(0.0, float(op.est_us) - float(node.launch_alpha_us))
-                safe_occ = max(1, min(max(1, int(cu.max_warps_per_cu) // nsg), coop_occ_cap))
-                n_tiles = max(1, math.ceil(numel / max(1, threads)))
-                cands_i.append((0, 0, 0, n_tiles, safe_occ, body_us, safe_occ, 0, None))
+                        body_us = max(0.0, (float(p0.est_us) - float(node.launch_alpha_us)))
+                        cands_i.append((bm, bn, op_bk, n_tiles, safe_occ, body_us, p0.est_regs_per_thread, int(p0.sram_bytes), (prog, op_mode, op_cd, op_sf)))
             else:
                 numel = int(dict(prog.metadata).get("numel", max(1, int(prog.batch) * int(prog.m) * int(prog.n))))
                 p = _evaluate_candidate_plan(
-                    prog, node, 16, min(64, max(1, int(prog.n))), min(64, max(1, int(prog.k))),
+                    prog, node, min_tile, min(threads, prog.n), min(threads, prog.k),
                     1, nsg, False, split_override=1, exec_mode=ExecutionMode.VECTOR, lowering_isa=LoweringISA.APPLE_SIMT,
-                    extra_regs=mega_extra_regs,
+                    extra_regs=shared_regs,
                 )
-                body_us = max(0.0, (float(p.est_us) - float(node.launch_alpha_us)) if p is not None else ((float(numel) * 4.0 / (l2_bw * 1e9)) * 1e6))
-                safe_occ = max(1, min(int(p.active_tgs_per_cu) if p is not None else max(1, int(cu.max_warps_per_cu) // nsg), coop_occ_cap))
-                n_tiles = max(1, math.ceil(numel / max(1, threads))) if isinstance(top, PointwiseOp) else max(1, int(prog.batch) * int(prog.m))
-                cands_i.append((0, 0, 0, n_tiles, safe_occ, body_us, safe_occ, int(p.sram_bytes) if p is not None else 0, None))
+                if p is not None:
+                    body_us = max(0.0, p.est_us - node.launch_alpha_us)
+                    scalar_grid = isinstance(top, PointwiseOp) or op.attrs.split_stage == SplitStage.FINAL
+                    n_tiles = math.ceil(numel / threads) if scalar_grid else prog.batch * prog.m
+                    cands_i.append((0, 0, 0, n_tiles, p.active_tgs_per_cu, body_us,
+                                    p.est_regs_per_thread, p.sram_bytes, None))
             if not cands_i:
                 valid_nsg = False
                 break
@@ -4419,7 +4430,8 @@ def solve_persistent_kernel_plan(
                 tile_modes: tuple[bool, ...] = (False, True) if active_doms > 1 else (False,)
                 for prefer_row_local in tile_modes:
                     chosen_tiles: list[tuple[str, int, int, int]] = []
-                    chosen_sram = 0
+                    chosen_sram = chosen_regs = 0
+                    worksteal = False
                     feasible_g = True
                     comp_us = 0.0
                     for op_idx, (op, cands_i) in enumerate(zip(live_ops, op_cands)):
@@ -4429,7 +4441,7 @@ def solve_persistent_kernel_plan(
                         best_tie: tuple[int, int, int] = (-1, -10**9, -1)
                         best_c: tuple[int, int, int, int, int, float, int, int, Any] | None = None
                         for c in cands_i:
-                            bm, bn, bk, n_tiles, safe_occ, body_us, raw_occ, sram_b, eval_ctx = c
+                            bm, bn, bk, n_tiles, safe_occ, body_us, _, sram_b, eval_ctx = c
                             if prefer_row_local and r_dom_req > 0 and bm > 0 and (r_dom_req % bm) != 0:
                                 continue
                             if G > eff_cus * safe_occ:
@@ -4445,14 +4457,14 @@ def solve_persistent_kernel_plan(
                                 ck = (op_idx, bm, bn, bk, min(occ_g_cap, safe_occ), active_doms)
                                 cached_b = occ_body_cache.get(ck)
                                 if cached_b is None:
-                                    c_prog, c_mode, c_cd, c_sf, c_s1_sh = eval_ctx
+                                    c_prog, c_mode, c_cd, c_sf = eval_ctx
                                     p_g = _evaluate_candidate_plan(
                                         c_prog, eval_node, bm, bn, bk, 2, nsg, False,
                                         split_override=c_sf, exec_mode=c_mode,
                                         lowering_isa=LoweringISA.APPLE_NAX, exec_codomain_override=c_cd,
-                                        extra_regs=mega_extra_regs, max_occ_per_cu=min(occ_g_cap, safe_occ),
+                                        extra_regs=shared_regs, max_occ_per_cu=min(occ_g_cap, safe_occ),
                                     )
-                                    cached_b = max(0.0, (float(p_g.est_us) - float(eval_node.launch_alpha_us)) * c_s1_sh) if p_g is not None else body_us
+                                    cached_b = max(0.0, (float(p_g.est_us) - float(eval_node.launch_alpha_us))) if p_g is not None else body_us
                                     occ_body_cache[ck] = cached_b
                                 eff_body = cached_b
                             elif eval_node is not node:
@@ -4480,12 +4492,10 @@ def solve_persistent_kernel_plan(
                             feasible_g = False
                             break
                         comp_us += best_op_us
-                        chosen_sram = max(chosen_sram, int(best_c[7]))
+                        chosen_regs = max(chosen_regs, best_c[6])
+                        chosen_sram = max(chosen_sram, best_c[7])
+                        worksteal |= best_c[3] > G and max(dom_counts) > 1
                         chosen_tiles.append((op.op_id, best_c[0], best_c[1], best_c[2]))
-                    if feasible_g and chosen_sram > 0:
-                        sram_occ = max(1, int(cu.sram_bytes) // chosen_sram)
-                        if G > eff_cus * sram_occ:
-                            feasible_g = False
                     if not feasible_g:
                         continue
 
@@ -4536,6 +4546,12 @@ def solve_persistent_kernel_plan(
                             cand_modes.append((KernelExecutionMode.MULTI_DISPATCH_DOMAIN, True, dom_split, xd_edges, sync_mode, t_bar_common, t_xd_us, alpha_md, False))
 
                     for exec_mode, dom_part, dom_split, xd_edges, sync_mode, t_bar_us, t_xd_us, eff_alpha, req_probe in cand_modes:
+                        footprint = persistent_sram(chosen_sram, G, nsg, worksteal, req_probe)
+                        resident = cu.resident_tgs(nsg, chosen_regs, footprint)
+                        if G > eff_cus * resident or any(
+                            count > die.cus_per_die * resident for count, die in zip(dom_counts, node.dies)
+                        ):
+                            continue
                         total_us = eff_alpha + eff_t_io + t_bar_us + t_xd_us + comp_us
                         if total_us < best_cost:
                             best_cost = total_us
@@ -4545,7 +4561,7 @@ def solve_persistent_kernel_plan(
                                 threads_per_tg=threads,
                                 op_tile_shapes=tuple(chosen_tiles),
                                 est_total_us=total_us, synchronization_us=t_bar_us + eff_alpha,
-                                max_coresident_tgs=max_g_nsg,
+                                max_coresident_tgs=eff_cus * resident,
                                 active_domains=active_doms,
                                 domain_tg_counts=dom_counts,
                                 domain_partitioned=dom_part,
@@ -5088,6 +5104,7 @@ def compile_to_solved_tile_graph(
     ir_graph: MeshIRGraph, node: NodeArch, *,
     candidate_states: Sequence[PhysicalEdgeRepr] | None = None, input_names: Sequence[str] | None = None,
     output_names: Sequence[str] | None = None, memory_budget_bytes: int | None = None,
+    max_weight_bpe: float | None = None,
     state_pairs: Sequence[tuple[str, str]] = (), persistent_ports: Sequence[PersistentStatePort] = (),
     pinned_edge_states: Mapping[str, PhysicalEdgeRepr] | None = None, extensive_digest: str | None = None,
     timing_duals_summary: Mapping[str, Mapping[str, Any]] | None = None, cluster: ClusterGraph | None = None,
@@ -5115,7 +5132,7 @@ def compile_to_solved_tile_graph(
     if unresolved:
         raise NotImplementedError("Missing physical lowering for captured expressions " + ", ".join(unresolved))
     options: dict[str, Any] = dict(candidate_states=candidate_states, input_names=input_names, output_names=output_names,
-                   memory_budget_bytes=memory_budget_bytes, state_pairs=state_pairs, persistent_ports=persistent_ports,
+                   memory_budget_bytes=memory_budget_bytes, max_weight_bpe=max_weight_bpe, state_pairs=state_pairs, persistent_ports=persistent_ports,
                    pinned_edge_states=pinned_edge_states, extensive_digest=extensive_digest, timing_duals_summary=timing_duals_summary,
                    cluster=cluster, dma_caps=dma_caps, fabric=fabric, transport_profile=transport_profile, error_budget=error_budget,
                    edge_codec_constraints=edge_codec_constraints, world_size=world_size, rank=rank, participants=participants)
@@ -5177,6 +5194,7 @@ def _plan_physical_graph(
     ir_graph: MeshIRGraph, node: NodeArch, *,
     candidate_states: Sequence[PhysicalEdgeRepr] | None = None, input_names: Sequence[str] | None = None,
     output_names: Sequence[str] | None = None, memory_budget_bytes: int | None = None,
+    max_weight_bpe: float | None = None,
     state_pairs: Sequence[tuple[str, str]] = (), persistent_ports: Sequence[PersistentStatePort] = (),
     pinned_edge_states: Mapping[str, PhysicalEdgeRepr] | None = None, extensive_digest: str | None = None,
     timing_duals_summary: Mapping[str, Mapping[str, Any]] | None = None, cluster: ClusterGraph | None = None,
@@ -5209,7 +5227,8 @@ def _plan_physical_graph(
     retained_edges = set(input_names or ()) | set(output_names or ()) | set(eff_pinned or ())
     retained_edges.update(e for pair in state_pairs for e in pair)
     retained_edges.update(e for port in persistent_ports for e in (port.in_edge, port.out_edge))
-    dp_plan = solve_graph_lowering_plan(mg, node, candidate_states=candidate_states, output_names=output_names, retained_edge_names=tuple(retained_edges), pinned_edge_states=eff_pinned, cluster=eff_cluster, dma_caps=eff_dma_caps, fabric=eff_fabric, transport_profile=transport_profile, error_budget=error_budget, edge_codec_constraints=eff_edge_constraints)
+    dp_plan = solve_graph_lowering_plan(mg, node, candidate_states=candidate_states, output_names=output_names, retained_edge_names=tuple(retained_edges), pinned_edge_states=eff_pinned, cluster=eff_cluster, dma_caps=eff_dma_caps, fabric=eff_fabric, transport_profile=transport_profile, error_budget=error_budget, edge_codec_constraints=eff_edge_constraints,
+                                        memory_budget_bytes=memory_budget_bytes, max_weight_bpe=max_weight_bpe)
     return dp_plan, partial(
         _lower_physical_graph, mg, node, dp_plan, orig_source_graph, egraph_rep, parent_ledger,
         stripped_sentinels, factored_lr_map, input_names, output_names, eff_pinned, eff_weight_codecs,

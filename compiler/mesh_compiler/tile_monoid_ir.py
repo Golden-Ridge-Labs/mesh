@@ -425,6 +425,7 @@ class ParetoTilePlan:
     sync_contract: InterDieSyncContract = InterDieSyncContract()
     use_tg_cache: bool = False; vec_pub: bool = False; full_dv_resident: bool = True
     skip_mask_block: int = 0; codebook_space_s: int = 0; codebook_group_dim: int = 1
+    mma_layout: tuple[int, int, int] = (0, 0, 0)
 
     def workspace_demands(
         self, op_step: int, op_id: str, *, batch: int = 1, m: int = 0, n: int = 0,
@@ -1113,9 +1114,9 @@ def pass_elaborate_uniformity_and_lifetimes(prog: TileMonoidProgram, node: NodeA
 # 5. Reflective Multi-ISA Pareto Tile Plan Selector
 
 
-from .codec_algebra import CodecExpr, INT8_SCALE_LAYOUTS, RadixSpec as MixedRadixSpec
+from .codec_algebra import CodecExpr, RadixSpec as MixedRadixSpec
 from .codec_micro_ir import (
-    CodecPage, CodecTransducerSpec, TransducerProduct, TransducerStratum, describe_transducer_footprint,
+    CodecPage, CodecTransducerSpec, TransducerProduct, describe_transducer_footprint,
     lift_domain_to_codec_expr, lower_codec_to_transducer, sm120_stratum_mma,
 )
 
@@ -1263,11 +1264,6 @@ def _resolve_default_exec_codomain(prog: TileMonoidProgram, node: NodeArch, sops
     op = best[1] if best is not None else (_stratum_pair_hw_operand(prog.inputs[0].primary_atom, prog.inputs[1].primary_atom) if (len(prog.inputs) >= 2 and node.supports_mma(_stratum_pair_hw_operand(prog.inputs[0].primary_atom, prog.inputs[1].primary_atom))) else None)
     return (ExecCodomain.BF16 if node.supports_mma(HwOperand.BF16) else ExecCodomain.F32) if op is None else (ExecCodomain.BF16 if op is HwOperand.F16 else ExecCodomain(op.value))
 
-def _solve_sm120_warp_grid(bm: int, bn: int, num_subgroups: int) -> tuple[int, int] | None:
-    if (nsg := int(num_subgroups)) <= 0: return None
-    cands = sorted((abs((bm // wm) - (bn // (nsg // wm))), -wm, wm) for wm in range(1, nsg + 1) if (nsg % wm) == 0 and (bm % (16 * wm)) == 0 and (bn % (8 * (nsg // wm))) == 0)
-    return (cands[0][2], nsg // cands[0][2]) if cands else None
-
 def _pow2_range(lo: int, hi: int) -> tuple[int, ...]:
     vals: list[int] = []
     v = max(1, int(lo))
@@ -1335,11 +1331,20 @@ def is_megakernel_eligible(
     return True
 
 
+def _nax_frame_words(prog, node, transducer):
+    from .nax_activation import activation_streams
+    buffers = len(activation_streams(transducer, prog.m)) + transducer.num_input_streams + len(prog.outputs)
+    # Device arguments, tid, uint2 group and the cooperative thread count.
+    abi_bytes = buffers * air_capability_for_node(node).pointer_bytes + 4 * (1 + 2 + 1)
+    return math.ceil(abi_bytes / node.primary_cu.reg_word_bytes)
+
+
 def _evaluate_candidate_plan(
     prog: TileMonoidProgram, node: NodeArch, bm: int, bn: int, bk: int, stages: int, num_subgroups: int, q_in_regs: bool, *,
     split_override: int | None = None, exec_mode: ExecutionMode = ExecutionMode.MMA, lowering_isa: LoweringISA,
     transducer: CodecTransducerSpec | None = None, exec_codomain_override: ExecCodomain | None = None,
     use_tg_cache: bool = False, extra_regs: int = 0, max_occ_per_cu: int | None = None,
+    stage_budget: int | None = None, nax_frame: int | None = None,
 ) -> ParetoTilePlan | None:
     cu = node.primary_cu
     mon, cnodes = prog.monoid, prog.contracts
@@ -1386,8 +1391,9 @@ def _evaluate_candidate_plan(
         if ref is None or bm < ref.tile_m or bn < ref.tile_n: return None
         if cu.explicit_smem_staging and (not is_2c) and (bk < ref.tile_k or (bk % ref.tile_k) != 0): return None
     warp_grid: tuple[int, int] = (0, 0)
-    if cu.explicit_smem_staging and is_mma_exec and not is_offload:
-        if (wg_sm := _solve_sm120_warp_grid(bm, bn, num_subgroups)) is None:
+    if cu.explicit_smem_staging and ref is not None:
+        from .scheduled_tile_ir import sm120_warp_grid
+        if (wg_sm := sm120_warp_grid(bm, bn, num_subgroups, ref.tile_m, ref.tile_n)) is None:
             if lowering_isa is LoweringISA.SM120_TC and not is_2c: return None
             warp_grid = (num_subgroups, 1)
         else: warp_grid = wg_sm
@@ -1424,20 +1430,16 @@ def _evaluate_candidate_plan(
         swz_row = 64
     elif is_offload: sram_b, est_regs, swz_row = 0, 0, 64
     elif per_stratum:
-        from .air_stratum_gemm import residual_product_basis, stratum_accumulator_layout, stratum_scale_workspace
-        _, exchanges = stratum_accumulator_layout(transducer)
-        _, words = stratum_scale_workspace(transducer, exchanges, bm, bn, None)
-        sram_b = 4 * words
+        from .scheduled_tile_ir import schedule_stratum_contraction
+        schedule = schedule_stratum_contraction(
+            transducer, node=node, m=prog.m, n=prog.n, bm=bm, bn=bn,
+            sram_bytes=stage_budget or cu.usable_sram_bytes, mma_k=bk)
+        sram_b = (schedule.sram_bytes if stage_budget is not None else
+                  max((p.stage.minimum_bytes for p in schedule.products), default=0))
         products = _nax_products_work(transducer, node, prog.m, prog.n, math.ceil(prog.m / bm),
                                       math.ceil(prog.n / bn))
-        product_regs = max((
-            work.passes * math.ceil(bm * bn / (threads * work.row_pack * work.col_pack))
-            for work, product in zip(products, transducer.products)
-            if work.exchange or work.operand != HwOperand.BF16 or transducer.strata[product.w_stratum].gain_stream
-        ), default=0)
-        if residual_product_basis(transducer):
-            product_regs = len(products) * math.ceil(bm * bn / threads)
-        est_regs = abi_frame_regs + carrier_regs + math.ceil(bm * bn / threads) + product_regs + transducer.peak_live_vregs
+        frame = nax_frame if nax_frame is not None else _nax_frame_words(prog, node, transducer)
+        est_regs = frame + schedule.accumulator_words(threads) + transducer.peak_live_vregs
         swz_row = bm * 4
     else:
         if transducer is None:
@@ -1455,20 +1457,20 @@ def _evaluate_candidate_plan(
         smem_elem_b = 0.5 if exec_cd == ExecCodomain.FP4 else (1.0 if exec_cd in (ExecCodomain.FP8, ExecCodomain.I8) else (4.0 if exec_cd == ExecCodomain.F32 else 2.0))
         swz_row = max(32, fp_contract.codebook_space_s * 4) if exec_mode == ExecutionMode.CODEBOOK_SPACE else max(32, int(round(bk * smem_elem_b)))
         if cu.explicit_smem_staging and exec_mode == ExecutionMode.MMA and exec_cd == ExecCodomain.FP8 and prog.inputs and prog.inputs[0].primary_atom is TensorAtom.BF16:
-            est_regs += 32
+            est_regs += math.ceil(ref.tile_k * 4 / cu.reg_word_bytes)
     est_regs += int(extra_regs)
-    if sram_b > cu.usable_sram_bytes or est_regs > cu.max_regs_per_thread: return None
-    rg = max(1, cu.reg_alloc_granularity)
-    active_tgs = max(1, min(cu.max_resident_tgs_per_cu, cu.usable_sram_bytes // max(1, sram_b), cu.reg_file_words // max(1, threads * math.ceil(est_regs / rg) * rg), cu.max_warps_per_cu // max(1, num_subgroups)))
+    active_tgs = cu.resident_tgs(num_subgroups, est_regs, sram_b)
     if max_occ_per_cu is not None:
-        active_tgs = max(1, min(active_tgs, int(max_occ_per_cu)))
-    if per_stratum:
+        active_tgs = min(active_tgs, max_occ_per_cu)
+    if active_tgs == 0:
+        return None
+    if per_stratum and stage_budget is None:
         # Grow scale batches within the SRAM share left by register, warp,
         # and minimum-workspace residency for this tile.
-        batches, words = stratum_scale_workspace(transducer, exchanges, bm, bn, cu.usable_sram_bytes // active_tgs)
-        sram_b = 4 * words
-        products = _nax_products_work(transducer, node, prog.m, prog.n, math.ceil(prog.m / bm),
-                                      math.ceil(prog.n / bn), batches)
+        schedule = schedule_stratum_contraction(
+            transducer, node=node, m=prog.m, n=prog.n, bm=bm, bn=bn,
+            sram_bytes=cu.usable_sram_bytes // active_tgs, mma_k=bk)
+        sram_b = schedule.sram_bytes
     sp = int(split_override) if split_override is not None else _solve_monoid_split_factor(prog, node, bm, bn, bk)
     alu_tf = max(0.1, node.alu_f32_tflops)
     sfu_tf = max(0.1, sum(d.cus_per_die * d.cu.sfu_ops_per_cycle * d.clock_ghz * 1e-3 for d in node.dies))
@@ -1569,32 +1571,39 @@ def _evaluate_candidate_plan(
             stall_cyc_kt = max(0.0, dram_lat_cyc - float(eff_preload) * kt_mma_cyc) / max(1.0, active_tgs_eff)
             t_sync_us = (float(n_kt * oz_sync_passes) * (ctas_per_cu * bar_cyc_kt / max(1.0, active_tgs_eff) + cu_waves * stall_cyc_kt)) / (max(0.5, float(cu.clock_ghz)) * 1e3)
         if per_stratum:
-            aw, bw = _nax_storage(transducer, products)
+            aw = sum(p.activation_bytes for p in schedule.products)
+            bw = schedule.dram_bytes() - aw
             bb_eff, ab_eff = bw / (prog.n * prog.k), aw / (prog.m * prog.k)
             ew, ea = l2p(bw, aw)
             ab_tot = prog.batch * (aw * ea + bw * ew)
             l2_tot = prog.batch * sum(p.activation_bytes * tn_c + p.weight_bytes * tm_c for p in products)
             t_mma = 0.0
-            for work in products:
+            for work, scheduled in zip(products, schedule.products):
                 mm = cu.mma_for(work.operand)
                 m_atoms = math.ceil(bm / (work.row_pack * mm.tile_m))
                 n_atoms = math.ceil(bn / (work.col_pack * mm.tile_n))
                 tile_issues = m_atoms * n_atoms
-                flops = 2 * total_tgs * tile_issues * mm.tile_m * mm.tile_n * work.physical_k * work.passes
+                flops = 2 * prog.batch * scheduled.physical_mma_macs()
                 issue_cyc = 2 * mm.tile_m * mm.tile_n * mm.tile_k / mm.ops_per_cycle
                 req_warps = max(cu.warp_schedulers, (cu.mma_latency_cycles + cu.sram_latency_cycles) / issue_cyc)
                 mma_occ = min(1.0, active_tgs_eff * min(num_subgroups, tile_issues) / req_warps)
                 t_mma += flops / (node.mma_tflops(work.operand) * mma_occ * wave_eff * 1e6)
-            alu_ops_us = sum(w.int_ops for w in products) / node.alu_int_tops
+            alu_ops_us = (sum(w.int_ops for w in products) + schedule.unpack_ops()) / node.alu_int_tops
             alu_ops_us += sum(w.float_ops for w in products) / alu_tf
             t_alu = prog.batch * alu_ops_us / (occ_eff * wave_eff * 1e6)
-            barriers = sum(w.barriers for w in products)
+            barriers = schedule.barrier_count()
             t_sync_us = cu_waves * barriers * cu.barrier_latency_cycles / (cu.clock_ghz * 1e3)
-            scratch_bytes = sum(w.scratch_bytes for w in products)
-            t_smem_us = prog.batch * scratch_bytes / (_nax_sram_bytes_per_us(node) * chip_bw_frac * occ_eff)
+            scratch_bytes = sum(w.scratch_bytes for w in products) + schedule.unpack_sram_bytes()
+            sram_bw = _nax_sram_bytes_per_us(node) * chip_bw_frac * occ_eff
+            t_smem_us = prog.batch * scratch_bytes / sram_bw
             can_overlap = all(cu.mma_for(w.operand).concurrent_with_alu for w in products) and not any(
-                st.weight_bits < 8 for st in transducer.strata)
-            t_comp = (max(t_mma, t_alu) if can_overlap else t_mma + t_alu) + t_sync_us
+                p.stage.stages_unpack for p in schedule.products)
+            # A scale fold depends on the completed dot and precedes reuse of
+            # its tensor. Charge that portion outside concurrent MMA issue.
+            fold_us = prog.batch * schedule.fold_ops() / (alu_tf * occ_eff * wave_eff * 1e6)
+            fold_io_us = prog.batch * schedule.fold_sram_bytes() / sram_bw
+            issue_us = max(t_mma, t_alu) if can_overlap else t_mma + t_alu
+            t_comp = max(issue_us + fold_us, t_mma + fold_io_us) + t_sync_us
         elif is_offload:
             if transducer is None:
                 return None
@@ -1634,11 +1643,13 @@ def _evaluate_candidate_plan(
                 return None
             ms_q = cu.mma_for(chw)
             online_q_a = bool(exec_mode == ExecutionMode.MMA and ms_q is not None and ms_q.supports_online_input_quant and prog.inputs and prog.inputs[0].primary_atom is TensorAtom.BF16)
-            oz_slices = int(round(1.0 / max(1e-6, float(transducer.macs_per_hw_op)))) if (transducer.ozaki_spec is not None and exec_cd == ExecCodomain.I8) else 0
+            from .scheduled_tile_ir import schedule_stratum_contraction, sm120_product_passes
+            activation_f32 = bool(prog.inputs and prog.inputs[0].primary_atom == TensorAtom.FP32)
+            oz_slices = transducer.ozaki_spec.total_slices if transducer.ozaki_spec and exec_cd == ExecCodomain.I8 else 0
             k_passes = max(1.0, float(sum(int(s.k_len) for s in transducer.strata)) / float(max(1, prog.k)))
             wide_products = 1
-            if lowering_isa == LoweringISA.SM120_TC and len(transducer.strata) == 1 and exec_cd == ExecCodomain.BF16:
-                wide_products = (2 if prog.inputs[0].primary_atom == TensorAtom.FP32 else 1) * (2 if transducer.is_direct_f32 else 1)
+            if lowering_isa == LoweringISA.SM120_TC and not transducer.ozaki_spec:
+                wide_products = sm120_product_passes(transducer, activation_f32)
                 k_passes *= wide_products
                 t_sync_us *= wide_products
             eff_ab = float(oz_slices) if oz_slices > 0 else (in0_bpe if online_q_a else (ab_eff / float(rp)))
@@ -1652,7 +1663,15 @@ def _evaluate_candidate_plan(
             raw_tf = node.mma_tflops(chw)
             k_hi_c = fp_contract.k_hi
             k_lo_c = max(0, prog.k - k_hi_c)
-            if k_hi_c > 0:
+            if lowering_isa == LoweringISA.SM120_TC:
+                schedule = schedule_stratum_contraction(
+                    transducer, m=prog.m, n=prog.n, bm=bm, bn=bn, bk=bk, split_k=sp,
+                    node=node, is_sm120=True, codomain=exec_cd, mma_k=ms_q.tile_k, sram_bytes=sram_b, stages=stages,
+                    activation_f32=activation_f32, lut_bytes=lut_b)
+                t_mma = sum(2 * prog.batch * p.physical_mma_macs() /
+                            (node.mma_tflops(p.operand) * occ_eff * wave_eff * 1e6)
+                            for p in schedule.products)
+            elif k_hi_c > 0:
                 bulk_scale = max(1e-6, float(transducer.bulk_macs_per_hw_op)) / max(1e-6, float(transducer.bulk_active_fraction))
                 hi_tf = node.mma_tflops(HwOperand.BF16) or alu_tf
                 t_mma = ((2.0 * prog.batch * m_eff * n_eff * k_hi_c) / (max(0.1, hi_tf) * occ_eff * wave_eff * 1e6)) + ((2.0 * prog.batch * m_eff * n_eff * k_lo_c) / (max(0.1, raw_tf * bulk_scale) * occ_eff * wave_eff * 1e6))
@@ -1660,7 +1679,6 @@ def _evaluate_candidate_plan(
                 compute_scale = max(1e-6, float(transducer.macs_per_hw_op)) / max(1e-6, float(transducer.active_fraction))
                 t_mma = (2.0 * prog.batch * m_eff * n_eff * prog.k) / (max(0.1, raw_tf * compute_scale) * occ_eff * wave_eff * 1e6)
             if wide_products > 1:
-                t_mma *= wide_products
                 l2_tot += prog.batch * wb_c * tm_c * (wide_products - 1)
             t_dec = (prog.batch * tm_c * n_eff * k_lo_c * (2.0 * c_dec_ops)) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
             t_online_q = 0.0
@@ -1749,7 +1767,7 @@ def _evaluate_candidate_plan(
     cb_s_out = fp_contract.codebook_space_s if (fp_contract is not None and exec_mode == ExecutionMode.CODEBOOK_SPACE) else 0
     cb_g_out = fp_contract.codebook_group_dim if (fp_contract is not None and exec_mode == ExecutionMode.CODEBOOK_SPACE) else 1
     tag = f"{lowering_isa.value}_{exec_cd}_{bm}x{bn}x{bk}_s{stages}_sg{num_subgroups}_sk{sp}{'_qreg' if q_in_regs else ''}{'_tgc' if use_tg_cache else ''}{f'_cb{cb_s_out}g{cb_g_out}' if cb_s_out > 0 else ''}{f'_sm{skip_blk_out}' if skip_blk_out > 0 else ''}"
-    return ParetoTilePlan(tag, bm, bn, bk, stages, num_subgroups, sp, q_in_regs, bits, base, shift, sram_b, est_regs, active_tgs, total_tgs, round(ai, 2), round(l_us + max(t_comp, t_mem, t_dep_us) + t_l2_ov + t_tg_setup_us + t_comb + sync_c.t_inter_die_us, 3), _cu_supports_hw_oob_zero(cu), deg, exec_mode, lowering_isa, exec_cd, lut_b, warp_grid, vector_lanes, use_vec_4sg, sync_c, use_tg_cache, vec_pub, full_dv_resident, skip_blk_out, cb_s_out, cb_g_out)
+    return ParetoTilePlan(tag, bm, bn, bk, stages, num_subgroups, sp, q_in_regs, bits, base, shift, sram_b, est_regs, active_tgs, total_tgs, round(ai, 2), round(l_us + max(t_comp, t_mem, t_dep_us) + t_l2_ov + t_tg_setup_us + t_comb + sync_c.t_inter_die_us, 3), _cu_supports_hw_oob_zero(cu), deg, exec_mode, lowering_isa, exec_cd, lut_b, warp_grid, vector_lanes, use_vec_4sg, sync_c, use_tg_cache, vec_pub, full_dv_resident, skip_blk_out, cb_s_out, cb_g_out, (ref.tile_m, ref.tile_n, cu.warp_size) if ref else (0, 0, 0))
 
 _AddPlanFn = Callable[..., None]
 
@@ -1815,20 +1833,6 @@ def _isa_offload_ok(prog: TileMonoidProgram, tspec: CodecTransducerSpec | None, 
     )
 
 
-def _nax_scale_planes(st: TransducerStratum) -> int:
-    if st.stratum_kind in (StratumKind.BF16, StratumKind.FP16) and not st.scale_fmt:
-        return 0
-    if st.ozaki_spec and st.ozaki_spec.unsigned_intra_block:
-        return 3
-    if st.radix_spec and st.radix_spec.unsigned_intra_block:
-        return 2
-    return 1
-
-
-def _nax_scale_bytes(st: TransducerStratum, coarse: bool) -> int:
-    return 2 if not coarse and st.scale_fmt and INT8_SCALE_LAYOUTS[st.scale_fmt][1] is ExecCodomain.F16 else 4
-
-
 @dataclass(frozen=True)
 class _NaxProductWork:
     operand: HwOperand
@@ -1838,7 +1842,6 @@ class _NaxProductWork:
     physical_k: int
     passes: int
     windows: int
-    barriers: int
     int_ops: int
     float_ops: int
     scratch_bytes: int
@@ -1848,12 +1851,12 @@ class _NaxProductWork:
 
 @air_cache(4096, 1)
 def _nax_products_work(ts: CodecTransducerSpec, node: NodeArch, m: int, n: int,
-                       m_tiles: int = 1, n_tiles: int = 1, batches: tuple[int, ...] = ()) -> tuple[_NaxProductWork, ...]:
-    from .air_stratum_gemm import residual_product_basis, stratum_accumulator_layout
+                       m_tiles: int = 1, n_tiles: int = 1) -> tuple[_NaxProductWork, ...]:
+    from .scheduled_tile_ir import residual_product_basis, stratum_accumulator_layout
 
     _, exchanges = stratum_accumulator_layout(ts)
-    results = tuple(_nax_product_work(ts, p, node, m, n, exchange, m_tiles, n_tiles, batch)
-                 for p, exchange, batch in zip(ts.products, exchanges, batches or (1,) * len(ts.products)))
+    results = tuple(_nax_product_work(ts, p, node, m, n, exchange, m_tiles, n_tiles, 1)
+                    for p, exchange in zip(ts.products, exchanges))
     if residual_product_basis(ts):
         # Both base operand scales are reused in the three-product fold.
         # The four unique scale streams have identical row/block geometry.
@@ -1861,16 +1864,9 @@ def _nax_products_work(ts: CodecTransducerSpec, node: NodeArch, m: int, n: int,
         st = ts.strata[ts.products[0].a_stratum]
         blocks = math.ceil(st.k_len / (st.scale_block_k or st.k_len))
         cells = base.windows * m * n
-        unpack = ts.strata[ts.products[1].w_stratum].residual_bits < 8
-        groups = math.ceil(blocks / (batches[0] if batches else 1))
-        results = (replace(base, barriers=groups + (base.windows if unpack else groups - 1)),
-                   replace(right, barriers=right.windows if unpack else 0, scratch_bytes=right.scratch_bytes - 4 * (blocks * m * n_tiles + cells)),
-                   replace(left, barriers=0, scratch_bytes=left.scratch_bytes - 4 * (blocks * n * m_tiles + cells)))
-    elif results and not results[-1].exchange:
-        last = ts.products[-1]
-        a, w = ts.strata[last.a_stratum], ts.strata[last.w_stratum]
-        if results[-1].barriers and _nax_scale_planes(a) and min(a.residual_bits, w.weight_bits) >= 8:
-            results = (*results[:-1], replace(results[-1], barriers=results[-1].barriers - 1))
+        results = (base,
+                   replace(right, scratch_bytes=right.scratch_bytes - 4 * (blocks * m * n_tiles + cells)),
+                   replace(left, scratch_bytes=left.scratch_bytes - 4 * (blocks * n * m_tiles + cells)))
     return results
 
 
@@ -1879,22 +1875,21 @@ def _nax_product_work(
     ts: CodecTransducerSpec, product: TransducerProduct, node: NodeArch, m: int, n: int, exchange: bool,
     m_tiles: int, n_tiles: int, batch: int, length: int | None = None,
 ) -> _NaxProductWork:
-    from .air_stratum_gemm import residual_product_basis
+    from .scheduled_tile_ir import residual_product_basis, scale_planes, weight_scale_bytes
     a, w = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
     operand = {StratumKind.BF16: HwOperand.BF16, StratumKind.FP16: HwOperand.F16}.get(a.stratum_kind, HwOperand.I8)
     k = a.k_len if length is None else length
     work = _product_cost(operand, node.primary_cu.mma_for(operand).tile_k, k,
                          a.scale_block_k or w.scale_block_k or k, product.radix_spec,
                          a.ozaki_spec.moduli if a.ozaki_spec else (), bool(a.ozaki_spec),
-                         bool(w.gain_stream), 1 if product.a_stratum != product.w_stratum else _nax_scale_planes(a),
-                         _nax_scale_bytes(w, product.w_coarse), m, n, exchange, m_tiles, n_tiles, batch,
-                         a.residual_bits, w.weight_bits, w.residual_of is not None,
+                         bool(w.gain_stream), scale_planes(a, product.a_stratum != product.w_stratum),
+                         weight_scale_bytes(w, product.w_coarse), m, n, exchange, m_tiles, n_tiles,
+                         a.residual_bits, w.weight_bits,
                          a.single_scale(k) and w.single_scale(k) and not residual_product_basis(ts),
                          2 if a.activation_scale_type(ts) is ExecCodomain.F16 else 4)
     from .codec_algebra import StreamLutCode
     if isinstance(w.codec, StreamLutCode):
-        work = replace(work, weight_bytes=work.weight_bytes + w.codec.lut_entries,
-                       int_ops=work.int_ops + n*k*m_tiles)
+        work = replace(work, weight_bytes=work.weight_bytes + w.codec.lut_entries)
     if w.sparse_count:
         cells = m*n*work.windows
         work = replace(work, weight_bytes=work.weight_bytes + n*work.windows*w.sparse_count*5,
@@ -1905,21 +1900,14 @@ def _nax_product_work(
 
 @lru_cache(maxsize=8192)
 def _product_cost(operand, tile_k, k, block_k, radix, moduli, ozaki, gain, planes, scale_bytes,
-                  m, n, exchange, m_tiles, n_tiles, batch, a_bits, w_bits, residual_weight, direct, a_scale_bytes) -> _NaxProductWork:
-    from .air_stratum_gemm import reconstruction_op_counts, stratum_radix_window
+                  m, n, exchange, m_tiles, n_tiles, a_bits, w_bits, direct, a_scale_bytes) -> _NaxProductWork:
+    from .air_stratum_gemm import reconstruction_op_counts
+    from .scheduled_tile_ir import segment_counts, stratum_radix_window
 
     rp, cp = (radix.row_pack, radix.col_pack) if radix else (1, 1)
     step = min(block_k, stratum_radix_window(radix)) if radix else block_k
-    full_blocks, tail_block = divmod(k, block_k)
-    steps_per_block, last_step = divmod(block_k, step)
-    tail_steps, tail_step = divmod(tail_block, step)
-    full_steps = full_blocks * steps_per_block + tail_steps
-    windows = full_steps + full_blocks * bool(last_step) + bool(tail_step)
-    physical_k = tile_k * (
-        full_steps * math.ceil(step / tile_k)
-        + full_blocks * math.ceil(last_step / tile_k)
-        + math.ceil(tail_step / tile_k)
-    )
+    windows, _, issues = segment_counts(k, block_k, step, block_k, tile_k)
+    physical_k = tile_k * issues
     passes = len(moduli) if moduli else 1
     data_bytes = 2 if operand in (HwOperand.BF16, HwOperand.F16) else 1
     a_bytes = math.ceil(m / rp) * math.ceil(k*a_bits/8) * passes * data_bytes
@@ -1928,40 +1916,20 @@ def _product_cost(operand, tile_k, k, block_k, radix, moduli, ozaki, gain, plane
         cells = m * n * windows
         fold_ops = cells * (bool(gain) + bool(exchange or gain))
         return _NaxProductWork(operand, exchange, rp, cp, physical_k, passes, windows,
-                               2 * windows * exchange, 0, fold_ops, 8 * cells * exchange, a_bytes, w_bytes)
+                               0, fold_ops, 8 * cells * exchange, a_bytes, w_bytes)
 
-    scale_values = (full_blocks + bool(tail_block)) * planes
+    scale_values = math.ceil(k / block_k) * planes
     a_bytes += m * scale_values * a_scale_bytes
     w_bytes += n * scale_values * scale_bytes
     int_fold, float_fold = reconstruction_op_counts(radix, moduli)
     packed_cells = math.ceil(m / rp) * math.ceil(n / cp) * windows
     cells = m * n * windows
     float_ops = packed_cells * float_fold + cells * (2 * planes + 1 + (not ozaki and operand == HwOperand.I8) + bool(gain))
-    groups = math.ceil((full_blocks + bool(tail_block)) / batch)
-    barriers = groups + (2 * windows if exchange else groups)
     scratch_bytes = 4 * (scale_values * (m * n_tiles + n * m_tiles) + (2 * planes + 2 * exchange) * cells)
     if direct:
-        barriers = 2 * int(exchange)
         scratch_bytes = 8 * cells * exchange
-    unpack_ops = 0
-    for bits, rows, residual in ((a_bits, m*n_tiles, True), (w_bits, n*m_tiles, residual_weight)):
-        if bits < 8:
-            # compiler/mesh_compiler/air_stratum_gemm.py#expand
-            address_ops = 2 + 2 + 3
-            shift_ops = 3 + 2 + 2*(bits == 2 and residual)
-            unpack_ops += rows*k*(address_ops + shift_ops)
-            scratch_bytes += rows*k*2
-            barriers += windows
-    return _NaxProductWork(operand, exchange, rp, cp, physical_k, passes, windows, barriers,
-                           packed_cells * int_fold + unpack_ops, float_ops, scratch_bytes, a_bytes, w_bytes)
-
-
-def _nax_storage(
-    ts: CodecTransducerSpec, products: Sequence[_NaxProductWork],
-) -> tuple[int, int]:
-    a_bytes = {(p.a_stratum, p.a_coarse): w.activation_bytes for p, w in zip(ts.products, products)}
-    w_bytes = {(p.w_stratum, p.w_coarse): w.weight_bytes for p, w in zip(ts.products, products)}
-    return sum(a_bytes.values()), sum(w_bytes.values())
+    return _NaxProductWork(operand, exchange, rp, cp, physical_k, passes, windows,
+                           packed_cells * int_fold, float_ops, scratch_bytes, a_bytes, w_bytes)
 
 
 def _nax_sram_bytes_per_us(node: NodeArch) -> float:
@@ -1979,22 +1947,13 @@ def _nax_matrix_geometry(
     bms = tuple(m for m in dims if all(m % p == 0 and m // p in dims for p in a_packs))
     bns = tuple(n for n in dims if all(n % p == 0 and n // p in dims for p in w_packs))
     cu = node.primary_cu
-    groups = tuple(sg for sg in cap.nax_simdgroups if sg * cu.warp_size <= cu.max_threads_per_tg)
+    groups = tuple(sg for sg in cap.general_simdgroups if sg * cu.warp_size <= cu.max_threads_per_tg)
     return bms, bns, groups
 
 
 def scheduled_nax_macs(codec, node, prog, plan):
-    """Count issued products with the selected CTA shape and native instruction padding."""
-    ts = lower_codec_to_transducer(codec, prog.k, node)
-    bm, bn = plan.bm, plan.bn
-    groups = prog.batch * math.ceil(prog.m / bm) * math.ceil(prog.n / bn)
-    total = 0
-    for work in _nax_products_work(ts, node, prog.m, prog.n):
-        mm = node.primary_cu.mma_for(work.operand)
-        rows = math.ceil(bm / (work.row_pack * mm.tile_m)) * mm.tile_m
-        cols = math.ceil(bn / (work.col_pack * mm.tile_n)) * mm.tile_n
-        total += rows * cols * work.physical_k * work.passes
-    return groups * total
+    from .scheduled_tile_ir import physical_mma_macs
+    return physical_mma_macs(codec, node, prog, plan)
 
 
 def _nax_mac_counts(ts, node, m, n, products):
@@ -2040,28 +1999,29 @@ def nax_codec_roofline_us(
         encoded_bytes = m * k * source_bytes_per_elem + n * k * ts.bpe_bytes + out_bytes
         return launch + max(min(map(mma_decode_us, modes)), encoded_bytes / dram_bytes_per_us)
 
-    from .air_stratum_gemm import stratum_accumulator_layout, stratum_scale_workspace
+    from .scheduled_tile_ir import schedule_stratum_contraction
 
     bms, bns, _ = _nax_matrix_geometry(ts, node)
-    _, exchanges = stratum_accumulator_layout(ts)
     mt, nt = math.ceil(m/max(bms)), math.ceil(n/max(bns))
     parallel = min(node.total_cus, math.ceil(m/min(bms))*math.ceil(n/min(bns)))
-    batches, _ = stratum_scale_workspace(ts, exchanges, min(bms), min(bns), cu.usable_sram_bytes)
-    products = _nax_products_work(ts, node, m, n, mt, nt, batches)
-    aw, ww = _nax_storage(ts, products)
+    schedule = schedule_stratum_contraction(
+        ts, node=node, m=m, n=n, bm=max(bms), bn=max(bns),
+        mma_k=cu.mma_units[0].tile_k, sram_bytes=cu.usable_sram_bytes)
+    products = _nax_products_work(ts, node, m, n, mt, nt)
     mma_us = sum(2 * macs / (node.mma_tflops(operand) * 1e6)
                  for operand, macs in _nax_mac_counts(ts, node, m, n, products))
-    alu_us = sum(w.int_ops for w in products) / (node.alu_int_tops * 1e6)
+    alu_us = (sum(w.int_ops for w in products) + schedule.unpack_ops()) / (node.alu_int_tops * 1e6)
     alu_us += sum(w.float_ops for w in products) / (node.alu_f32_tflops * 1e6)
     overlap = all(cu.mma_for(w.operand).concurrent_with_alu for w in products) and not any(
-        st.weight_bits < 8 for st in ts.strata)
+        p.stage.stages_unpack for p in schedule.products)
     compute = max(mma_us, alu_us) if overlap else mma_us + alu_us
-    sync_us = sum(w.barriers for w in products) * cu.barrier_latency_cycles / (cu.clock_ghz * 1e3)
+    compute += schedule.fold_ops() / (node.alu_f32_tflops * 1e6)
+    sync_us = schedule.barrier_count() * cu.barrier_latency_cycles / (cu.clock_ghz * 1e3)
     l2_bytes = sum(w.activation_bytes*nt + w.weight_bytes*mt for w in products)
     contraction_us = max(compute * node.total_cus / parallel + sync_us,
-                         (aw + ww + out_bytes) / dram_bytes_per_us,
+                         (schedule.dram_bytes() + out_bytes) / dram_bytes_per_us,
                          l2_bytes / (sum(d.l2_bw_gbs for d in node.dies)*1e3),
-                         sum(w.scratch_bytes for w in products) / _nax_sram_bytes_per_us(node))
+                         (sum(w.scratch_bytes for w in products) + schedule.unpack_sram_bytes()) / _nax_sram_bytes_per_us(node))
     needs_seam = ts.needs_stratum_encoder(output_bytes_per_elem == 4) or ts.ozaki_spec is not None or ts.radix_spec is not None
     if not needs_seam or not include_activation_encoding:
         return launch + contraction_us
@@ -2076,7 +2036,7 @@ def nax_activation_seam_cost_us(
 ) -> float:
     from .nax_activation import STREAM_BYTES, activation_encode_work, activation_streams, permutation_streams
 
-    reads, index_reads, scalar_ops = activation_encode_work(ts, rows, node.primary_cu.warp_size)
+    reads, index_reads, scalar_ops = activation_encode_work(ts, rows, node.primary_cu)
     packed_bytes = sum(math.prod(shape) * STREAM_BYTES[dtype]
                        for _, dtype, shape in activation_streams(ts, rows))
     index_bytes = sum(math.prod(shape) * STREAM_BYTES[dtype]
@@ -2133,6 +2093,11 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
             for bn in bns:
                 for nsg in groups:
                     add(bm, bn, bk, 1, nsg, False, 1, ExecutionMode.PER_STRATUM_NAX, LoweringISA.APPLE_NAX, cd=cd)
+        if len(tspec.products) == 1:
+            term = tspec.products[0]
+            if all(tspec.strata[i].single_scale(tspec.strata[i].k_len) for i in (term.a_stratum, term.w_stratum)):
+                for sg, bm, bn in air_capability_for_node(node).direct_tiles:
+                    add(bm, bn, bk, 1, sg, False, 1, ExecutionMode.PER_STRATUM_NAX, LoweringISA.APPLE_NAX, cd=cd)
         return
     if (tspec.is_direct_bf16 or tspec.is_direct_f32) and any(t.primary_atom not in NAX_DIRECT_ATOMS for t in prog.inputs[:2]):
         return
@@ -2146,7 +2111,7 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
         cap = air_capability_for_node(node)
         bm_grid = tuple(m for m in cap.nax_matrix_extents if m <= max_bm)
         bn_grid = tuple(n for n in cap.nax_matrix_extents if n <= max_bn)
-        sg_grid = tuple(sg for sg in cap.nax_simdgroups if sg <= max_sg_hw)
+        sg_grid = tuple(sg for sg in cap.general_simdgroups if sg <= max_sg_hw)
     if (not is_sp_moe) and tspec.codebook_space_s > 0 and tspec.codebook_space_s < prog.n and (exec_codomain is None or exec_codomain is ExecCodomain.BF16):
         for bm in _pow2_range(min_tile, min(32, max_bm)):
             for bn in _pow2_range(64, min(512, max(64, prog.n))):
@@ -2292,6 +2257,8 @@ def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTra
         return
     if not prog.has_contraction or prog.is_interval_scan or tspec is None:
         return
+    from .scheduled_tile_ir import sm120_radix
+    mr_p_sm = sm120_radix(tspec)
     cand_cds = _isa_contract_codomains(prog, node, tspec, exec_codomain)
     if not cand_cds:
         return
@@ -2307,7 +2274,6 @@ def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTra
         cand_cds = (ExecCodomain.BF16,)
     for cd in cand_cds:
         is_oz_sm = (cd == ExecCodomain.I8 and tspec.ozaki_spec is not None)
-        mr_p_sm = tspec.radix_spec if cd in (ExecCodomain.I8, ExecCodomain.FP4) else None
         min_bk = 32 if (tspec.is_direct_bf16 or tspec.is_direct_f32 or mr_p_sm is not None or is_oz_sm) else node.fwht_quantum
         max_bk_sm = 128
         if is_oz_sm and tspec.ozaki_spec is not None:
@@ -2408,10 +2374,23 @@ def _price_tile_candidates(prog, node, max_frontier, engine_id, exec_codomain):
     tspec = lower_codec_to_transducer(ac, int(prog.k), node, skip_fwht=skip_fwht) if ac is not None else None
     req_eng = str(engine_id).strip().lower() if engine_id is not None else None
     cands: list[ParetoTilePlan] = []
+    nax_frame = None
     def add(bm: int, bn: int, bk: int, st: int, nsg: int, qr: bool, sp: int | None, mode: ExecutionMode, isa: LoweringISA, tgc: bool = False, cd: ExecCodomain | None = None) -> None:
         if req_eng is not None and isa_engine_id(isa) != req_eng: return
-        p = _evaluate_candidate_plan(prog, node, bm, bn, bk, st, nsg, qr, split_override=sp, exec_mode=mode, lowering_isa=isa, transducer=tspec, exec_codomain_override=cd, use_tg_cache=tgc)
-        if p is not None: cands.append(p)
+        from .scheduled_tile_ir import staging_budgets
+        nonlocal nax_frame
+        if mode == ExecutionMode.PER_STRATUM_NAX and nax_frame is None:
+            nax_frame = _nax_frame_words(prog, node, tspec)
+        budgets = staging_budgets(tspec, node.primary_cu, nsg) if mode == ExecutionMode.PER_STRATUM_NAX else (None,)
+        seen = set()
+        for budget in budgets:
+            p = _evaluate_candidate_plan(
+                prog, node, bm, bn, bk, st, nsg, qr, split_override=sp, exec_mode=mode,
+                lowering_isa=isa, transducer=tspec, exec_codomain_override=cd, use_tg_cache=tgc,
+                stage_budget=budget, nax_frame=nax_frame)
+            if p is not None and p.sram_bytes not in seen:
+                seen.add(p.sram_bytes)
+                cands.append(p)
     for isa_name in node.supported_isas:
         isa = LoweringISA(isa_name)
         if req_eng is not None and isa_engine_id(isa) != req_eng:

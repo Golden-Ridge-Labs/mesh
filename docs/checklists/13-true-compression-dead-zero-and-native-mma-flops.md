@@ -14,16 +14,16 @@
 
 ## Checklist Items (Committed `[ ]` A Priori)
 
-- [\] **Z1 (Honest Certificate Metrics: Primary `weight_bpe`, Native Peak MMA `flops%` & Dead-Neuron/Outlier Reference Anchors — `gpt-6.3-astra`):**
+- [X] **Z1 (Honest Certificate Metrics: Primary `weight_bpe`, Native Peak MMA `flops%` & Dead-Neuron/Outlier Reference Anchors — `gpt-6.3-astra`):**
   1. In `bin/mesh-pareto-certify.py` and `bin/mesh_pareto_stats.py`: promote true `weight_bpe` (actual compressed weight storage bits per logical weight element, never diluted by uncoded FP32 host inputs) to the primary compression axis; separately report `encoded_act_bpe`, `host_io_bpe`, `output_bpe`, and legacy `graph_bpe`.
   2. Replace `neg_pct_bf16_roof` as the primary utilization axis with **`neg_pct_native_mma_roof`** denominated against each node's actual peak native MMA engine from `etc/node-capabilities.json` (`node.peak_native_mma_tflops()`, e.g., `209.72 TOP/s` `INT8` on M5 Ultra, `24.58 TOP/s` ANE `INT8` on M4 Pro, `839.07 TF/s` `FP4` / `419.53 TOP/s` `INT8` on SM120), alongside `physical_mma_util` (actual executed MMA products vs native engine peak) and retaining legacy BF16-relative reporting only as a secondary diagnostic! Bump `DOMAIN_SPEC_VERSION` cleanly.
   3. Add deterministic non-Gaussian dead-neuron and outlier-weight/activation reference anchors (e.g., `50% dead K + 5% outliers`, `50% dead N rows + outliers`, `50% 1e-5 near-dead bulk + outliers`) to `generate_certified_domain` so dead-neuron and outlier compression are permanently measured and certified.
-- [\] **Z2 (Structural Zero Elimination `ATOM_ZERO`: `0 bpe` & `0 FLOPs` for Dead/Negligible K-Channels and Dead N-Rows — `gpt-6.3-astra`):**
+- [X] **Z2 (Structural Zero Elimination `ATOM_ZERO`: `0 bpe` & `0 FLOPs` for Dead/Negligible K-Channels and Dead N-Rows — `gpt-6.3-astra`):**
   1. Add `ATOM_ZERO` as a first-class measured candidate in `native_nax_codec_pool` and `contraction_strata` (pure K-space error = exact block signal energy; `0.0` weight bpe, `0.0` activation bpe, `0` MMA products, `0` encode cost — permitting approximate zeroing ONLY when its certified contraction error fits inside `ErrorBudget`!).
   2. Fix `codec_micro_ir.py`, `nax_activation.py`, `air_stratum_gemm.py`, `metal_solved_exec.py`, and `codec_optimizer.py` so `ATOM_ZERO` strata emit **0 contraction products**, **0 packed weight bytes**, and **0 activation encode work**, preserving exact K support maps through `BlockSplit`!
   3. Implement structural **dead N-row elimination** (explicit N-row support map: dead/negligible output rows store `0` weight bytes, execute `0` MMA work, and scatter/zero-fill output rows cleanly in the epilogue)!
   4. Verify on Metal: `50% dead K + 5% outliers`, `30% dead K`, `70% dead K`, `50% dead N rows`, and `50% 1e-5 energy K` assign `ATOM_ZERO` (`0 bpe`, `0 FLOPs`) to dead/negligible support with exact numerical verification!
-- [\] **Z3 (Unify Sub-Byte Bulk & Outlier Codecs in Measured Search & Lowering: `int4`/`int2`, `StreamLutCode`, `RVQ`, `SparseOutlier`, Proven `MixedRadixPack` — `gpt-6.3-astra`):**
+- [X] **Z3 (Unify Sub-Byte Bulk & Outlier Codecs in Measured Search & Lowering: `int4`/`int2`, `StreamLutCode`, `RVQ`, `SparseOutlier`, Proven `MixedRadixPack` — `gpt-6.3-astra`):**
   1. Admit standalone sub-byte block codecs (`int4_bk64`/`int4_bk128`/`int4_bk512` at `4.03–4.25 bpe`, `int2_bk64`/`int2_bk128`/`int2_bk512` at `2.03–2.25 bpe`), `StreamLutCode` (`lut2`/`lut4_16`/`rvq2_2b`/`rvq2_4b`), `SparseOutlier` (`topk` outlier separation + low-bit bulk), and proven carry-free `MixedRadixPack` (`1×2`, `2×2`, `2×3`) into `native_nax_codec_pool`, `contraction_strata`, pure K-space calibration (`codec_optimizer.py`), and executable AIR lowering (`air_stratum_gemm.py` / `nax_activation.py` / `metal_solved_exec.py`)!
   2. Remove the structural split preventing `BlockSplit` from composing `ATOM_ZERO` + sub-byte bulk (`int2`/`int4`/`StreamLutCode`/`MR`) + high-precision outlier strata (`int8`/`Residual`/`fp16`) under one unified rate-distortion objective!
   3. Verify on Metal across `ref_ridge_auto54_ht_m2048_4096` (`0.0185%` bulk energy), `50% dead + 5% outlier` matrices, and real checkpoint weights (`~/models/gemma-4-E2B-it` / DeepSeek-V4.1-Flash-1017): weights compress genuinely into **`2–5.5` weight bpe** where supported by the tensor spectrum while satisfying the `54 dB` budget!
@@ -31,7 +31,9 @@
   1. Profile `nax_activation` vs `air_stratum_gemm` GPU times separately on M5 Ultra (`studio-2`), fix `fp16_bk128` K-block barrier/spill pricing in `tile_monoid_ir.py` (so `auto54_flat` beats BF16 instead of picking `33.45 TF/s` `fp16_bk128`), and optimize `air_stratum_gemm` + `nax_activation` (`BK`/tile geometry/fused activation/amortized scale-folding/zero-skipping) to push dense `INT8` far past `54.6%` of M5 Ultra's `209.72 TOP/s` peak and push dead-neuron/outlier `auto54` past `100%` of native `INT8` peak (`> 210 TF/s` effective)!
   2. Run live 5-node TB5 certification (`bin/mesh-pareto-certify.py fleet --pools tb5 --git-rev origin/main`) and independent `gpt-6.3-astra` reviews signing `[X]` across `Z1`–`Z4` and remaining open items (`B2`/`B3`, `R4`/`R5`, `F1`–`F3`).
 
-## Z1 and Z2 evidence pending independent review
+## Z1 and Z2 evidence
+
+Independent Review #14 signed off Z1 (Codex gpt-6.3-astra session 01a26c56, 93b5123aa, 2026-12-12, 16/16 SM120 physical MAC/SRAM 0% discrepancy and 10/10 telemetry validation). Independent Review #11 signed off Z2 (Codex gpt-6.3-astra session 01a26c2d, 03746077d, 2026-12-12, structural zero elimination). Independent Review #13 signed off Z3 (Codex gpt-6.3-astra session 01a26c4b, fdc4b0d4b, 2026-12-12, unified bulk and outlier codecs). Z4 live 5-node TB5 fleet certification remains pending.
 
 Implementation `65f6ab0c8332daa165d8ebb32373840aa4e121b6`, 2026-12-12. The measurements below used an Apple M5 Max and nine Metal trials per program. Both native percentages divide mean logical throughput by the GPU INT8 peak of 131.072 TOP/s. Physical utilization counts scheduled products including packing, padding, windows and correction passes against the selected engine. These are schedule-derived counts. The host input was 32 bpe and the output was 16 bpe. Domain v12 records resident weight rate on the Pareto axis. The legacy graph rates were 19.200000 for BF16 and 14.568303 for HT.
 
@@ -58,7 +60,7 @@ Used the same interpreter with external drivers `/tmp/s1ref.py` (five and twelve
 
 `bin/mesh-pareto-certify.py history` read the existing ledger. `compare` processed 11 historical pairs and returned 1 for seven historical regressions. A round-trip in-memory v12 entry compared against a prior M5 Max certificate returned DOMAIN_MISMATCH. No fleet run or ledger append was performed.
 
-## Z3 evidence pending independent review
+## Z3 evidence reviewed in Independent Review #13
 
 Implementation `db73eda2b33f7447203d0c8baae042d5a3e82998`, 2026-12-12. Local M5 Max, FP32 sources, three trials per Z3 program. The prior DeepSeek 40 dB BF16 run reported 32 resident bpe and no GPU timing. Its rate includes the resident FP32 parameter. Rates count resident weight allocations including scale, index, codebook, permutation and alignment bytes. SNR comes from dyadic refinement of Metal output. The large ridge uses the verifier's Cartesian sample. The budget column reports the compiler certificate at relative RMSE 0.001995 or 0.01. Calibration uses K-space Gram traces only.
 

@@ -9,7 +9,7 @@ from .node_annotations import ADPhase
 from .physical_types import KernelKind, RopeLayout
 
 from .operation_types import MonoidKind, StageRole
-from .codec_types import BufferDtype, MicroAtom, ScaleGranularity, Direction, ExecCodomain, StreamRole
+from .codec_types import BufferDtype, MicroAtom, ScaleGranularity, Direction, ExecCodomain, StreamRole, StratumKind
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -32,7 +32,10 @@ from .codec_micro_ir import (
     emit_codec_cuda,
     lift_domain_to_codec_expr,
     lower_codec_expr,
-    lower_codec_to_transducer, sm120_raw_payload, sm120_stage_bytes, sm120_stratum_mma,
+    lower_codec_to_transducer, sm120_raw_payload,
+)
+from .scheduled_tile_ir import (
+    sm120_fragment_windows, sm120_ozaki_blocks, sm120_product_passes, sm120_sparse_tail_v4, sm120_staging,
 )
 from .contract_ir import MixedTensorDomain, StratumSpec, TensorAtom
 from .sm120_jit_codegen import (
@@ -64,7 +67,6 @@ from .tile_monoid_ir import (
     MapCoordNode,
     ParetoTilePlan,
     TileMonoidProgram,
-    _solve_sm120_warp_grid,
     resolve_canonical_epilogue,
 )
 
@@ -224,26 +226,14 @@ def _build_smem_layout(
     return LayoutMorphism((int(rows), int(cols)), (int(cols), 1), int(elem_bytes), eff_bits, sbase, eff_shift)
 
 
-def _warp_layout(bm: int, bn: int, num_subgroups: int, warp_grid: tuple[int, int] = (0, 0)) -> tuple[int, int, int, int, int, int]:
-    wg_m, wg_n = int(warp_grid[0]), int(warp_grid[1])
-    if (wg_m, wg_n) != (0, 0):
-        wm, wn = wg_m, wg_n
-        if wm <= 0 or wn <= 0:
-            raise ValueError(f"warp_grid dimensions must be positive, got {warp_grid!r}")
-        if wm * wn != int(num_subgroups):
-            raise ValueError(f"Solved warp_grid={warp_grid!r} disagrees with num_subgroups={int(num_subgroups)}")
-    else:
-        nsg = int(num_subgroups)
-        if nsg <= 0:
-            raise ValueError(f"num_subgroups must be positive, got {nsg}")
-        solved_wg = _solve_sm120_warp_grid(bm, bn, nsg)
-        if solved_wg is None:
-            raise ValueError(f"No valid SM120 TC warp layout for bm={bm}, bn={bn}, num_subgroups={nsg}")
-        wm, wn = solved_wg
-    tm, tn = bm // wm // 16, bn // wn // 8
-    if tm <= 0 or tn <= 0 or wm * 16 * tm != bm or wn * 8 * tn != bn:
-        raise ValueError(f"Invalid SM120 TC warp layout ({wm}x{wn}) for tile {bm}x{bn}")
-    return wm, wn, wm * wn, wm * wn * 32, tm, tn
+def _warp_layout(bm: int, bn: int, plan: ParetoTilePlan) -> tuple[int, int, int, int, int, int]:
+    from .scheduled_tile_ir import sm120_warp_grid
+    mm, mn, width = plan.mma_layout
+    grid = sm120_warp_grid(bm, bn, plan.num_subgroups, mm, mn)
+    if grid is None or grid != plan.warp_grid:
+        raise ValueError(f"Inconsistent solved SM120 warp grid {plan.warp_grid} for {bm}x{bn}")
+    wm, wn = grid
+    return wm, wn, wm * wn, wm * wn * width, bm // wm // mm, bn // wn // mn
 
 
 # ---- 1. Shared TC GEMM Building Blocks ----
@@ -748,7 +738,10 @@ def _emit_unified_tc_gemm(
     eff_out_bf16 = False if eff_sk > 1 else _resolve_out_bf16(prog, out_bf16)
     eff_eps = () if eff_sk > 1 else _collect_epilogues(prog, epilogue_ops)
     ep_fn, ep_params, ep_feats, ep_call = _emit_epilogue_fn(eff_eps, res_is_bf16=eff_out_bf16)
-    wm, wn, total_warps, threads, tm, tn = _warp_layout(eff_bm, eff_bn, int(eff_plan.num_subgroups), eff_plan.warp_grid)
+    wm, wn, total_warps, threads, tm, tn = _warp_layout(eff_bm, eff_bn, eff_plan)
+
+    staged_type = ExecCodomain.I8 if is_fp8 else (ExecCodomain.FP4 if is_nvfp4 else eff_plan.exec_codomain)
+    staging = sm120_staging(tspec, eff_bm, eff_bn, eff_bk, eff_stages, staged_type)
 
     # Mode A: Ozaki-III / Ozaki-IIIC multi-slice s8 CRT contraction (zero plan clamps)
     if tspec is not None and isinstance(tspec.ozaki_spec, OzakiCrtCode):
@@ -759,8 +752,7 @@ def _emit_unified_tc_gemm(
             raise ValueError(f"SM120 Ozaki CRT lowering requires plan.stages >= 2, got {eff_stages}")
         row_v4, k_per_stage = eff_bk // 16, eff_bk // 32
         smem_a_v4, smem_b_v4 = eff_bm * row_v4, eff_bn * row_v4
-        stg_v4 = smem_a_v4 + smem_b_v4
-        smem_bytes = eff_stages * stg_v4 * 16
+        stg_v4 = staging.strata[0].stage_bytes // 16
         swz_fn_src, swz_tag = emit_smem_swizzle_fn("tc_oz_swz", _build_smem_layout(max(eff_bm, eff_bn), eff_bk, 1, **swz_kw))
         o_ty = "uint16_t" if eff_out_bf16 else "float"
         from .ozaki_cyclotomic import build_ozaki_modulus_plans
@@ -768,8 +760,7 @@ def _emit_unified_tc_gemm(
         mods, c_p, eff_unsigned = layout.moduli, layout.channels, layout.affine
         is_cplx_out = c_p > 1
         k_eff, eff_oz_bk = layout.width, layout.block
-        n_blk = k_eff // eff_oz_bk
-        kt_per_blk = max(1, (eff_oz_bk + eff_bk - 1) // eff_bk)
+        n_blk, kt_per_blk = sm120_ozaki_blocks(layout, eff_bk)
         product, mod_plans = build_ozaki_modulus_plans(mods, phase_bits=int(oz.phase_bits), active_channels=c_p, k_dim=eff_oz_bk)
         base_nm = prog.name if prog is not None else "ozaki3"
         kname = sanitize_ident(kernel_name or f"sm120_tc_oz3_p{oz.phase_bits}_m{len(mods)}_{'u' if eff_unsigned else 's'}_bk{eff_oz_bk}_{base_nm}_{eff_bm}x{eff_bn}x{eff_bk}_s{eff_stages}")
@@ -915,7 +906,7 @@ def _emit_unified_tc_gemm(
             kname=kname, helpers=[TC_NVRTC_PRELUDE, swz_fn_src, _S8_MMA_HELPER, *ep_fn], params=params, body_stmts=body,
             program_kind="tc_ozaki3_s8_gemm", monoid_kind=MonoidKind.SUM,
             tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("ozaki_moduli", mods), ("ozaki_phase_bits", int(oz.phase_bits)), ("ozaki_block_size", eff_oz_bk)),
-            epilogue_ops=eff_eps, threads=threads, smem_bytes=smem_bytes,
+            epilogue_ops=eff_eps, threads=threads, smem_bytes=staging.sram_bytes(),
             features=["cp.async.s8_pipelined", "ldmatrix.m8n8.x4", swz_tag, "mma.sync.m16n8k32.s8", f"ozaki3:p{oz.phase_bits}:m{len(mods)}:bk{eff_oz_bk}", *ep_feats],
             stage_role=StageRole.TC_OZAKI3_S8_GEMM, output_param_names=("O",), weight_param_names=("W_data", "SW"),
             launch_bounds=threads, launch_grid=lgrid,
@@ -927,7 +918,7 @@ def _emit_unified_tc_gemm(
     if tspec is not None:
         for si, st in enumerate(tspec.strata):
             _st_core = st.codec.unwrap_transforms().core
-            if sm120_stratum_mma(st) == ExecCodomain.I8:
+            if staging.strata[si].operand == ExecCodomain.I8:
                 mr_entries.append((si, st, _st_core))
     if mr_entries:
         assert tspec is not None
@@ -941,7 +932,7 @@ def _emit_unified_tc_gemm(
         if any(int(mc.row_pack) != ra or int(mc.col_pack) != rw for _, _, mc in mr_entries):
             raise ValueError(f"Multi-stratum SM120 MR composition requires uniform (row_pack, col_pack), got {[(int(mc.row_pack), int(mc.col_pack)) for _, _, mc in mr_entries]}")
         kw = mr0.radix_spec.proven_k_window()
-        non_mr = [(si, st) for si, st in enumerate(tspec.strata) if si not in mr_sis]
+        non_mr = [(si, st) for si, st in enumerate(tspec.strata) if si not in mr_sis and st.stratum_kind != StratumKind.ZERO]
         eff_khi, hi_stream = 0, ""
         aux_strata: list[tuple[int, int, str, str]] = []
         for si, st in non_mr:
@@ -959,7 +950,7 @@ def _emit_unified_tc_gemm(
         eff_mr_strata: tuple[tuple[int, int | None, Any, str, str, str, str, str], ...] = (
             tuple((int(st.k_start), int(st.k_len), mc, f"W_s{idx}", f"SW_s{idx}", f"{st.stream_path}data", f"{st.stream_path}rscale", st.gain_path) for idx, (si, st, mc) in enumerate(mr_entries))
             if multi_mr else
-            ((int(mr_entries[0][1].k_start) if (len(tspec.strata) > 1) else eff_khi, int(mr_entries[0][1].k_len) if aux_strata else None, mr0, "W", "SW", f"{mr_entries[0][1].stream_path}data", f"{mr_entries[0][1].stream_path}rscale", mr_entries[0][1].gain_path),)
+            ((int(mr_entries[0][1].k_start) if (len(tspec.strata) > 1) else eff_khi, int(mr_entries[0][1].k_len) if len(tspec.strata) > 1 else None, mr0, "W", "SW", f"{mr_entries[0][1].stream_path}data", f"{mr_entries[0][1].stream_path}rscale", mr_entries[0][1].gain_path),)
         )
         all_aux: tuple[tuple[int, int, str, str, str], ...] = (
             *(((0, eff_khi, "bf16", "W_hi", hi_stream or "s0_data"),) if eff_khi > 0 else ()),
@@ -967,10 +958,10 @@ def _emit_unified_tc_gemm(
         )
         row_v4, k_per_stage = eff_bk // 16, eff_bk // 32
         smem_a_v4, smem_b_v4 = eff_bm * row_v4, eff_bn * row_v4
-        stg_v4 = smem_a_v4 + smem_b_v4
-        has_aux_bf16, has_aux_nv4 = eff_khi > 0 or any(k_a == "bf16" for _, _, k_a, _ in aux_strata), any(k_a == "nvfp4" for _, _, k_a, _ in aux_strata)
-        nv4_stg_v4 = (eff_bm + eff_bn) * 2 + ((eff_bm + eff_bn) * 4 + 15) // 16
-        smem_bytes = max(eff_stages * stg_v4, (eff_bm + eff_bn) * 4 if has_aux_bf16 else 0, (2 * nv4_stg_v4) if has_aux_nv4 else 0) * 16
+        stg_v4 = staging.strata[mr_entries[0][0]].stage_bytes // 16
+        has_aux_bf16 = any(p.operand == ExecCodomain.BF16 for p in staging.strata)
+        nv4_stg_v4 = next((p.stage_bytes // 16 for p in staging.strata if p.operand == ExecCodomain.FP4), 0)
+        has_aux_nv4 = bool(nv4_stg_v4)
         swz_fn_src, swz_tag = emit_smem_swizzle_fn("tc_mr_swz", _build_smem_layout(max(eff_bm, eff_bn), eff_bk, 1, **swz_kw))
         hi_swz_src = emit_smem_swizzle_fn("tc_mr_hi_swz", _build_smem_layout(max(eff_bm, eff_bn), 32, 2, **swz_kw))[0] if has_aux_bf16 else ""
         nv4_swz_src = emit_smem_swizzle_fn("tc_mr_nv4_swz", _build_smem_layout(max(eff_bm, eff_bn), 32, 1, **swz_kw))[0] if has_aux_nv4 else ""
@@ -1017,11 +1008,11 @@ def _emit_unified_tc_gemm(
                 for kk_i in range(k_per_stage):
                     if s_kw < mma_k:
                         # A fragment mask zero-pads each proven subwindow to the native MMA K.
-                        for start in range(0, mma_k, s_kw):
+                        for span in sm120_fragment_windows(mma_k, s_kw):
                             s_mma.extend(["            {", *_emit_mma_inner_loop(
                                 tm=tm, tn=tn, k_per_stage=1, row_v4=row_v4, swz_fn="tc_mr_swz",
                                 mma_fn="mma_s8_m16n8k32", is_s8=True, kk_expr=str(kk_i),
-                                indent="                ", acc_sym="i_acc", s8_k_span=(start, min(mma_k, start + s_kw)),
+                                indent="                ", acc_sym="i_acc", s8_k_span=span,
                             ), "            }", *flush])
                     else:
                         s_mma.extend(["            {", *_emit_mma_inner_loop(
@@ -1137,7 +1128,7 @@ def _emit_unified_tc_gemm(
             kname=kname, helpers=[TC_NVRTC_PRELUDE, swz_fn_src, *([hi_swz_src] if hi_swz_src else []), *([nv4_swz_src, _NVFP4_MMA_HELPER] if has_aux_nv4 else []), _S8_MMA_HELPER, *ep_fn],
             params=params, body_stmts=body, program_kind="tc_gemm_splitk_s1" if eff_sk > 1 else "tc_mixed_radix_s8_gemm", monoid_kind=MonoidKind.SUM,
             tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("split_k", eff_sk), ("row_pack", ra), ("col_pack", rw), ("base_a", ba), ("base_w", bw), ("k_window", kw), *([("mr_strata", len(eff_mr_strata))] if multi_mr else []), *([("aux_strata", len(aux_strata))] if aux_strata else []), *([("k_hi", eff_khi)] if eff_khi > 0 else [])),
-            epilogue_ops=eff_eps, threads=threads, smem_bytes=smem_bytes,
+            epilogue_ops=eff_eps, threads=threads, smem_bytes=staging.sram_bytes(),
             features=["cp.async.s8_pipelined", "ldmatrix.m8n8.x4", swz_tag, "mma.sync.m16n8k32.s8", "centered_radix_extract", f"mixed_radix_{ra}x{rw}", f"base_a={ba}", f"base_w={bw}", f"k_window={kw}", *([f"mr_strata={len(eff_mr_strata)}"] if multi_mr else []), *([f"aux_strata={len(aux_strata)}"] if aux_strata else []), *(["mma.sync.m16n8k16.bf16"] if has_aux_bf16 else []), *(["mma.sync.m16n8k64.nvfp4", "cp.async.nvfp4_2stage"] if has_aux_nv4 else []), *ep_feats],
             stage_role=StageRole.TC_SPLITK_S1 if eff_sk > 1 else StageRole.TC_MIXED_RADIX_S8_GEMM, output_param_names=("O",), weight_param_names=w_pnames_mr,
             launch_bounds=threads, launch_grid=lgrid,
@@ -1145,8 +1136,8 @@ def _emit_unified_tc_gemm(
         )
 
     # Mode C: Multi-stratum K-axis BlockSplitSum (NVFP4 + BF16 + CodecMicroIR)
-    if prog is not None and tspec is not None and len(tspec.strata) > 1:
-        final_gain_param = f"w_{tspec.final_gain_path}" if tspec.final_gain_path else None
+    if prog is not None and tspec is not None and (len(tspec.strata) > 1 or not tspec.products):
+        final_gain_param = f"w_{tspec.final_gain_path}" if tspec.products and tspec.final_gain_path else None
         eff_act = _resolve_act_codomain(prog, act_codomain)
         smem_a_bf16_v4, smem_b_bf16_v4 = eff_bm * 8, eff_bn * 8
         swz_bf16_src, swz_tag = emit_smem_swizzle_fn("tc_swz", _build_smem_layout(max(eff_bm, eff_bn), 128, 1, **swz_kw))
@@ -1154,7 +1145,7 @@ def _emit_unified_tc_gemm(
         swz_f4_64_src = emit_smem_swizzle_fn("tc_swz_f4_64", _build_smem_layout(max(eff_bm, eff_bn), 32, 1, **swz_kw))[0]
         kname = sanitize_ident(kernel_name or f"sm120_tc_bs_{prog.name}_{eff_bm}x{eff_bn}_s{eff_stages}{'_sk' + str(eff_sk) if eff_sk > 1 else ''}")
         meta_strata: list[dict[str, Any]] = []
-        has_nvfp4 = has_bf16_mma = need_sb_scratch = False
+        has_nvfp4 = has_bf16_mma = False
         helpers: list[str] = [TC_NVRTC_PRELUDE, swz_bf16_src]
         params = (
             [("const uint16_t* __restrict__ A", "A", "ptr"), ("const uint8_t* __restrict__ A_nvfp4", "A_nvfp4", "ptr")] if eff_act == ExecCodomain.MIXED_BF16_NVFP4
@@ -1167,31 +1158,25 @@ def _emit_unified_tc_gemm(
                 params.append(("const float* __restrict__ A_sc", "A_sc", "ptr"))
         weight_start = len(params)
         stream_paths: dict[str, str] = {}
-        lut_budget_total, lut_total, max_stage_v4 = int(eff_plan.lut_sram_bytes), 0, 0
+        lut_budget_total, lut_total = int(eff_plan.lut_sram_bytes), 0
         lut_decls: list[str] = []
         lut_preload: list[str] = []
-        mma_bf16_lines = _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=4, row_v4=8, swz_fn="tc_swz", mma_fn="mma_bf16_m16n8k16", indent="            ")
-        mma_f4 = {
-            128: _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=2, row_v4=4, swz_fn="tc_swz_f4_128", mma_fn="mma_nvfp4_e2m1_m16n8k64", is_nvfp4_sf=True, indent="            "),
-            64: _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=1, row_v4=2, swz_fn="tc_swz_f4_64", mma_fn="mma_nvfp4_e2m1_m16n8k64", is_nvfp4_sf=True, indent="            "),
-        }
         for si, st in enumerate(tspec.strata):
+            if st.stratum_kind == StratumKind.ZERO:
+                continue
             k0, kl, s_micro = int(st.k_start), int(st.k_len), st.micro
             pfx = st.stream_prefix
             stream_paths.update((pfx + key, st.stream_path + key) for key in ("data", "scale", "gscale"))
-            if sm120_stratum_mma(st) == ExecCodomain.FP4:
-                s_bk = eff_bk if eff_bk in (64, 128) else 64
+            s_bk = staging.strata[si].depth
+            s_stage_v4 = staging.strata[si].stage_bytes // 16
+            if staging.strata[si].operand == ExecCodomain.FP4:
                 has_nvfp4 = True
                 s_rv4, s_kps = s_bk // 32, s_bk // 64
                 s_sm_a, s_sm_b = eff_bm * s_rv4, eff_bn * s_rv4
-                s_stage_v4 = sm120_stage_bytes(eff_bm, eff_bn, s_bk, ExecCodomain.FP4)[0] // 16
-                max_stage_v4 = max(max_stage_v4, s_stage_v4)
                 params.extend([(f"const uint8_t* __restrict__ {pfx}data", f"{pfx}data", "ptr"), (f"const uint8_t* __restrict__ {pfx}scale", f"{pfx}scale", "ptr"), (f"const float* __restrict__ {pfx}gscale", f"{pfx}gscale", "ptr")])
                 meta_strata.append({"si": si, "kind": "nvfp4", "k0": k0, "kl": kl, "pfx": pfx, "bk": s_bk, "rv4": s_rv4, "kps": s_kps, "sm_a": s_sm_a, "sm_b": s_sm_b, "stage_v4": s_stage_v4})
             elif st.is_pure_bf16:
                 has_bf16_mma = True
-                s_stage_v4 = smem_a_bf16_v4 + smem_b_bf16_v4
-                max_stage_v4 = max(max_stage_v4, s_stage_v4)
                 params.append((f"const uint16_t* __restrict__ {pfx}data", f"{pfx}data", "ptr"))
                 meta_strata.append({"si": si, "kind": "bf16_direct", "k0": k0, "kl": kl, "pfx": pfx, "stage_v4": s_stage_v4})
             else:
@@ -1200,18 +1185,15 @@ def _emit_unified_tc_gemm(
                 helpers.append(emit_codec_cuda(s_micro, s_dec_fn))
                 raw_sp = sm120_raw_payload(s_micro)
                 use_raw = raw_sp is not None
-                need_sb_scratch = need_sb_scratch or use_raw
                 raw_v4 = (int(raw_sp.block_bytes) // 16) if raw_sp is not None else 0
                 s_braw_v4 = (eff_bn * raw_v4) if use_raw else smem_b_bf16_v4
-                s_stage_v4 = sm120_stage_bytes(eff_bm, eff_bn, 64, ExecCodomain.BF16, raw_v4 * 16)[0] // 16
-                max_stage_v4 = max(max_stage_v4, s_stage_v4)
                 l_var = f"s_lut_s{si}"
                 l_lines, ptr_ov, l_sm, _ = plan_sm120_cta_lut_preload(s_micro, pfx, smem_base_expr=l_var, threads=threads, lut_budget_bytes=max(0, lut_budget_total - lut_total))
                 if l_sm:
                     lut_decls.append(f"    u128_t* {l_var} = s_lut_root + {lut_total // 16};"); lut_preload.extend(l_lines); lut_total += l_sm
                 if use_raw and raw_sp is not None:
                     ptr_ov = {**ptr_ov, raw_sp.name: f"reinterpret_cast<const {_RAW_CTY_MAP.get(raw_sp.dtype, 'uint8_t')}*>(sB_raw + r * {raw_v4})"}
-                w_p, w_call = cuda_codec_params_and_call_args(s_micro, pfx, f"(int64_t)n_row * {kl // 64} + k_tile", "k_tile", row_idx_expr="n_row", ptr_overrides=ptr_ov, stream_paths=stream_paths, stream_path=st.stream_path)
+                w_p, w_call = cuda_codec_params_and_call_args(s_micro, pfx, f"(int64_t)n_row * {kl // s_bk} + k_tile", "k_tile", row_idx_expr="n_row", ptr_overrides=ptr_ov, stream_paths=stream_paths, stream_path=st.stream_path)
                 params.extend(w_p)
                 meta_strata.append({"si": si, "kind": "codec_bf16", "k0": k0, "kl": kl, "pfx": pfx, "s_dec_fn": s_dec_fn, "b_dec": ", ".join(w_call), "use_raw": use_raw, "raw_sp": raw_sp, "raw_v4": raw_v4, "s_braw_v4": s_braw_v4, "stage_v4": s_stage_v4})
         if final_gain_param:
@@ -1227,6 +1209,8 @@ def _emit_unified_tc_gemm(
             if kind == "nvfp4":
                 s_bk, s_rv4, s_kps, s_sm_a, s_sm_b = ms["bk"], ms["rv4"], ms["kps"], ms["sm_a"], ms["sm_b"]
                 swz_fn, is_first_nv, is_last_nv = f"tc_swz_f4_{s_bk}", (oi == 0), (oi == len(nv_strata) - 1)
+                mma_f4 = _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=s_kps, row_v4=s_rv4, swz_fn=swz_fn,
+                                              mma_fn="mma_nvfp4_e2m1_m16n8k64", is_nvfp4_sf=True, indent="            ")
                 gs_pre = [f"        acc_gs = {pfx}gscale[0];"] if is_first_nv else [
                     f"        const float cur_gs_{si} = {pfx}gscale[0];",
                     f"        if (cur_gs_{si} != 0.0f) {{ const float gs_ratio_{si} = acc_gs / cur_gs_{si};\n            #pragma unroll\n            for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int c = 0; c < 4; ++c) acc[mi][ni][c] *= gs_ratio_{si}; acc_gs = cur_gs_{si}; }}",
@@ -1237,34 +1221,39 @@ def _emit_unified_tc_gemm(
                     *_emit_tc_gemm_nvfp4_sf_stage(dst_sf="sSFB", src_sf_expr=f"{pfx}scale", rows=eff_bn, threads=threads, row_base="bn0", row_lim="N", sf_cols_expr=str(kl // 16), sf_c0_expr=f"(k_tile * {s_bk}) >> 4", k_per_stage=s_kps, indent="            "),
                 ]
                 gs_post = [f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int c = 0; c < 4; ++c) acc[mi][ni][c] *= acc_gs;"] if is_last_nv else []
-                pipe = _emit_stratum_pipeline(stages=eff_stages, split_k=eff_sk, sk_tot_expr=str((kl + s_bk - 1) // s_bk), stg_v4=ms["stage_v4"], sa_v4=s_sm_a, sb_v4=s_sm_b, bm=eff_bm, kps=s_kps, k_off_expr=f"{k0} + k_tile * {s_bk}", ld_body=[*ld_a_nv, *ld_b_nv, "            cp_async_commit();"], mma_lines=mma_f4[s_bk], is_nvfp4_sf=True)
+                pipe = _emit_stratum_pipeline(stages=eff_stages, split_k=eff_sk, sk_tot_expr=str((kl + s_bk - 1) // s_bk), stg_v4=ms["stage_v4"], sa_v4=s_sm_a, sb_v4=s_sm_b, bm=eff_bm, kps=s_kps, k_off_expr=f"{k0} + k_tile * {s_bk}", ld_body=[*ld_a_nv, *ld_b_nv, "            cp_async_commit();"], mma_lines=mma_f4, is_nvfp4_sf=True)
                 stratum_blocks.append("\n".join([f"    {{ // Stratum {si} (NVFP4 BK={s_bk})", *gs_pre, *([f"        if ({pfx}gscale[0] != 0.0f) {{"] if not is_first_nv else []), *pipe, *(["        }"] if not is_first_nv else []), *gs_post, "    }"]))
                 continue
-            nkb, s_stage_v4 = kl // 64, ms["stage_v4"]
+            s_bk = staging.strata[si].depth
+            s_kps, s_rv4 = s_bk // 16, s_bk // 8
+            mma_bf16_lines = _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=s_kps, row_v4=s_rv4,
+                                                  swz_fn="tc_swz", mma_fn="mma_bf16_m16n8k16", indent="            ")
+            nkb, s_stage_v4 = kl // s_bk, ms["stage_v4"]
             ld_a_bf16 = (
-                _emit_tc_bf16_stage(symbol="A", rows=eff_bm, bk=64, threads=threads, row_stride="K", col_stride="1", src=eff_act)
+                _emit_tc_bf16_stage(symbol="A", rows=eff_bm, bk=s_bk, threads=threads, row_stride="K", col_stride="1", src=eff_act)
                 if eff_act in (ExecCodomain.FP8, ExecCodomain.I8, ExecCodomain.F32)
                 else _emit_tc_nvfp4_dequant_a(bm=eff_bm, threads=threads, a_nv_ptr=a_nv_ptr, k_off_expr="k_off", dst_stmt="reinterpret_cast<uint16_t*>(sA + r * 8 + tc_swz(r, c >> 3))[c & 7] = bv;")
                 if eff_act == ExecCodomain.FP4
-                else _emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=smem_a_bf16_v4, row_v4=8, threads=threads, row_base="bm0", row_lim="M", k_off_expr="k_off", k_lim_expr="K", epv=8, elem_bytes=2, g_ptr_expr="A + a_batch + (int64_t)gr * K + gc", fast_flag="fast_a", swz_fn="tc_swz", indent="            ")
+                else _emit_tc_gemm_cp_async_stage(smem_ptr="sA", total_v4=smem_a_bf16_v4, row_v4=s_rv4, threads=threads, row_base="bm0", row_lim="M", k_off_expr="k_off", k_lim_expr="K", epv=8, elem_bytes=2, g_ptr_expr="A + a_batch + (int64_t)gr * K + gc", fast_flag="fast_a", swz_fn="tc_swz", indent="            ")
             )
             if kind == "bf16_direct":
-                ld_b = _emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_bf16_v4, row_v4=8, threads=threads, row_base="bn0", row_lim="N", k_off_expr="k_tile * 64", k_lim_expr=str(kl), epv=8, elem_bytes=2, g_ptr_expr=f"{pfx}data + (int64_t)gr * {kl} + gc", fast_flag=None, swz_fn="tc_swz", zero_only_fallback=True, zfill_ptr=f"{pfx}data", indent="            ")
-                pipe = _emit_stratum_pipeline(stages=eff_stages, split_k=eff_sk, sk_tot_expr=str(nkb), stg_v4=s_stage_v4, sa_v4=smem_a_bf16_v4, sb_v4=smem_b_bf16_v4, bm=eff_bm, kps=4, k_off_expr=f"{k0} + k_tile * 64", ld_body=[*ld_a_bf16, *ld_b, "            cp_async_commit();"], mma_lines=mma_bf16_lines)
+                ld_b = _emit_tc_gemm_cp_async_stage(smem_ptr="sB", total_v4=smem_b_bf16_v4, row_v4=s_rv4, threads=threads, row_base="bn0", row_lim="N", k_off_expr=f"k_tile * {s_bk}", k_lim_expr=str(kl), epv=8, elem_bytes=2, g_ptr_expr=f"{pfx}data + (int64_t)gr * {kl} + gc", fast_flag=None, swz_fn="tc_swz", zero_only_fallback=True, zfill_ptr=f"{pfx}data", indent="            ")
+                pipe = _emit_stratum_pipeline(stages=eff_stages, split_k=eff_sk, sk_tot_expr=str(nkb), stg_v4=s_stage_v4, sa_v4=smem_a_bf16_v4, sb_v4=smem_b_bf16_v4, bm=eff_bm, kps=s_kps, k_off_expr=f"{k0} + k_tile * {s_bk}", ld_body=[*ld_a_bf16, *ld_b, "            cp_async_commit();"], mma_lines=mma_bf16_lines)
             else:
                 use_raw, raw_sp, raw_v4, s_braw_v4 = ms["use_raw"], ms["raw_sp"], ms["raw_v4"], ms["s_braw_v4"]
                 ld_raw = _emit_tc_raw_b_cp_async(smem_braw_v4=s_braw_v4, raw_v4=raw_v4, threads=threads, raw_ptr=f"{pfx}{raw_sp.name}", nkb_expr=str(nkb), block_bytes=int(raw_sp.block_bytes), zfill_ptr=f"{pfx}{raw_sp.name}") if (use_raw and raw_sp is not None) else []
-                unpack = _emit_tc_codec_b_unpack(bn=eff_bn, total_warps=total_warps, dec_fn=ms["s_dec_fn"], call_args=ms["b_dec"], row_v4=8, swz_fn="tc_swz")
-                pipe = _emit_stratum_pipeline(stages=eff_stages, split_k=eff_sk, sk_tot_expr=str(nkb), stg_v4=s_stage_v4, sa_v4=smem_a_bf16_v4, sb_v4=s_braw_v4, bm=eff_bm, kps=4, k_off_expr=f"{k0} + k_tile * 64", ld_body=[*ld_a_bf16, *ld_raw, "            cp_async_commit();"] if use_raw else [*ld_a_bf16, "            cp_async_commit();", *unpack], mma_lines=mma_bf16_lines, use_raw_b=use_raw, post_wait_unpack=unpack if use_raw else None)
+                unpack = _emit_tc_codec_b_unpack(bn=eff_bn, total_warps=total_warps, dec_fn=ms["s_dec_fn"], call_args=ms["b_dec"], row_v4=s_rv4, swz_fn="tc_swz")
+                pipe = _emit_stratum_pipeline(stages=eff_stages, split_k=eff_sk, sk_tot_expr=str(nkb), stg_v4=s_stage_v4, sa_v4=smem_a_bf16_v4, sb_v4=s_braw_v4, bm=eff_bm, kps=s_kps, k_off_expr=f"{k0} + k_tile * {s_bk}", ld_body=[*ld_a_bf16, *ld_raw, "            cp_async_commit();"] if use_raw else [*ld_a_bf16, "            cp_async_commit();", *unpack], mma_lines=mma_bf16_lines, use_raw_b=use_raw, post_wait_unpack=unpack if use_raw else None)
             stratum_blocks.append("\n".join([f"    {{ // Stratum {si}", *pipe, "    }"]))
         o_ty = "uint16_t" if eff_out_bf16 else "float"
         w_pnames = tuple(pn for _, pn, ct in params[weight_start:] if ct == "ptr")
         params.extend([(f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t B", "B", "i32"), ("int32_t M", "M", "i32"), ("int32_t N", "N", "i32"), ("int32_t K", "K", "i32"), *([("int32_t split_k", "split_k", "i32")] if eff_sk > 1 else []), *ep_params])
-        sb_scratch_v4 = smem_b_bf16_v4 if need_sb_scratch else 0
         setup_a = (["    const int64_t a_batch = (int64_t)b * M * K; const bool fast_a = ((K & 7) == 0) && ((reinterpret_cast<uintptr_t>(A + a_batch) & 15ULL) == 0ULL);"] if eff_act in (ExecCodomain.BF16, ExecCodomain.MIXED_BF16_NVFP4) else []) + (_emit_tc_nvfp4_a_tail_setup(a_nv_ptr) if eff_act in (ExecCodomain.FP4, ExecCodomain.MIXED_BF16_NVFP4) else [])
         if eff_act in (ExecCodomain.FP8, ExecCodomain.I8, ExecCodomain.F32):
             setup_a = ["    const int64_t a_batch = (int64_t)b * M * K;"]
-        smem_decls = ([f"    u128_t* sB_scratch = smem + {eff_stages * max_stage_v4};"] if need_sb_scratch else []) + ([f"    u128_t* s_lut_root = smem + {eff_stages * max_stage_v4 + sb_scratch_v4};", *lut_decls] if lut_total else [])
+        if not meta_strata:
+            setup_a = []
+        smem_decls = ([f"    u128_t* sB_scratch = smem + {staging.pipeline_bytes // 16};"] if staging.scratch_bytes else []) + ([f"    u128_t* s_lut_root = smem + {staging.sram_bytes() // 16};", *lut_decls] if lut_total else [])
         ms_trav = _resolve_sm120_cta_traversal(prog, bm=eff_bm, bn=eff_bn, elem_bytes_a=2.0, elem_bytes_b=1.0)
         body = [*_emit_tc_gemm_cta_prologue(bm=eff_bm, bn=eff_bn, wn=wn, split_k=eff_sk, smem_decls=smem_decls, cta_trav=ms_trav), "    (void)sigma_q_grp;", *setup_a, *lut_preload, *_emit_tc_gemm_acc_zero(tm, tn), *stratum_blocks, *_emit_tc_gemm_epilogue_store(tm=tm, tn=tn, eff_out_bf16=eff_out_bf16, eff_eps=eff_eps, ep_call=ep_call, split_k=eff_sk, scale_mul=f" * {final_gain_param}[0]" if final_gain_param else "")]
         c_pbinds: tuple[tuple[str, str, str], ...] = ()
@@ -1293,7 +1282,7 @@ def _emit_unified_tc_gemm(
             kname=kname, helpers=[*helpers, *ep_fn], params=params, body_stmts=body,
             program_kind="tc_gemm_splitk_s1" if eff_sk > 1 else "tc_gemm", monoid_kind=MonoidKind.SUM,
             tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("split_k", eff_sk), ("trans_a", False), ("trans_b", True)),
-            epilogue_ops=eff_eps, threads=threads, smem_bytes=(eff_stages * max_stage_v4 + sb_scratch_v4) * 16 + lut_total,
+            epilogue_ops=eff_eps, threads=threads, smem_bytes=staging.sram_bytes(lut_total),
             features=(*(["mma:mma_nvfp4_e2m1_m16n8k64"] if has_nvfp4 else []), *(["mma:mma_bf16_m16n8k16"] if has_bf16_mma else []), f"block_split_strata={len(tspec.strata)}", f"act:{eff_act}", f"tile={eff_bm}x{eff_bn}", f"stages={eff_stages}", swz_tag, *ep_feats),
             stage_role=StageRole.TC_SPLITK_S1 if eff_sk > 1 else StageRole.TC_GEMM, output_param_names=("O",), weight_param_names=w_pnames, launch_bounds=threads, ptr_bindings=c_pbinds,
         )
@@ -1415,10 +1404,7 @@ def _emit_unified_tc_gemm(
     k_per_stage, smem_a_v4, smem_b_v4 = eff_bk // mma_k, eff_bm * row_v4, eff_bn * row_v4
     bk_sub_eff = max(1, eff_bk // 64) if (weight_micro is not None and not use_w4a4_nvfp4_tc and not use_w8a8_mxfp8_tc) else 1
     smem_braw_v4 = (eff_bn * raw_b_v4 * bk_sub_eff) if stage_raw_b else 0
-    staged_type = ExecCodomain.FP4 if use_nvfp4_mma else (ExecCodomain.FP8 if use_any_mxfp8_mma else (ExecCodomain.I8 if is_fp8 else ExecCodomain.BF16))
-    stage_bytes, scratch_bytes, _ = sm120_stage_bytes(eff_bm, eff_bn, eff_bk, staged_type, raw_b_v4 * 16 if stage_raw_b else 0)
-    stage_v4, sb_scratch_v4 = stage_bytes // 16, scratch_bytes // 16
-    total_smem = eff_stages * stage_bytes + scratch_bytes + lut_smem
+    stage_v4 = staging.strata[0].stage_bytes // 16
     a_lay_custom = _extract_custom_layout_2d(prog.inputs[0].layout, rows=int(prog.m), cols=int(prog.k), is_col_major_default=trans_a) if (prog is not None and prog.inputs) else None
     b_lay_custom = _extract_custom_layout_2d(prog.inputs[1].layout, rows=int(prog.n), cols=int(prog.k), is_col_major_default=(not trans_b)) if (prog is not None and len(prog.inputs) >= 2 and weight_micro is None and not eff_nvfp4 and not use_w4a4_nvfp4_tc and not use_w8a8_mxfp8_tc) else None
     o_lay_custom = _extract_custom_layout_2d(prog.epilogue.out_type.layout, rows=int(prog.m), cols=int(prog.n), is_col_major_default=False) if (prog is not None and prog.epilogue.out_type is not None and eff_sk == 1) else None
@@ -1513,8 +1499,7 @@ def _emit_unified_tc_gemm(
     if use_w4a4_nvfp4_tc and sp_nvfp4 is not None:
         sp_k, sp_vty_tag = sp_nvfp4
         val_dec = (lambda e: f"bf16_to_f32({e})") if sp_vty_tag == "bf16" else ((lambda e: f"fp8_e4m3_to_f32({e})") if sp_vty_tag == "fp8" else (lambda e: e))
-        sp_sa_v4, sp_i_v4, sp_v_v4 = eff_bm * 8, (eff_bn * sp_k + 15) // 16, (eff_bn * sp_k * 4 + 15) // 16
-        total_smem = max(total_smem, (sp_sa_v4 + sp_i_v4 + sp_v_v4) * 16)
+        sp_sa_v4, sp_i_v4, sp_v_v4 = sm120_sparse_tail_v4(eff_bm, eff_bn, sp_k)
         sp_a_bf16_ld = (
             [
                 "            #pragma unroll",
@@ -1584,10 +1569,10 @@ def _emit_unified_tc_gemm(
             f"    const bool fast_a = ((({a_align_sr}) & {epv - 1}) == 0) && ((reinterpret_cast<uintptr_t>(A + a_batch) & 15ULL) == 0ULL);",
             *([f"    const bool fast_b = ((({b_align_sr}) & {epv - 1}) == 0) && ((reinterpret_cast<uintptr_t>({'w_data' if is_direct_w_bf16 or direct_w_f32 else 'B_mat'} + b_batch) & 15ULL) == 0ULL);"] if (weight_micro is None and (trans_b or b_lay_custom is not None)) else []),
         ]
-    smem_decls = ([f"    u128_t* sB_scratch = smem + {eff_stages * stage_v4};"] if stage_raw_b else []) + ([f"    u128_t* s_lut_base = smem + {eff_stages * stage_v4 + sb_scratch_v4};"] if lut_smem else [])
+    smem_decls = ([f"    u128_t* sB_scratch = smem + {staging.pipeline_bytes // 16};"] if stage_raw_b else []) + ([f"    u128_t* s_lut_base = smem + {staging.sram_bytes() // 16};"] if lut_smem else [])
     is_codec_bf16 = weight_micro is not None and not use_w4a4_nvfp4_tc and not use_w8a8_mxfp8_tc
     pipe_lines = _emit_stratum_pipeline(stages=eff_stages, split_k=eff_sk, sk_tot_expr="", stg_v4=stage_v4, sa_v4=smem_a_v4, sb_v4=smem_braw_v4 if stage_raw_b else smem_b_v4, bm=eff_bm, kps=k_per_stage, k_off_expr=f"k_tile * {eff_bk}", ld_body=[*load_a, *(load_b_raw if stage_raw_b else ([] if is_codec_bf16 else load_b)), "            cp_async_commit();"], mma_lines=mma_lines, is_nvfp4_sf=use_block_sf_mma, use_raw_b=stage_raw_b, post_wait_unpack=load_b if stage_raw_b else None, post_mma_decode=load_b if (is_codec_bf16 and not stage_raw_b) else None, pre_computed_kt=True, post_sync=False)
-    passes = (2 if eff_act == ExecCodomain.F32 else 1) * (2 if direct_w_f32 else 1)
+    passes = sm120_product_passes(tspec, eff_act == ExecCodomain.F32)
     if passes > 1:
         pipe_lines = [
             f"    for (int product = 0; product < {passes}; ++product) {{",
@@ -1664,7 +1649,7 @@ def _emit_unified_tc_gemm(
         kname=kname, helpers=[*helpers, *ep_fn], params=params, body_stmts=body,
         program_kind="tc_gemm_splitk_s1" if eff_sk > 1 else ("tc_nvfp4_gemm" if eff_nvfp4 else ("tc_fp8_gemm" if is_fp8 else "tc_gemm")),
         monoid_kind=MonoidKind.SUM, tile_config=(("bm", eff_bm), ("bn", eff_bn), ("bk", eff_bk), ("stages", eff_stages), ("split_k", eff_sk), ("trans_a", trans_a), ("trans_b", trans_b)),
-        epilogue_ops=eff_eps, threads=threads, smem_bytes=total_smem,
+        epilogue_ops=eff_eps, threads=threads, smem_bytes=staging.sram_bytes(lut_smem),
         features=[f"mma:{mma_fn}", f"products={passes}", f"tile={eff_bm}x{eff_bn}x{eff_bk}", f"stages={eff_stages}", swz_tag, f"act:{eff_act}", *lut_feats, *lay_feats, *ep_feats],
         stage_role=StageRole.TC_SPLITK_S1 if eff_sk > 1 else StageRole.TC_GEMM, output_param_names=("O",), weight_param_names=w_pnames, launch_bounds=threads, ptr_bindings=pbinds,
     )

@@ -2273,9 +2273,8 @@ class AirModuleBuilder:
                 if isinstance(cta_traversal, CtaTraversalSpec) and cta_traversal.m_tiles == gm_nax and cta_traversal.n_tiles == gn_nax:
                     nax_trav = cta_traversal
                 else:
-                    slc_b_nax = max(4 * 1024 * 1024, int(getattr(self.cap, "slc_bytes", 32 * 1024 * 1024) or (32 * 1024 * 1024)))
                     nax_trav = solve_cta_swizzle_traversal(
-                        gm_nax, gn_nax, bm=LM, bn=LN, k_dim=max(1, int(K)), l2_bytes=slc_b_nax,
+                        gm_nax, gn_nax, bm=LM, bn=LN, k_dim=max(1, int(K)), l2_bytes=self.cap.slc_bytes,
                         quotient_gm=max(1, int(quotient_gm)), quotient_gn=max(1, int(quotient_gn)),
                         fission_epochs=max(1, int(fission_epochs)),
                         fission_m_bounds=tuple((int(a), int(b)) for a, b in fission_m_bounds) if fission_m_bounds else (),
