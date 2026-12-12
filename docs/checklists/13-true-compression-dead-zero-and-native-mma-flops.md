@@ -14,11 +14,11 @@
 
 ## Checklist Items (Committed `[ ]` A Priori)
 
-- [ ] **Z1 (Honest Certificate Metrics: Primary `weight_bpe`, Native Peak MMA `flops%` & Dead-Neuron/Outlier Reference Anchors — `gpt-6.3-astra`):**
+- [\] **Z1 (Honest Certificate Metrics: Primary `weight_bpe`, Native Peak MMA `flops%` & Dead-Neuron/Outlier Reference Anchors — `gpt-6.3-astra`):**
   1. In `bin/mesh-pareto-certify.py` and `bin/mesh_pareto_stats.py`: promote true `weight_bpe` (actual compressed weight storage bits per logical weight element, never diluted by uncoded FP32 host inputs) to the primary compression axis; separately report `encoded_act_bpe`, `host_io_bpe`, `output_bpe`, and legacy `graph_bpe`.
   2. Replace `neg_pct_bf16_roof` as the primary utilization axis with **`neg_pct_native_mma_roof`** denominated against each node's actual peak native MMA engine from `etc/node-capabilities.json` (`node.peak_native_mma_tflops()`, e.g., `209.72 TOP/s` `INT8` on M5 Ultra, `24.58 TOP/s` ANE `INT8` on M4 Pro, `839.07 TF/s` `FP4` / `419.53 TOP/s` `INT8` on SM120), alongside `physical_mma_util` (actual executed MMA products vs native engine peak) and retaining legacy BF16-relative reporting only as a secondary diagnostic! Bump `DOMAIN_SPEC_VERSION` cleanly.
   3. Add deterministic non-Gaussian dead-neuron and outlier-weight/activation reference anchors (e.g., `50% dead K + 5% outliers`, `50% dead N rows + outliers`, `50% 1e-5 near-dead bulk + outliers`) to `generate_certified_domain` so dead-neuron and outlier compression are permanently measured and certified.
-- [ ] **Z2 (Structural Zero Elimination `ATOM_ZERO`: `0 bpe` & `0 FLOPs` for Dead/Negligible K-Channels and Dead N-Rows — `gpt-6.3-astra`):**
+- [\] **Z2 (Structural Zero Elimination `ATOM_ZERO`: `0 bpe` & `0 FLOPs` for Dead/Negligible K-Channels and Dead N-Rows — `gpt-6.3-astra`):**
   1. Add `ATOM_ZERO` as a first-class measured candidate in `native_nax_codec_pool` and `contraction_strata` (pure K-space error = exact block signal energy; `0.0` weight bpe, `0.0` activation bpe, `0` MMA products, `0` encode cost — permitting approximate zeroing ONLY when its certified contraction error fits inside `ErrorBudget`!).
   2. Fix `codec_micro_ir.py`, `nax_activation.py`, `air_stratum_gemm.py`, `metal_solved_exec.py`, and `codec_optimizer.py` so `ATOM_ZERO` strata emit **0 contraction products**, **0 packed weight bytes**, and **0 activation encode work**, preserving exact K support maps through `BlockSplit`!
   3. Implement structural **dead N-row elimination** (explicit N-row support map: dead/negligible output rows store `0` weight bytes, execute `0` MMA work, and scatter/zero-fill output rows cleanly in the epilogue)!
@@ -30,3 +30,30 @@
 - [ ] **Z4 (Recover High Native `INT8 @ INT8` & Effective Super-`INT8` Silicon Utilization on M5 Ultra + Live 5-Node TB5 Certification & Independent `[X]` Sign-Offs — `gpt-6.3-astra`):**
   1. Profile `nax_activation` vs `air_stratum_gemm` GPU times separately on M5 Ultra (`studio-2`), fix `fp16_bk128` K-block barrier/spill pricing in `tile_monoid_ir.py` (so `auto54_flat` beats BF16 instead of picking `33.45 TF/s` `fp16_bk128`), and optimize `air_stratum_gemm` + `nax_activation` (`BK`/tile geometry/fused activation/amortized scale-folding/zero-skipping) to push dense `INT8` far past `54.6%` of M5 Ultra's `209.72 TOP/s` peak and push dead-neuron/outlier `auto54` past `100%` of native `INT8` peak (`> 210 TF/s` effective)!
   2. Run live 5-node TB5 certification (`bin/mesh-pareto-certify.py fleet --pools tb5 --git-rev origin/main`) and independent `gpt-6.3-astra` reviews signing `[X]` across `Z1`–`Z4` and remaining open items (`B2`/`B3`, `R4`/`R5`, `F1`–`F3`).
+
+## Z1 and Z2 evidence pending independent review
+
+Implementation `65f6ab0c8332daa165d8ebb32373840aa4e121b6`, 2026-12-12. The measurements below used an Apple M5 Max and nine Metal trials per program. Both native percentages divide mean logical throughput by the GPU INT8 peak of 131.072 TOP/s. Physical utilization counts scheduled products including packing, padding, windows and correction passes against the selected engine. These are schedule-derived counts. The host input was 32 bpe and the output was 16 bpe. Domain v12 records resident weight rate on the Pareto axis. The legacy graph rates were 19.200000 for BF16 and 14.568303 for HT.
+
+| Program | Prior weight bpe | Weight bpe | Encoded act bpe | Prior native % | Native % | Physical % | Median GPU µs | Dyadic dB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| BF16 ridge | 16 | 16 | 16 | 27.84982 | 31.33943 | 31.33943 | 1669.958 | 51.028320 |
+| HT auto54 | 8.58984375 | 8.58984375 | 8.6328125 | 16.75908 | 18.19453 | 20.46884 | 2875.333 | 55.555498 |
+| 50% dead K | 8.5875 | 2.775 | 4.45 | 1.62704 | 0.42937 | 0.37838 | 149.083 | 54.112533 |
+| 30% dead K | 8.925 | 4.2 | 6.35 | 0.27823 | 0.05007 | 0.09763 | 159.375 | 54.134818 |
+| 70% dead K | 8.925 | 2.4 | 2.95 | 0.27526 | 0.17989 | 0.09894 | 44.417 | 54.687873 |
+| 50% dead N | 8.925 | 4.625 | 8.9 | 0.27282 | 0.27718 | 0.16631 | 28.792 | 55.447758 |
+| 50% near-dead K | 9.525 | 3.7 | 5.05 | 0.36791 | 0.11806 | 0.08854 | 67.875 | 54.329268 |
+| All zero | — | 0 | 0 | — | 0.77976 | 0.00000 | 10.042 | exact |
+
+The prior column uses the original main checkout at `a76264378` with the same v12 FP32 operands. The forensic figures above came from different operands. The ridge shapes were M2048 N4096 K4096. The 50% dead K case was M128 N256 K1280. The other sparse cases were M64 N128 K640. The 30% and 70% variants used the near-dead reference with 192 and 448 exact zeros and zero dead energy. The near-dead case used 320 columns with weight amplitude scaled by the square root of 1e-5. All five cases had 5% shared 30× outliers. All five passed the 0.001995 relative RMSE budget. For the two ridge cases the dyadic verifier samples a Cartesian subset. It covers every output for these smaller cases.
+
+The four K masks selected zero widths 640, 192, 448 and 320 respectively. Each contributes zero streams and products. The compression-first choice among certified zero splits reduced native throughput on these cases. The mixed-radix live bulk incurs extra windows. Full-zero lowering emitted one output dispatch with zero physical MACs and zero resident bytes. A permuted 64-zero / 64-BF16 / 64-zero split retained all 192 positions and emitted one product and one activation stream.
+
+The N map reduced the grid from four to two 32-column tiles per M tile. All 8,192 outputs were bit-identical to the full-row execution of the same codec. All 4,096 omitted cells were exactly zero. Storage fell from 91,392 to 47,360 bytes including shared permutation and alignment costs. In an additional measurement with those rows scaled to 1e-6 of live rows, 64 remained active and dyadic SNR was 55.541006 dB. The compiler bounded relative RMSE at 0.0016794681.
+
+Ran `PYTHONPATH=compiler:bin:/tmp ~/vllm/.venv/bin/python -Bu -` with in-memory `generate_certified_domain`, `_certify_single_program`, `compile_to_solved_tile_graph` and `CompiledMetalSolvedGraph.run`. Checked the six requested node peaks from the capabilities registry, including M4 Pro GPU 6.5536 and ANE 24.576. Only the M5 Max executed these Metal programs.
+
+Used the same interpreter with external drivers `/tmp/s1ref.py` (five and twelve ranks, 61/61 and 62/62 FP32 reference builds), `/tmp/mega_checks.py` (correlated INT8 relative MSE 9.476607659087932e-9), `/tmp/s1g.py` restricted to m = 5 (Garner FP32 relative error 8.282308527896021e-8), and `/tmp/s3proof.py C` (15/15 alpha-renaming comparisons on Metal 256³). Inline overlapping same-name allocation gave 26/26 distinct BufferRole offsets matching GraphMemoryLayout. Temporary-output py_compile covered 58 files. `ruff check --no-cache --select F821,F811 compiler/mesh_compiler bin/*.py` and `git diff --check` passed.
+
+`bin/mesh-pareto-certify.py history` read the existing ledger. `compare` processed 11 historical pairs and returned 1 for seven historical regressions. A round-trip in-memory v12 entry compared against a prior M5 Max certificate returned DOMAIN_MISMATCH. No fleet run or ledger append was performed.
