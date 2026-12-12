@@ -19,7 +19,7 @@ from .codec_algebra import CodecExpr, ATOM_WIRE_BF16, ATOM_FP32, codec_expr_tag,
 
 from collections.abc import Mapping, Sequence
 import ctypes
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import hashlib
 import struct
 from threading import Lock
@@ -468,14 +468,13 @@ class Mesh0AotSession:
         stat = probe_live_mesh0_stat()
         smap = (stat.get("map") or {}) if (isinstance(stat, dict) and stat.get("up")) else {}
         default_tr = "direct-nhi" if c.is_direct_nhi else "ibv"
-        pair_meta: dict[tuple[int, int], tuple[int, str]] = {}
+        pair_meta: dict[tuple[int, int], list[tuple[int, str]]] = {}
         for e in (smap.get("links") or ()):
             if isinstance(e, (list, tuple)) and len(e) >= 2:
                 a, b = int(e[0]), int(e[1])
                 bps = int(e[2]) if (len(e) > 2 and e[2] is not None and float(e[2]) > 0.0) else 40_000_000_000
                 tr = str(e[3]).strip().lower() if (len(e) > 3 and e[3] is not None and str(e[3]).strip()) else default_tr
-                pair_meta[(min(a, b), max(a, b))] = (bps, tr)
-        default_bps = 80_000_000_000 if any(v[0] >= 60_000_000_000 for v in pair_meta.values()) else 40_000_000_000
+                pair_meta.setdefault((min(a, b), max(a, b)), []).append((bps, tr))
         profiles = []
         links, lid = [], 0
         for u in range(self.world_size):
@@ -483,11 +482,12 @@ class Mesh0AotSession:
                 if (nc := min(int(self._adj[u][v]), int(self._adj[v][u]))) <= 0:
                     continue
                 nu, nv = int(self.rank_nodes[u]), int(self.rank_nodes[v])
-                bps, tr = pair_meta.get((min(nu, nv), max(nu, nv)), (default_bps, default_tr))
-                prof = resolve_transport_profile(bps, tr)
-                profiles.append(prof)
-                bw, lat = prof.rate_gbs, prof.latency_us
+                cables = pair_meta.get((min(nu, nv), max(nu, nv)), ())
                 for ci in range(nc):
+                    bps, tr = cables[ci] if ci < len(cables) else (40_000_000_000, default_tr)
+                    prof = resolve_transport_profile(bps, tr)
+                    profiles.append(prof)
+                    bw, lat = prof.rate_gbs, prof.latency_us
                     for s_n, d_n in ((nu, nv), (nv, nu)):
                         links.append(InterconnectLink(f"aot_c{ci:02d}_n{s_n}_to_n{d_n}_{lid}", tr, bw, lat, True, 8, s_n, d_n, 0, 0, bw, bw, TransferMechanism.TB5_MESH0_RDMA_WRITE, SyncDomain.MTL_SHARED_EVENT))
                     lid += 1
@@ -501,8 +501,7 @@ class Mesh0AotSession:
         if node_arch is not None:
             for nid in self.rank_nodes:
                 arches.setdefault(int(nid), node_arch)
-        modeled = DmaDriverCaps.from_transport_profiles(profiles, structural=live_caps)
-        live_caps = replace(modeled, lane_wr_depth=live_caps.lane_wr_depth)
+        live_caps = DmaDriverCaps.from_transport_profiles(profiles, structural=live_caps)
         return InterconnectFabric("live_mesh0_aot", tuple(links), dma_caps=live_caps, node_arches=arches), live_caps, self.rank_nodes
 
     def register_crossing(

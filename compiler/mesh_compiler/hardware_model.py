@@ -985,8 +985,8 @@ def resolve_transport_profile(bandwidth_bps: int | float, transport: str = "ibv"
     kind = _TRANSPORT_ALIASES.get(tr_key) or TransportKind(tr_key)
     bw, bw_i = float(bandwidth_bps), max(0, int(round(float(bandwidth_bps))))
     nom_gbs, g_lbl = max(0.05, (bw / 8e9) * 0.948), max(1, int(round(bw / 1e9)))
-    if kind in (TransportKind.IBV, TransportKind.NHI_ALIAS):
-        wire_kind = TransportKind.POINT_TO_POINT_RDMA if kind == TransportKind.IBV else TransportKind.POINT_TO_POINT_EL0_NHI
+    if kind in (TransportKind.IBV, TransportKind.NHI_ALIAS, TransportKind.POINT_TO_POINT_RDMA, TransportKind.POINT_TO_POINT_EL0_NHI):
+        wire_kind = TransportKind.POINT_TO_POINT_RDMA if kind in (TransportKind.IBV, TransportKind.POINT_TO_POINT_RDMA) else TransportKind.POINT_TO_POINT_EL0_NHI
         profile = _match_fleet_profile((wire_kind,), bw) or _match_fleet_profile((wire_kind,), 0)
         if profile is not None:
             if not bw_i or profile.bandwidth_bps == bw_i:
@@ -1029,7 +1029,8 @@ class DmaDriverCaps:
     def from_transport_profiles(cls, profiles: Sequence[TransportProfile], *, structural: DmaDriverCaps | None = None) -> DmaDriverCaps:
         base, profs = structural if structural is not None else cls(), tuple(profiles)
         if not profs: return replace(base)
-        return replace(base, lane_wr_depth=min(max(1, int(p.lane_wr_depth)) for p in profs), hop_alpha_us=max(p.eff_hop_alpha_us for p in profs), doorbell_alpha_us=max(p.doorbell_alpha_us for p in profs), db_gather_alpha_us=max(p.db_gather_alpha_us for p in profs))
+        depth = min(max(1, int(p.lane_wr_depth)) for p in profs)
+        return replace(base, lane_wr_depth=min(depth, structural.lane_wr_depth) if structural else depth, hop_alpha_us=max(p.eff_hop_alpha_us for p in profs), doorbell_alpha_us=max(p.doorbell_alpha_us for p in profs), db_gather_alpha_us=max(p.db_gather_alpha_us for p in profs))
     @classmethod
     def from_mesh_stat(cls, stat: Mapping[str, Any]) -> DmaDriverCaps:
         dc = stat.get("dma_caps")

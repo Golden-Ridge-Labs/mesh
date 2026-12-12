@@ -319,9 +319,10 @@ class InterconnectFabric:
                 arches[int(nid_k)] = fallback_node_arch
         for st in stats:
             cur_s = DmaDriverCaps.from_mesh_stat(st)
-            if raw_s is None or int(cur_s.lane_wr_depth) > int(raw_s.lane_wr_depth):
+            if raw_s is None or int(cur_s.lane_wr_depth) < int(raw_s.lane_wr_depth):
                 raw_s = cur_s
             lnode = int(st.get("node", 0))
+            paired: dict[tuple[int, int], list[tuple[int, str]]] = {}
             for pr in st.get("peers") or ():
                 if not isinstance(pr, Mapping):
                     continue
@@ -334,6 +335,8 @@ class InterconnectFabric:
                 tr = str(pr.get("transport", "")).strip().lower()
                 tn = "direct-nhi" if tr in ("direct-nhi", "direct_nhi", "nhi") else (tr or "ibv")
                 pair = (min(lnode, pn), max(lnode, pn))
+                if (bps := int(pr.get("bandwidth") or 0)) > 0:
+                    paired.setdefault(pair, []).append((bps, tn))
                 if pair not in peer_tr or tn == "direct-nhi":
                     peer_tr[pair] = tn
             local_pair_links: dict[tuple[int, int], list[tuple[int, str]]] = {}
@@ -347,6 +350,8 @@ class InterconnectFabric:
                     raise ValueError(f"InterconnectFabric.from_mesh_stat link ({u}, {v}) missing positive rate_bps; refusing hardcoded default")
                 tr_e = str(e[3]).strip().lower() if (len(e) > 3 and e[3] is not None and str(e[3]).strip()) else peer_tr.get((u, v), "ibv")
                 local_pair_links.setdefault((u, v), []).append((int(e[2]), tr_e))
+            for pair, cables in paired.items():
+                local_pair_links.setdefault(pair, cables)
             for pair, elist in local_pair_links.items():
                 if len(elist) > len(map_links_seen.get(pair, ())):
                     map_links_seen[pair] = elist
@@ -381,15 +386,26 @@ class InterconnectFabric:
             if pair in map_links_seen and not bool(ex.get("allow_parallel", False)):
                 continue
             trn = str(ex.get("transport", "tb4_ip")).strip().lower()
-            profile = {"pcie_gen5_x16": "pcie5_p2p", "nic_rail_tcp_zerocopy": "tcp"}.get(trn, trn)
+            profile = {"pcie_gen5_x16": "pcie5_p2p", "cuda_ipc": "pcie5_p2p",
+                       "nic_rail_tcp_zerocopy": "tcp", "nic_rail": "tcp"}.get(trn, trn)
             prof = resolve_transport_profile(int(ex.get("bandwidth_bps") or 0), profile)
             profs.append(prof)
             bw, lat = prof.rate_gbs, prof.latency_us
-            mech = TransferMechanism.POSTED_P2P_WRITE if "pcie" in trn else TransferMechanism.TB5_MESH0_RDMA_WRITE
+            p2p = prof.kind in (TransportKind.PCIE_P2P, TransportKind.NVLINK)
+            if p2p:
+                trn = TransportKind.CUDA_IPC if trn == "cuda_ipc" else prof.kind
+                mech, sync = TransferMechanism.POSTED_P2P_WRITE, SyncDomain.SYS_RELEASE_ACQUIRE
+            else:
+                trn = TransportKind.NIC_RAIL if trn == "nic_rail_tcp_zerocopy" else trn
+                mech, sync = TransferMechanism.HOST_PINNED_SOCKET_RAIL, SyncDomain.HOST_PINNED_DOORBELL
+                if (bps := int(ex.get("bandwidth_bps") or 0)) > 0:
+                    bw = bps / 8e9
+                    if profile == "tcp" and (mtu := int(ex.get("mtu") or 0)) > 0:
+                        bw *= mtu / (mtu + 38)
             links.extend(
                 InterconnectLink(
                     f"live_ex{link_idx}_n{s}_to_n{d}", trn, bw, lat, True,
-                    int(num_virtual_channels), s, d, 0, 0, bw, bw, mech, SyncDomain.SYS_RELEASE_ACQUIRE,
+                    int(num_virtual_channels), s, d, 0, 0, bw, bw, mech, sync,
                 )
                 for s, d in ((u, v), (v, u))
             )
