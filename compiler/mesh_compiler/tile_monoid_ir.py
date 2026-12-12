@@ -1576,13 +1576,16 @@ def _evaluate_candidate_plan(
             barriers = schedule.barrier_count()
             t_sync_us = cu_waves * barriers * cu.barrier_latency_cycles / (cu.clock_ghz * 1e3)
             scratch_bytes = sum(w.scratch_bytes for w in products)
-            t_smem_us = prog.batch * scratch_bytes / (_nax_sram_bytes_per_us(node) * chip_bw_frac * occ_eff)
+            sram_bw = _nax_sram_bytes_per_us(node) * chip_bw_frac * occ_eff
+            t_smem_us = prog.batch * scratch_bytes / sram_bw
             can_overlap = all(cu.mma_for(w.operand).concurrent_with_alu for w in products) and not any(
                 st.weight_bits < 8 for st in transducer.strata)
             # A scale fold depends on the completed dot and precedes reuse of
             # its tensor. Charge that portion outside concurrent MMA issue.
             fold_us = prog.batch * schedule.fold_ops() / (alu_tf * occ_eff * wave_eff * 1e6)
-            t_comp = (max(t_mma, t_alu) if can_overlap else t_mma + t_alu) + fold_us + t_sync_us
+            fold_io_us = prog.batch * schedule.fold_sram_bytes() / sram_bw
+            issue_us = max(t_mma, t_alu) if can_overlap else t_mma + t_alu
+            t_comp = max(issue_us + fold_us, t_mma + fold_io_us) + t_sync_us
         elif is_offload:
             if transducer is None:
                 return None

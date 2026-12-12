@@ -66,6 +66,7 @@ class ProductSchedule:
     operand: HwOperand
     scale_planes: int
     direct_scale: bool
+    fold_sram_bytes_per_tile: int
 
     def physical_mma_macs(self) -> int:
         return self.tiles * self.native_mma_instructions_per_tile * self.mma_m * self.mma_n * self.mma_k
@@ -98,6 +99,9 @@ class ScheduledTileProgram:
     def fold_ops(self) -> int:
         """Cooperative tensor element visits across the grid, excluding publication."""
         return sum(p.tiles * p.fold_elements_per_tile for p in self.products)
+
+    def fold_sram_bytes(self) -> int:
+        return sum(p.tiles * p.fold_sram_bytes_per_tile for p in self.products)
 
     def unpack_ops(self) -> int:
         return sum(p.unpack for p in self.products)
@@ -321,11 +325,16 @@ def schedule_stratum_contraction(
         data_a = ceil(m / rp) * ceil(k * ab / 8) * passes * elem + m * scale_count * sa
         data_w = ceil(active / cp) * ceil(k * wb / 8) * passes * elem + active * scale_count * sw
         data_w += (w.codec.lut_entries if lut else 0) + active * blocks * w.sparse_count * 5
+        # Each non-direct fold reads both scale planes. A fused residual
+        # reuses the base pair and reads one extra pair. Exchange writes
+        # and reads one FP32 value for each redistributed element.
+        scale_pairs = 0 if direct else planes * (2 if fused else 1)
+        fold_bytes = 0 if is_sm120 else folds * bm * bn * 2 * 4 * (scale_pairs + exchange)
         products.append(ProductSchedule(
             i, term.a_stratum, term.w_stratum, k, block, chunk, am, an, ak, window, subdivisions,
             blocks, ceil(block / chunk), atoms * issues * passes, ab, wb, lut, w.sparse_count,
             ceil(barriers / blocks), folds * bm * bn, exchange, stage, tiles, barriers, ops,
-            0 if ax in seen_a else data_a, 0 if wx in seen_w else data_w, operand, planes, direct))
+            0 if ax in seen_a else data_a, 0 if wx in seen_w else data_w, operand, planes, direct, fold_bytes))
         seen_a.add(ax)
         seen_w.add(wx)
     return ScheduledTileProgram(m, n, bm, bn, gm, gn, split_k, sram_bytes,
