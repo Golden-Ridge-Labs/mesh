@@ -165,6 +165,9 @@ class _MicroIRMixin:
     def to_micro_ir(self, *, direction: Direction = Direction.DECODE, skip_fwht: bool = False) -> Any:
         return lower_to_micro_ir(self, direction=direction, skip_fwht=skip_fwht)  # type: ignore[arg-type]
     def unwrap_transforms(self) -> UnwrappedCodecExpr:
+        return self._unwrapped
+    @cached_property
+    def _unwrapped(self) -> UnwrappedCodecExpr:
         return unwrap_codec_transforms(self)  # type: ignore[arg-type]
 
 _ATOM_STRUCTURES: dict[AtomKind, CodecStructure] = {
@@ -3060,6 +3063,21 @@ def _solve_joint_bilinear_blocksplit(
     return out
 
 
+def operand_frontiers(node, *, m, n, k, channel_energies, tensor_moments_a, tensor_moments_w,
+                      depth_L, temperature, require_measured, depth_idx):
+    def domain(width, moments):
+        return solve_compositional_codec_dp(
+            node, m=m, n=width, k=k, channel_energies=channel_energies, tensor_moments=moments,
+            depth_L=depth_L, depth_idx=depth_idx, temperature=temperature, require_measured=require_measured)
+    fa = domain(k, tensor_moments_a)
+    fw = fa if n == k and tensor_moments_a is tensor_moments_w else domain(n, tensor_moments_w)
+    extra = _solve_joint_bilinear_blocksplit(
+        fa, fw, node=node, channel_energies=channel_energies, tensor_moments_a=tensor_moments_a,
+        tensor_moments_w=tensor_moments_w, m=m, n=n, k=k, depth_L=depth_L, temperature=temperature,
+    ) if channel_energies is not None else ()
+    return fa, fw, extra
+
+
 def solve_operand_tuple_dp(
     node_arch: str | NodeArch, *, m: int = 8, n: int = 4096, k: int = 4096, max_kl: float = 0.01,
     tensor_moments_a: TensorMoments | None = None, tensor_moments_w: TensorMoments | None = None,
@@ -3068,8 +3086,11 @@ def solve_operand_tuple_dp(
     require_measured: bool = False,
 ) -> tuple[OperandTupleChoice, ...]:
     node = resolve_target_node(node_arch)
-    fa = solve_compositional_codec_dp(node, channel_energies=channel_energies, tensor_moments=tensor_moments_a, m=m, n=k, k=k, depth_L=depth_L, temperature=temperature, require_measured=require_measured)
-    fw = fa if n == k and tensor_moments_a is tensor_moments_w else solve_compositional_codec_dp(node, channel_energies=channel_energies, tensor_moments=tensor_moments_w, m=m, n=n, k=k, depth_L=depth_L, temperature=temperature, require_measured=require_measured)
+    fa, fw, extra = operand_frontiers(
+        node, m=m, n=n, k=k, channel_energies=channel_energies, tensor_moments_a=tensor_moments_a,
+        tensor_moments_w=tensor_moments_w, depth_L=depth_L, temperature=temperature,
+        require_measured=require_measured, depth_idx=0,
+    )
     def layout(expr):
         core = expr.unwrap_transforms().core
         if isinstance(core, BlockSplitSum):
@@ -3085,13 +3106,6 @@ def solve_operand_tuple_dp(
         return tuple(w for w, wk in weights if key is None or wk is None or key == wk)
 
     pairs = ((pa.expr, w) for pa in fa for w in compatible(layout(pa.expr)))
-    extra: list[tuple[BlockSplitSum, BlockSplitSum]] = []
-    if channel_energies is not None and len(channel_energies) == k and k >= 128 and (k % 64) == 0:
-        extra = _solve_joint_bilinear_blocksplit(
-            fa, fw, node=node, channel_energies=channel_energies,
-            tensor_moments_a=tensor_moments_a, tensor_moments_w=tensor_moments_w,
-            m=m, n=n, k=k, align_k=64, depth_L=depth_L, temperature=temperature,
-        )
     score = _bilinear_scorer(node, m, n, k, trunc_stage, channel_energies, tensor_moments_a, tensor_moments_w, depth_L, temperature)
     raw: list[OperandTupleChoice] = []
     seen_p: set[tuple[CodecExpr, CodecExpr]] = set()

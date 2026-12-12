@@ -47,12 +47,12 @@ from .codec_algebra import (
     ATOM_FP4_E2M1, ATOM_FP8_E4M3, ATOM_FP16, ATOM_FP32, ATOM_INT4, ATOM_INT6, ATOM_INT8, ATOM_WIRE_BF16, ATOM_ZERO,
     IDENTITY_BASIS, AtomKind, BilinearPairSpec, BilinearTermExpr, BlockSplitSum, BlockStratum, CodecAtom, CodecExpr, DataDomain, ResidualCode, SubspaceSplitSum,
     DiagonalGauge, KVCacheCodec, MixedRadixPack, OrthoBasis, OrthoKind, OrthoWrap, OzakiCrtCode,
-    RAD_FWHT64_BASIS, RadixSpec, RecurrentCarryCodec, SparseOutlierSplit,
+    RAD_FWHT64_BASIS, MeasurementKey, RadixMeasurement, RadixSpec, RecurrentCarryCodec, SparseOutlierSplit,
     OutputRowSupport, StreamLutCode, TensorMoments, WaterfillingBreakpointTable, antithetic_fwht64_basis, calibrate_kl_from_mse, codec_expr_structure,
     recover_walsh_row64, resolve_k_axis_block_split_strata, walsh_row_mask64,
     effective_bpe, evaluate_bilinear_pair, evaluate_operator_moments, wire_codec_times_us,
     is_forbidden_dense_int8_codec, is_homomorphic_for_monoid, lower_expr_to_descriptor, LowRankSupport, price_chain_homomorphic_flow,
-    solve_compositional_codec_dp, solve_operand_tuple_dp, synthesize_waterfilling_breakpoint_table, to_bilinear_terms,
+    solve_compositional_codec_dp, operand_frontiers, synthesize_waterfilling_breakpoint_table, to_bilinear_terms,
     unwrap_codec_transforms,
 )
 from .fabric_flow_ir import (
@@ -440,6 +440,26 @@ class PhysicalEdgeRepr:
     @property
     def q_max(self) -> int:
         return self.data_stream.q_max
+
+    @property
+    def restricted_digit(self) -> bool:
+        if not self.is_i8:
+            return False
+        leaf = _codec_leaf(self.codec)
+        return self.is_radix_packed or isinstance(leaf, MixedRadixPack) or self.q_max != _leaf_atom_and_scales(leaf)[1]
+
+    def activation_mse(self, width, moments, energies):
+        if self.restricted_digit:
+            block = self.has_blk64_scale and not self.has_row_scale
+            if moments is not None:
+                key = MeasurementKey(RadixMeasurement(2 * self.q_max + 1, block), self.is_fwht64)
+                if (mse := moments.lookup_measured_mse(key)) is not None:
+                    return mse
+            # ||x-Qx||² / ||x||² ≤ min(1, span / (4q²)) for peak-scaled RTN.
+            span = min(width, 64) if block else width
+            return min(1.0, span / (4 * self.q_max**2))
+        return evaluate_operator_moments(self.codec, channel_energies=energies, tensor_moments=moments,
+                                         k_dim=width).rel_mse()
 
     @property
     def has_row_scale(self) -> bool:
@@ -836,6 +856,13 @@ class _NodeSpec:
     ir_node: IRNode | None = field(default=None, compare=False)
     index_pullback: LayoutMorphism | None = None
     rhs_is_parameter: bool = False
+
+
+def _activation_digits(codec):
+    mr = _extract_mixed_radix_from_codec(codec)
+    if mr is None:
+        return (1, 1), _leaf_atom_and_scales(ATOM_INT8)[1]
+    return ((mr.row_pack, mr.base_a) if mr.row_pack > 1 else (1, 1)), mr.q_a_max
 
 
 def _extract_mixed_radix_from_codec(wc: Any) -> MixedRadixPack | None:
@@ -1260,14 +1287,9 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
     if w_osplit == 0 and tspec_w is not None and ExecCodomain.I8 in tspec_w.legal_codomains and tspec_w.k_hi > 0:
         w_osplit = int(tspec_w.k_hi)
     raw_rp = ad.radix_pack
-    mr_wc = _extract_mixed_radix_from_codec(eff_wc) if (is_contraction and not w_zero) else None
-    if isinstance(raw_rp, (tuple, list)) and len(raw_rp) == 2:
-        w_rp = (max(1, int(raw_rp[0])), max(1, int(raw_rp[1])))
-    elif mr_wc is not None and int(mr_wc.row_pack) > 1:
-        w_rp = (int(mr_wc.row_pack), max(2, int(mr_wc.base_a)))
-    else:
-        w_rp = (1, 1)
-    w_qa = max(1, min(127, int(mr_wc.q_a_max))) if mr_wc is not None else 127
+    w_rp, w_qa = _activation_digits(eff_wc if is_contraction and not w_zero else None)
+    if raw_rp is not None:
+        w_rp = tuple(raw_rp)
     raw_sg = ad.egraph_shared_gauge_group
     w_sg = tuple(str(x) for x in raw_sg if str(x)) if isinstance(raw_sg, (tuple, list)) else ()
     im_pres_last = _index_map_preserves_last_axis(op, ir_node, fin, fout)
@@ -1974,68 +1996,28 @@ def _node_legal_input_states(spec: _NodeSpec, legal: list[PhysicalEdgeRepr], nod
             if isinstance(w_core_bs, BlockSplitSum) else ()
         )
         w_bs_perm = tuple(w_core_bs.perm_indices) if isinstance(w_core_bs, BlockSplitSum) else ()
-        def _is_aligned_bs_or_mr_act(st_a: PhysicalEdgeRepr) -> bool:
-            ac = st_a.codec.unwrap_transforms().core
-            if isinstance(ac, BlockSplitSum) and w_bs_widths:
-                a_widths = tuple(int(st.width) for st in ac.strata if int(st.width) > 0)
-                phys_rp_ok = (st_a.radix_pack == eff_rp) if eff_rp != (1, 1) else (not st_a.is_radix_packed)
-                phys_qa_ok = (st_a.q_max == eff_qa) if (eff_qa < 127 and st_a.is_i8) else (st_a.q_max in (31, 127) or not st_a.is_i8)
-                phys_hi_ok = (
-                    ((st_a.outlier_split_k == spec.w_outlier_split_k) if st_a.is_i8 else (not st_a.has_outlier_split))
-                    if spec.w_outlier_split_k > 0 else (not st_a.has_outlier_split)
-                )
-                return (
-                    a_widths == w_bs_widths
-                    and tuple(ac.perm_indices) == w_bs_perm
-                    and phys_rp_ok
-                    and phys_qa_ok
-                    and phys_hi_ok
-                    and (st_a.is_fwht64 if spec.w_is_had else st_a.is_identity_basis)
-                )
-            if isinstance(ac, MixedRadixPack) and use_mr_i8 and isinstance(w_core_bs, MixedRadixPack):
-                phys_rp_ok = (st_a.radix_pack == eff_rp) if eff_rp != (1, 1) else (not st_a.is_radix_packed)
-                phys_qa_ok = (st_a.q_max == eff_qa)
-                return (
-                    st_a.is_i8
-                    and int(ac.row_pack) == int(w_core_bs.row_pack)
-                    and int(ac.base_a) == int(w_core_bs.base_a)
-                    and int(ac.q_a_max) == int(w_core_bs.q_a_max)
-                    and phys_rp_ok
-                    and phys_qa_ok
-                    and (st_a.is_fwht64 if spec.w_is_had else st_a.is_identity_basis)
-                )
-            return False
-        def _is_dynamic_bs_or_mr(st_a: PhysicalEdgeRepr) -> bool:
-            return isinstance(st_a.codec.unwrap_transforms().core, (BlockSplitSum, MixedRadixPack))
-        basis_pool = [
-            s for s in legal
-            if not isinstance(s.codec.unwrap_transforms().core, OzakiCrtCode)
-            and (
-                _is_aligned_bs_or_mr_act(s)
-                if _is_dynamic_bs_or_mr(s)
-                else (
-                    ((s.is_fwht64 and (not isinstance(s.basis, Fwht64Basis) or (int(s.basis.walsh_row) & 63) in (0, int(spec.layer_idx) & 63))) if spec.w_is_had else s.is_identity_basis)
-                    and (s.radix_pack == eff_rp if eff_rp != (1, 1) else not s.is_radix_packed)
-                    and (s.q_max == eff_qa if (eff_qa < 127 and s.is_i8) else (s.q_max in (31, 127) or not s.is_i8))
-                    and (
-                        ((s.outlier_split_k == spec.w_outlier_split_k) if s.is_i8 else (not s.has_outlier_split))
-                        if spec.w_outlier_split_k > 0 else (not s.has_outlier_split)
-                    )
-                )
-            )
-        ]
-        filt = [
-            s for s in basis_pool
-            if (
-                _is_aligned_bs_or_mr_act(s)
-                if _is_dynamic_bs_or_mr(s)
-                else (
-                    s.exec_codomain in legal_cds
-                    and (s.has_row_scale if s.exec_codomain == ExecCodomain.I8 else True)
-                    and (not s.is_quantized or not is_forbidden_dense_int8_codec(s.codec) or s.is_radix_packed or s.has_outlier_split)
-                )
-            )
-        ]
+        def matches(s):
+            ac = s.codec.unwrap_transforms().core
+            if isinstance(ac, OzakiCrtCode) or s.radix_pack != eff_rp:
+                return False
+            if not (s.is_fwht64 if spec.w_is_had else s.is_identity_basis):
+                return False
+            if isinstance(ac, MixedRadixPack):
+                return (use_mr_i8 and isinstance(w_core_bs, MixedRadixPack) and s.is_i8 and s.q_max == eff_qa
+                        and ac.row_pack == w_core_bs.row_pack and ac.base_a == w_core_bs.base_a
+                        and ac.q_a_max == w_core_bs.q_a_max)
+            if s.outlier_split_k != (spec.w_outlier_split_k if s.is_i8 else 0):
+                return False
+            if s.is_i8 and (s.q_max != eff_qa if eff_qa < 127 else s.q_max not in (31, 127)):
+                return False
+            if isinstance(ac, BlockSplitSum):
+                return (bool(w_bs_widths) and tuple(st.width for st in ac.strata if st.width > 0) == w_bs_widths
+                        and tuple(ac.perm_indices) == w_bs_perm)
+            return (s.exec_codomain in legal_cds and (not s.is_i8 or s.has_row_scale)
+                    and (not s.is_fwht64 or (s.basis.walsh_row & 63) in (0, spec.layer_idx & 63))
+                    and (not s.is_quantized or not is_forbidden_dense_int8_codec(s.codec)
+                         or s.is_radix_packed or s.has_outlier_split))
+        filt = [s for s in legal if matches(s)]
         if pinned_in is not None and pinned_in in filt:
             prequant_alts = [
                 s for s in filt
@@ -2166,9 +2148,7 @@ def _spec_with_weight_codec(sp: _NodeSpec, wc: CodecExpr | None, node: NodeArch)
     w_bdom = None if w_zero else MixedTensorDomain.from_codec_expr(wc, sp.k)
     tspec_w = lower_codec_to_transducer(wc, sp.k, node, skip_fwht=w_had) if not w_zero else None
     w_osplit = int(tspec_w.k_hi) if (tspec_w is not None and ExecCodomain.I8 in tspec_w.legal_codomains and tspec_w.k_hi > 0) else 0
-    mr_wc = _extract_mixed_radix_from_codec(wc) if not w_zero else None
-    w_rp = (int(mr_wc.row_pack), max(2, int(mr_wc.base_a))) if (mr_wc is not None and int(mr_wc.row_pack) > 1) else (1, 1)
-    w_qa = max(1, min(127, int(mr_wc.q_a_max))) if mr_wc is not None else 127
+    w_rp, w_qa = _activation_digits(wc if not w_zero else None)
     return dc_replace(sp, w_is_had=w_had, w_is_f32=w_f32, w_is_zero=w_zero, weight_codec=wc, eff_weight_codec=wc, weight_b_domain=w_bdom, w_outlier_split_k=w_osplit, w_radix_pack=w_rp, w_q_a_max=w_qa)
 
 
@@ -2206,67 +2186,16 @@ def _extract_contract_telemetry(
     )
 
 
-def _compute_jacobian_contract_allocations(
-    specs: Sequence[_NodeSpec],
-    ir_graph: MeshIRGraph,
-    node: NodeArch,
-    *,
-    error_budget: ErrorBudget | None,
-    edge_codec_constraints: Mapping[str, Sequence[CodecExpr]] | None,
-) -> tuple[dict[int, float], dict[int, CodecExpr]]:
-    """Jacobian sensitivities seed the search without partitioning its feasible set."""
+def _contract_sensitivities(specs: Sequence[_NodeSpec], graph: MeshIRGraph) -> dict[int, float]:
+    from .codec_optimizer import LayerCodecSpec, compute_depthwise_sensitivity
+    md = graph.metadata
     contracts = [sp for sp in specs if isinstance(sp.op, ContractOp) and not sp.w_is_zero]
-    if not contracts:
-        return {}, {}
-    from .codec_algebra import NoFeasiblePlanError
-    from .codec_optimizer import LayerCodecSpec, compute_depthwise_sensitivity, optimize_network_codecs
-    md = ir_graph.metadata if isinstance(ir_graph.metadata, Mapping) else {}
-    raw_specs: list[LayerCodecSpec] = []
-    idx_by_name: dict[str, int] = {}
-    for pos_i, sp in enumerate(contracts):
-        _we, tm_a, tm_w, ch_e = _extract_contract_telemetry(sp, ir_graph)
-        l_idx = int(sp.layer_idx) if int(sp.layer_idx) >= 0 else pos_i
-        ch_norms = tuple(math.sqrt(max(0.0, float(v))) for v in ch_e) if ch_e is not None else None
-        raw_specs.append(
-            LayerCodecSpec(
-                name=sp.node_id, layer_idx=l_idx, m=max(1, sp.m), n=max(1, sp.n), k=max(1, sp.k),
-                channel_norms=ch_norms, tensor_moments=tm_w, act_moments=tm_a,
-            )
-        )
-        idx_by_name[sp.node_id] = sp.idx
+    layers = [LayerCodecSpec(sp.node_id, sp.layer_idx, sp.m, sp.n, sp.k) for sp in contracts]
     weighted = compute_depthwise_sensitivity(
-        raw_specs,
-        layer_scalars=md.get("layer_scalars"),
-        branch_gains=md.get("branch_gains"),
+        layers, layer_scalars=md.get("layer_scalars"), branch_gains=md.get("branch_gains"),
         empirical_sensitivities=md.get("empirical_sensitivities"),
     )
-    sens_by_idx: dict[int, float] = {idx_by_name[ls.name]: max(1e-3, float(ls.fisher_sensitivity)) for ls in weighted}
-    net_seeds: dict[int, CodecExpr] = {}
-    if error_budget is not None and error_budget.min_witness_tier is not WitnessTier.EXACT:
-        # Seed network-wide Jacobian-optimal discrete Pareto allocation for multi-layer unpinned graphs.
-        unpinned_ws = [
-            ls for ls in weighted
-            if ls.k >= 64 and (ls.k % 64) == 0
-            and not isinstance(specs[idx_by_name[ls.name]].weight_codec, CodecExpr)
-            and not (
-                edge_codec_constraints
-                and (ir_nd := specs[idx_by_name[ls.name]].ir_node) is not None
-                and any(inp in edge_codec_constraints for inp in ir_nd.inputs[1:] if inp is not None)
-            )
-        ]
-        if len(unpinned_ws) > 1 and float(error_budget.max_total_kl) > 0.0:
-            try:
-                net_plan = optimize_network_codecs(
-                    unpinned_ws, target=node, max_avg_bpe=None, max_total_kl=float(error_budget.max_total_kl),
-                    temperature=float(error_budget.temperature),
-                )
-            except NoFeasiblePlanError:
-                net_plan = None
-            if net_plan is not None and net_plan.feasible:
-                for asgn in net_plan.assignments:
-                    if asgn.name in idx_by_name:
-                        net_seeds[idx_by_name[asgn.name]] = asgn.expr
-    return sens_by_idx, net_seeds
+    return {sp.idx: layer.fisher_sensitivity for sp, layer in zip(contracts, weighted, strict=True)}
 
 
 def _nax_contraction_moments(sp: _NodeSpec, graph: MeshIRGraph, node: NodeArch) -> TensorMoments | None:
@@ -2305,8 +2234,7 @@ class ActivationWaterfilling:
 
 
 
-_unmeasured_pairs = air_cache(16, 0)(solve_operand_tuple_dp)
-_unmeasured_codecs = air_cache(16, 0)(solve_compositional_codec_dp)
+_unmeasured_domains = air_cache(16, 0)(operand_frontiers)
 
 
 def _weight_codec_candidates_for_node(
@@ -2315,7 +2243,6 @@ def _weight_codec_candidates_for_node(
     edge_codec_constraints: Mapping[str, Sequence[CodecExpr]] | None,
     n_contracts: int,
     hessian_trace: float = 1.0,
-    net_seed_codec: CodecExpr | None = None,
     output_codec: CodecExpr | None = None,
 ) -> tuple[tuple[CodecExpr | None, ...], tuple[CodecExpr, ...]]:
     if not isinstance(sp.op, ContractOp) or sp.w_is_zero:
@@ -2348,36 +2275,46 @@ def _weight_codec_candidates_for_node(
         return tuple(options), ()
     if error_budget.max_rel_rmse <= 0.0 or sp.k < 64 or (sp.k % 64) != 0:
         return (sp.eff_weight_codec,), ()
-    min_snr_op = -20.0 * math.log10(max(1e-12, max_rmse_op))
-    # Joint bilinear (A ⊗ W) operand-tuple DP (invokes _solve_joint_bilinear_blocksplit when channel_energies is present).
-    unmeasured = tm_a is None and tm_w is None and ch_e is None
-    solve_pairs = _unmeasured_pairs if unmeasured else solve_operand_tuple_dp
-    solve_codecs = _unmeasured_codecs if unmeasured else solve_compositional_codec_dp
-    pair_choices = solve_pairs(
-        node, m=sp.m, n=sp.n, k=sp.k, max_kl=max_kl_op,
-        tensor_moments_a=tm_a, tensor_moments_w=tm_w, channel_energies=ch_e,
-        depth_L=max(1, n_contracts), temperature=float(error_budget.temperature),
-    )
-    pts = solve_codecs(
-        node, channel_energies=ch_e, tensor_moments=tm_w, m=sp.m, n=sp.n, k=sp.k,
-        depth_L=max(1, n_contracts), depth_idx=sp.layer_idx, temperature=float(error_budget.temperature),
-    )
-    feas = [
-        pt for pt in pts
-        if float(pt.snr_db) >= min_snr_op - 1e-9
-    ]
-    feas.sort(key=lambda pt: (float(pt.time_us), float(pt.bpe), -float(pt.snr_db)))
-    base_lossless: CodecExpr = ATOM_FP32 if sp.w_is_f32 else ATOM_WIRE_BF16
-    weights = {} if net_seed_codec is None else {net_seed_codec: None}
-    activations = {}
-    for pc in pair_choices:
-        if float(pc.coupled_snr_db) >= min_snr_op - 1e-9:
-            weights[pc.weight_codec] = None
-            if not is_forbidden_dense_int8_codec(pc.act_codec):
-                activations[pc.act_codec] = None
-    weights.update(dict.fromkeys(pt.expr for pt in feas))
-    weights[base_lossless] = None
+    domains = _unmeasured_domains if tm_a is None and tm_w is None and ch_e is None else operand_frontiers
+    fa, fw, extra = domains(
+        node, m=sp.m, n=sp.n, k=sp.k, channel_energies=ch_e, tensor_moments_a=tm_a, tensor_moments_w=tm_w,
+        depth_L=n_contracts, depth_idx=sp.layer_idx, temperature=error_budget.temperature, require_measured=False)
+    weights = dict.fromkeys(p.expr for p in fw)
+    activations = dict.fromkeys(p.expr for p in fa)
+    for act, weight in extra:
+        activations[act] = weights[weight] = None
+    weights[ATOM_FP32 if sp.w_is_f32 else ATOM_WIRE_BF16] = None
     return tuple(weights), tuple(activations)
+
+
+def _activation_states(sp, wc, node, include_basis):
+    rp, qa, hi = sp.w_radix_pack, sp.w_q_a_max, sp.w_outlier_split_k
+    def image(expr, **fields):
+        codec = OrthoWrap(RAD_FWHT64_BASIS, expr) if sp.w_is_had else expr
+        return PhysicalEdgeRepr.from_codec(codec, **fields)
+    if isinstance(wc, CodecExpr):
+        ts = lower_codec_to_transducer(wc, sp.k, node, skip_fwht=sp.w_is_had)
+        if ts.ozaki_spec is not None:
+            yield image(ts.ozaki_spec, row_scaled=True, hi_k=hi)
+        core = wc.unwrap_transforms().core
+        if isinstance(core, BlockSplitSum) and resolve_k_axis_block_split_strata(wc, sp.k) is not None:
+            active = tuple(st for st in core.strata if st.width > 0)
+            if len(active) > 1:
+                yield image(dc_replace(core, strata=active), radix_pack=rp, hi_k=hi,
+                            row_scaled=True if hi or rp != (1, 1) or qa < 127 else None,
+                            q_max=qa if qa < 127 else None)
+        if isinstance(core, MixedRadixPack):
+            yield image(core, row_scaled=True, radix_pack=rp, q_max=qa)
+    if include_basis and sp.w_is_had and isinstance(sp.op, ContractOp) and sp.layer_idx & 63:
+        basis = antithetic_fwht64_basis(sp.layer_idx)
+        yield PhysicalEdgeRepr.from_codec(OrthoWrap(basis, ATOM_WIRE_BF16))
+        if node.supports_mma(HwOperand.I8):
+            yield PhysicalEdgeRepr.from_codec(OrthoWrap(basis, ATOM_INT6), row_scaled=True)
+    if hi:
+        for atom in (ATOM_INT8, ATOM_INT6):
+            yield image(atom, row_scaled=True, hi_k=hi)
+    if rp != (1, 1) or qa < 127:
+        yield image(ATOM_INT8 if rp != (1, 1) else ATOM_INT6, row_scaled=True, radix_pack=rp, q_max=qa, hi_k=hi)
 
 
 def _select_allocation(dp_state, backptrs, topo, ir_graph, domains):
@@ -2417,13 +2354,12 @@ def solve_graph_lowering_plan(
 ) -> GraphLoweringPlan:
     """Optimize schedule makespan and work under the shared error budget."""
     if not ir_graph.nodes: return GraphLoweringPlan(node.sku_id, {}, (), 0.0, 0, 0.0)
-    cands = list(dict.fromkeys(candidate_states)) if candidate_states is not None else list(default_candidate_states_for_node(node))
-    if candidate_states is None and STD_F32_STATE not in cands and (any(int(v.mg_dtype) == 2 for v in ir_graph.values.values()) or any(int(nd.mg_dtype) == 2 for nd in ir_graph.nodes)): cands.append(STD_F32_STATE)
+    cands = dict.fromkeys(candidate_states if candidate_states is not None else default_candidate_states_for_node(node))
+    if candidate_states is None and any(int(v.mg_dtype) == 2 for v in (*ir_graph.values.values(), *ir_graph.nodes)):
+        cands[STD_F32_STATE] = None
     specs = _infer_specs_for_graph(ir_graph)
     n_contracts = sum(1 for sp in specs if isinstance(sp.op, ContractOp))
-    sensitivity, net_seeds = _compute_jacobian_contract_allocations(
-        specs, ir_graph, node, error_budget=error_budget, edge_codec_constraints=edge_codec_constraints,
-    )
+    sensitivity = _contract_sensitivities(specs, ir_graph)
     traces = ir_graph.metadata.get("hessian_traces") or {}
     curvature = {}
     for sp in specs:
@@ -2431,8 +2367,7 @@ def solve_graph_lowering_plan(
         names = (sp.node_id, *nd.outputs, *nd.inputs[1:])
         trace = next((traces[name] for name in names if name in traces), sensitivity.get(sp.idx, 1.0)**2)
         curvature[sp.idx] = max(1e-6, float(trace))
-    w_cands_by_node: dict[int, tuple[CodecExpr | None, ...]] = {}
-    paired_acts_by_node: dict[int, tuple[CodecExpr, ...]] = {}
+    weight_domains = {}
     for sp in specs:
         output_codec = next((
             st.codec for out in ir_graph.nodes[sp.idx].outputs
@@ -2442,79 +2377,18 @@ def solve_graph_lowering_plan(
         wc_t, act_t = _weight_codec_candidates_for_node(
             sp, ir_graph, node, error_budget=error_budget, edge_codec_constraints=edge_codec_constraints,
             n_contracts=n_contracts,
-            hessian_trace=curvature[sp.idx], net_seed_codec=net_seeds.get(sp.idx), output_codec=output_codec,
+            hessian_trace=curvature[sp.idx], output_codec=output_codec,
         )
-        w_cands_by_node[sp.idx] = wc_t
-        paired_acts_by_node[sp.idx] = act_t
-    for sp in specs:
-        for a_expr in paired_acts_by_node.get(sp.idx, ()):
-            a_st = PhysicalEdgeRepr.from_codec(a_expr)
-            if a_st != STD_ZERO_STATE and a_st not in cands:
-                cands.append(a_st)
-        for wc_cand in w_cands_by_node[sp.idx]:
-            sp_w = _spec_with_weight_codec(sp, wc_cand, node)
-            if isinstance(wc_cand, CodecExpr):
-                ts_oz = lower_codec_to_transducer(wc_cand, sp.k, node, skip_fwht=sp_w.w_is_had)
-                if isinstance(ts_oz.ozaki_spec, OzakiCrtCode):
-                    oz_act_c: CodecExpr = OrthoWrap(RAD_FWHT64_BASIS, ts_oz.ozaki_spec) if sp_w.w_is_had else ts_oz.ozaki_spec
-                    oz_st = PhysicalEdgeRepr.from_codec(oz_act_c, row_scaled=True, hi_k=sp_w.w_outlier_split_k)
-                    if oz_st not in cands:
-                        cands.append(oz_st)
-                # Dynamic K-aligned BlockSplitSum activation states competing on the Viterbi Pareto frontier (03 L37).
-                wc_unw = wc_cand.unwrap_transforms()
-                if isinstance(wc_unw.core, BlockSplitSum) and resolve_k_axis_block_split_strata(wc_cand, sp.k) is not None:
-                    active_ws = [st for st in wc_unw.core.strata if int(st.width) > 0]
-                    if len(active_ws) > 1:
-                        act_strata = tuple(active_ws)
-                        bs_act_c: CodecExpr = BlockSplitSum(act_strata, perm_indices=wc_unw.core.perm_indices, k_total=wc_unw.core.k_total)
-                        if sp_w.w_is_had:
-                            bs_act_c = OrthoWrap(RAD_FWHT64_BASIS, bs_act_c)
-                        has_mr_or_hi = (sp_w.w_q_a_max < 127) or (sp_w.w_outlier_split_k > 0) or (sp_w.w_radix_pack != (1, 1))
-                        bs_act_st = PhysicalEdgeRepr.from_codec(
-                            bs_act_c,
-                            row_scaled=True if has_mr_or_hi else None,
-                            radix_pack=sp_w.w_radix_pack,
-                            q_max=(sp_w.w_q_a_max if sp_w.w_q_a_max < 127 else None),
-                            hi_k=sp_w.w_outlier_split_k,
-                        )
-                        if bs_act_st not in cands:
-                            cands.append(bs_act_st)
-                # Dynamic dense/heterogeneous MixedRadixPack activation states (03 L37).
-                if isinstance(wc_unw.core, MixedRadixPack):
-                    mr_act_c: CodecExpr = OrthoWrap(RAD_FWHT64_BASIS, wc_unw.core) if sp_w.w_is_had else wc_unw.core
-                    mr_act_st = PhysicalEdgeRepr.from_codec(
-                        mr_act_c, row_scaled=True,
-                        radix_pack=(max(1, int(wc_unw.core.row_pack)), max(2, int(wc_unw.core.base_a))) if int(wc_unw.core.row_pack) > 1 else (1, 1),
-                        q_max=max(1, min(127, int(wc_unw.core.q_a_max))),
-                    )
-                    if mr_act_st not in cands:
-                        cands.append(mr_act_st)
-            if sp_w.w_is_had and candidate_states is None and isinstance(sp.op, ContractOp):
-                wr_l = int(sp.layer_idx) & 63
-                if wr_l > 0:
-                    ant_b_l = antithetic_fwht64_basis(wr_l)
-                    ant_bf16 = PhysicalEdgeRepr.from_codec(OrthoWrap(ant_b_l, ATOM_WIRE_BF16))
-                    if ant_bf16 not in cands:
-                        cands.append(ant_bf16)
-                    if node.supports_mma(HwOperand.I8):
-                        ant_i6 = PhysicalEdgeRepr.from_codec(OrthoWrap(ant_b_l, ATOM_INT6), row_scaled=True, q_max=31)
-                        if ant_i6 not in cands:
-                            cands.append(ant_i6)
-            if sp_w.w_outlier_split_k > 0:
-                for os_atom, os_qm in ((ATOM_INT8, 127), (ATOM_INT6, 31)):
-                    os_base = OrthoWrap(RAD_FWHT64_BASIS, os_atom) if sp_w.w_is_had else os_atom
-                    if (os_st := PhysicalEdgeRepr.from_codec(os_base, row_scaled=True, q_max=os_qm, hi_k=sp_w.w_outlier_split_k)) not in cands:
-                        cands.append(os_st)
-            if sp_w.w_radix_pack != (1, 1):
-                rp_base = OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT8) if sp_w.w_is_had else ATOM_INT8
-                if (rp_st := PhysicalEdgeRepr.from_codec(rp_base, radix_pack=sp_w.w_radix_pack, q_max=sp_w.w_q_a_max, hi_k=sp_w.w_outlier_split_k)) not in cands:
-                    cands.append(rp_st)
-            if sp_w.w_radix_pack == (1, 1) and sp_w.w_q_a_max < 127:
-                qa_base = OrthoWrap(RAD_FWHT64_BASIS, ATOM_INT6) if sp_w.w_is_had else ATOM_INT6
-                if (qa_st := PhysicalEdgeRepr.from_codec(qa_base, row_scaled=True, q_max=sp_w.w_q_a_max, hi_k=sp_w.w_outlier_split_k)) not in cands:
-                    cands.append(qa_st)
-    if pinned_edge_states: cands.extend(s for s in pinned_edge_states.values() if s != STD_ZERO_STATE and s not in cands)
-    cand_tuple = tuple(cands) or (STD_BF16_STATE,)
+        weight_domains[sp.idx] = {wc: _spec_with_weight_codec(sp, wc, node) for wc in wc_t}
+        for expr in act_t:
+            state = PhysicalEdgeRepr.from_codec(expr)
+            if not state.is_zero:
+                cands[state] = None
+        for wc, variant in weight_domains[sp.idx].items():
+            cands.update(dict.fromkeys(_activation_states(variant, wc, node, candidate_states is None)))
+    if pinned_edge_states:
+        cands.update(dict.fromkeys(s for s in pinned_edge_states.values() if not s.is_zero))
+    cand_tuple = tuple(cands)
     topo, edges = _extract_dataflow_dag(ir_graph, specs)
     pos_topo = {u: p for p, u in enumerate(topo)}
     in_by_dst: dict[int, list[_DataEdge]] = {i: [] for i in range(len(specs))}
@@ -2599,17 +2473,18 @@ def solve_graph_lowering_plan(
                       and len(sp.ir_node.inputs) > 1
                       and not _is_weight_value(ir_graph.values.get(sp.ir_node.inputs[1]))
                       and not (edge_codec_constraints or {}).get(sp.ir_node.inputs[1]))
-        weight_options = w_cands_by_node[u]
+        weight_options = weight_domains[u]
         if shared_rhs:
             pool = _op_input_pool(sp, cand_tuple, p_in)
             paired = _node_legal_input_states(sp, pool, node, pinned_in=p_in)
-            weight_options = tuple(dict.fromkeys([*weight_options, *(st.codec for st in paired)]))
-        for wc_cand in weight_options:
+            for state in paired:
+                if state.codec not in weight_options:
+                    weight_options[state.codec] = _spec_with_weight_codec(sp, state.codec, node)
+        for wc_cand, sp_w in weight_options.items():
             if joint_moments and wc_cand is not None and wc_cand in joint_moments.unrepresentable_scale_codecs:
                 if len(weight_options) == 1:
                     raise ValueError(f"Unrepresentable block scales for {sp.node_id}:{wc_cand.label()} on calibration operands")
                 continue
-            sp_w = _spec_with_weight_codec(sp, wc_cand, node)
             try:
                 needs_f32 = sp_w.in_is_f32 or sp_w.w_is_f32
                 if needs_f32 not in input_pools:
@@ -2674,9 +2549,11 @@ def solve_graph_lowering_plan(
                 w_rmse = math.sqrt(wm_u.rel_mse())
             for s_in in in_sts:
                 if budget_active_u:
-                    act_codec = activation_codec if activation_codec is not None else s_in.codec
-                    am_u = evaluate_operator_moments(act_codec, channel_energies=ch_e_u, tensor_moments=tm_a_u)
-                    a_rmse = math.sqrt(am_u.rel_mse())
+                    if activation_codec is None:
+                        a_rmse = math.sqrt(s_in.activation_mse(sp.k, tm_a_u, ch_e_u))
+                    else:
+                        a_rmse = math.sqrt(evaluate_operator_moments(
+                            activation_codec, channel_energies=ch_e_u, tensor_moments=tm_a_u, k_dim=sp.k).rel_mse())
                     if (a_rmse + w_rmse) > max_rmse_u + 1e-12:
                         continue
                 outputs = _feasible_output_states(sp_w, s_in, cand_tuple, pinned_out=p_out)
@@ -2704,12 +2581,12 @@ def solve_graph_lowering_plan(
         for choice, ep in opts_u:
             tile = choice.plan
             interface = (choice.input_state, choice.output_state, choice.weight_codec,
-                         choice.isa, choice.wire_codec, tile.exec_mode,
+                         choice.isa, choice.wire_codec, choice.output_row_support, choice.activation,
+                         choice.fused_boundary_pack, ep, tile.exec_mode,
                          tile.exec_codomain, tile.split_factor, (tile.bm, tile.bn) if strips else None)
             if interface not in interfaces or choice.node_est_us < interfaces[interface][0].node_est_us:
                 interfaces[interface] = choice, ep
-        compact = [option for option in interfaces.values() if option[0].output_row_support is not None]
-        node_opts[u] = compact or list(interfaces.values())
+        node_opts[u] = list(interfaces.values())
         if not node_opts[u]:
             raise ValueError(f"No feasible lowering option for node {sp.node_id!r} ({sp.op_kind}) on {node.sku_id!r}")
     SourceRef = tuple[str, int | None]
@@ -2732,9 +2609,9 @@ def solve_graph_lowering_plan(
             return AllocationOption(ch, identity, ep)
         name = next((x for x in ir_graph.nodes[u].inputs[1:] if x and _is_weight_value(ir_graph.values.get(x))),
                     f"{ch.node_id}:weight")
-        key = (name, wc)
+        trace = traces.get(name, curvature[u])
+        key = (name, wc, trace)
         if key not in weight_errors:
-            trace = traces.get(name, sensitivity.get(u, 1.0) ** 2)
             weight_errors[key] = _codec_error(name, wc, error_budget.temperature, reps.get(name), trace)
         return AllocationOption(ch, weight_errors[key], ep)
     domains = {u: tuple(allocation_option(u, ch, ep) for ch, ep in opts) for u, opts in node_opts.items()}
@@ -2752,7 +2629,7 @@ def solve_graph_lowering_plan(
         for name in nd.inputs:
             if name is not None:
                 uses[name] = uses.get(name, 0) + 1
-    for (name, _), err in weight_errors.items():
+    for (name, _, _), err in weight_errors.items():
         if uses.get(name, 0) > 1:
             shared_sources.update(err.sources)
     retained = set(retained_edge_names) | set(output_names or ()) | set(pinned_edge_states or ())
@@ -2775,8 +2652,6 @@ def solve_graph_lowering_plan(
             if (parent is not None and uses[src] == 1 and src not in retained and parent not in ext_out_map
                 and len(in_by_dst[u]) == 1 and isinstance(specs[parent].op, PointwiseOp)):
                 fuseable[parent] = u
-    # The SM120 row encoder writes the physical activation atom. A compound
-    # weight codec is not a witness that the activation retained its residuals.
     seam_errors = {}
     if error_budget is not None:
         for u, opts in domains.items():
@@ -2785,15 +2660,18 @@ def solve_graph_lowering_plan(
             names = (external_names[u],) if u in external_names else tuple(e.val_name for e in in_by_dst[u])
             for option in opts:
                 ch = option.choice
-                if ch.isa != LoweringISA.SM120_TC or (ch.bilinear_pair and ch.bilinear_pair.measured_contraction):
+                if ch.bilinear_pair and ch.bilinear_pair.measured_contraction:
                     continue
                 dst = ch.input_state
+                if ch.activation is not None:
+                    continue
                 atom = {ExecCodomain.BF16: ATOM_WIRE_BF16, ExecCodomain.FP8: ATOM_FP8_E4M3,
                         ExecCodomain.FP4: ATOM_FP4_E2M1}.get(dst.exec_codomain, dst.codec)
                 for name in names:
                     key = (name, dst, remat[u])
                     if key not in seam_errors:
-                        err = _codec_error(f"{name}:activation:{int(remat[u])}", atom, error_budget.temperature, None, None)
+                        err = _codec_error(f"{name}:activation:{int(remat[u])}", atom, error_budget.temperature, None, None,
+                                           physical=dst, width=specs[u].k)
                         seam_errors[key] = err
                         if uses.get(name, 0) > 1:
                             shared_sources.update(err.sources)
@@ -2804,9 +2682,6 @@ def solve_graph_lowering_plan(
     dram_bw_dp = _eff_dram_bytes_per_us(node)
     for step, u in enumerate(topo):
         sp_u, inc, ein, eout = specs[u], in_by_dst[u], ext_in_map.get(u), ext_out_map.get(u)
-        compression_first = (len(topo) == 1 and error_budget is not None
-                             and _nax_contraction_moments(sp_u, ir_graph, node) is not None)
-        best_bits = math.inf
         nstate: dict[FrontierKey, FrontierCost] = {}
         sbp: dict[FrontierKey, Backpointer] = {}
         for fkey, (cur_ms, cur_work, eng_avail, pred_times) in dp_state.items():
@@ -2833,15 +2708,6 @@ def solve_graph_lowering_plan(
                             total = total.compose(loss)
                 if error_budget is not None and total is not spent and not total.is_within_budget(error_budget):
                     continue
-                if compression_first and chu.weight_codec is not None:
-                    rows = chu.output_row_support.n_active if chu.output_row_support else sp_u.n
-                    bits = rows * effective_bpe(chu.weight_codec, k_dim=sp_u.k, rows=rows)
-                    if bits > best_bits:
-                        continue
-                    if bits < best_bits:
-                        best_bits = bits
-                        nstate.clear()
-                        sbp.clear()
                 u_eng, t_dur = ("dma_nhi" if isinstance(sp_u.op, TransferOp) else isa_engine_id(chu.isa)), float(chu.node_est_us)
                 t_start, ssum, pipelined_end = float(eng_avail.get(u_eng, 0.0)), 0.0, None
                 next_encoded, activation_savings, fused_duration = still_encoded, 0.0, None
@@ -5166,11 +5032,15 @@ def _extract_walsh_rows_for_codec(expr: CodecExpr) -> tuple[int, ...]:
 
 
 def _codec_error(name: str, expr: CodecExpr, temperature: float, rep: Any,
-                 trace: float | None) -> ErrorCertificate:
+                 trace: float | None, *, physical: PhysicalEdgeRepr | None = None,
+                 width: int | None = None) -> ErrorCertificate:
     rows = _extract_walsh_rows_for_codec(expr)
     src = ((name, expr),)
     witness = getattr(rep, "rel_mse", getattr(rep, "distortion_mse", None))
-    if getattr(rep, "codec", None) == expr and witness is not None:
+    if physical is not None and physical.restricted_digit:
+        assert width is not None
+        mse = physical.activation_mse(width, None, None)
+    elif getattr(rep, "codec", None) == expr and witness is not None:
         mse = float(witness() if callable(witness) else witness)
     else:
         mse = evaluate_operator_moments(expr).rel_mse(depth_L=1)
@@ -5193,11 +5063,12 @@ def _aggregate_error_certificate(
 ) -> ErrorCertificate:
     cert, seen, reps, excl = ErrorCertificate.identity(), set(), coded_edge_reps or {}, exclude_names or frozenset()
     h_map = hessian_traces or {}
-    def _add_codec(name: str, expr: CodecExpr) -> None:
+    def _add_codec(name: str, expr: CodecExpr, edge: SolvedTileEdge | None = None) -> None:
         nonlocal cert
         if name in excl or (name, expr) in seen or _is_zero_codec_expr(expr): return
         seen.add((name, expr))
-        cert = cert.compose(_codec_error(name, expr, temperature, reps.get(name), h_map.get(name)))
+        cert = cert.compose(_codec_error(name, expr, temperature, reps.get(name), h_map.get(name),
+                                         physical=edge.state if edge else None, width=edge.shape[-1] if edge and edge.shape else None))
     activation_images = {
         edge
         for op in final_ops if op.attrs.nax_activation_transducer is not None
@@ -5234,7 +5105,7 @@ def _aggregate_error_certificate(
         if edge.is_input or edge.is_weight or ename in measured_outputs:
             continue
         if ename not in activation_images and ename not in calibrated_weights and not edge.state.is_index and not edge.state.is_zero:
-            _add_codec(ename, edge.state.codec)
+            _add_codec(ename, edge.state.codec, edge)
     for op in final_ops:
         if op.bilinear_pair and op.bilinear_pair.measured_contraction:
             continue

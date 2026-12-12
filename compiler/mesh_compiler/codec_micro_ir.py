@@ -3743,7 +3743,7 @@ def emit_codec_air_ssa(
 
 _I8_DECODABLE_ATOMS = frozenset({
     MicroAtom.INT8, MicroAtom.INT6, MicroAtom.INT4, MicroAtom.LUT_I8, MicroAtom.LUT16, MicroAtom.NVFP4,
-    MicroAtom.LATTICE_E8_I8, MicroAtom.LATTICE_D4_I8, MicroAtom.MEALY_RANS_I8, MicroAtom.RANS_I8, MicroAtom.MIXED_RADIX_I8, MicroAtom.OZAKI_CRT_I8, MicroAtom.ZERO,
+    MicroAtom.LATTICE_E8_I8, MicroAtom.LATTICE_D4_I8, MicroAtom.MEALY_RANS_I8, MicroAtom.RANS_I8, MicroAtom.OZAKI_CRT_I8, MicroAtom.ZERO,
 })
 
 

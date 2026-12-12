@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import struct
 from functools import cache, lru_cache
 import hashlib
+import math
 import os
 from pathlib import Path
 import platform
@@ -20,7 +21,7 @@ from .page_table_ir import BufferLifetime, ProgramPageTableEntry, pack_cooperati
 @cache
 def _kernel():
     src = Path(__file__).with_name("csrc") / "pareto.cpp"
-    digest = hashlib.sha256(src.read_bytes()).hexdigest()
+    digest = hashlib.sha256(src.read_bytes() + src.with_suffix(".hpp").read_bytes()).hexdigest()
     root = Path.home() / ".cache" / "mesh" / platform.system() / platform.machine()
     root.mkdir(parents=True, exist_ok=True)
     lib = root / f"pareto-{digest}.so"
@@ -34,6 +35,10 @@ def _kernel():
             out.replace(lib)
     lib = ct.CDLL(str(lib))
     ptr, size = ct.c_void_p, ct.c_size_t
+    lib.mesh_skyline.argtypes = [ptr, size, ptr]
+    lib.mesh_skyline.restype = size
+    lib.mesh_allocate.argtypes = [ptr, ptr, size, ct.c_double, ct.c_double, ptr]
+    lib.mesh_allocate.restype = size
     lib.mesh_l1.argtypes = []
     lib.mesh_l1.restype = size
     lib.mesh_index.argtypes = [ptr, size, size, ptr, ptr, ptr, size]
@@ -218,8 +223,26 @@ def survivor_indices(rows, eps):
             raise ValueError("Inconsistent Pareto cost dimensions")
     if not dims:
         return range(n)
+    if dims == 3 and eps == 0 and all(map(math.isfinite, values)):
+        out = (ct.c_size_t * n)()
+        return out[:_kernel().mesh_skyline(values.buffer_info()[0], n, out)]
     program = getattr(_workspace, "program", None)
     if program is None or program.capacity < n or program.dims != dims:
         program = _workspace.program = FrontierProgram(1 << (n - 1).bit_length(), dims)
     program.bind(values)
     return program.select(program.replay(eps))
+
+
+def allocate_frontiers(fronts, resource, byte_cap, kl_cap):
+    rows, ends = array("d"), array("Q")
+    for front in fronts:
+        for item in front:
+            row = item.total_bytes, item.weighted_kl, resource(item)
+            if not all(map(math.isfinite, row)) or min(row[:2]) < 0:
+                raise ValueError(f"Invalid allocation costs {row}")
+            rows.extend(row)
+        ends.append(len(rows) // 3)
+    path = (ct.c_size_t * len(ends))()
+    if _kernel().mesh_allocate(rows.buffer_info()[0], ends.buffer_info()[0], len(ends), byte_cap, kl_cap, path):
+        return list(path)
+    return None

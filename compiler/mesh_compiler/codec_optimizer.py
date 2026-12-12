@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Lagrangian Dual RD-Codec Optimizer & Factored Offline Weight Packers."""
+"""Pareto RD-Codec Optimizer & Factored Offline Weight Packers."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from .physical_types import TransformSide, PanelLayout
 
 from .codec_types import Direction, ExecCodomain, ExecutionMode, StreamRole
 
-import heapq, math, os, tempfile, time
+import math, os, tempfile, time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cache
@@ -28,14 +28,13 @@ from .codec_algebra import (
 )
 from .eager_guard import allow_compiler_frontend
 from .codec_micro_ir import lower_codec_expr
-from .hardware_model import ClusterGraph, HwOperand, M5_ULTRA_NODE, NodeArch, derive_cut_comm_cost, extract_fabric_link_envelope
+from .hardware_model import ClusterGraph, HwOperand, NodeArch, derive_cut_comm_cost, extract_fabric_link_envelope
 
 if TYPE_CHECKING:
     from .graph_lowering_dp import SolvedTileGraph
 
 _MASK64 = (1 << 64) - 1
 
-# 1. Global Multi-Layer Lagrangian / Convex-Hull Network Optimizer
 @dataclass(frozen=True)
 class LayerCodecSpec:
     name: str; layer_idx: int; m: int; n: int; k: int
@@ -47,6 +46,9 @@ class LayerCodecSpec:
     pipelined: bool = True; in_switch_reduce: bool = False; error_feedback: bool = False; has_hessian: bool = False; hessian_64: Any = None
     act_moments: TensorMoments | None = None
     act_codec: CodecExpr | None = None
+    partner_bases: tuple[OrthoBasis, ...] = ()
+    preserve_sink: int = 0
+    carry_choices: tuple[CodecExpr, ...] = ()
 
 @dataclass(frozen=True)
 class LayerCodecCandidate:
@@ -66,21 +68,6 @@ class NetworkCodecPlan:
     domain_bytes: tuple[tuple[str, float], ...] = (); domain_time_us: tuple[tuple[str, float], ...] = ()
     feasible: bool = True; violations: tuple[str, ...] = ()
 
-def _layer_pareto_hull(
-    pts: list[LayerCodecCandidate],
-    *,
-    resource_fn: Callable[[LayerCodecCandidate], float],
-    cost_fn: Callable[[LayerCodecCandidate], Sequence[float]] | None = None,
-) -> list[LayerCodecCandidate]:
-    """Exact discrete N-dim Pareto nondominated frontier sorted by ``(resource_fn, weighted_kl)``.
-
-    Retains every nondominated discrete point (including non-convex and faster-time points)
-    so indivisible layer assignments under tight resource/KL caps are never falsely pruned.
-    """
-    eff_cf = cost_fn or (lambda x: (float(resource_fn(x)), float(x.weighted_kl), float(x.total_bytes), float(x.time_us)))
-    nd = ca.pareto_nondominated(pts, eff_cf, eps=0.0)
-    return sorted(nd, key=lambda p: (float(resource_fn(p)), float(p.weighted_kl), float(p.total_bytes), float(p.time_us)))
-
 def _spec_elems(s: LayerCodecSpec) -> float:
     if s.domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
         es = min(max(1, int(s.seq_len)), int(s.window_len)) if int(s.window_len) > 0 else max(1, int(s.seq_len))
@@ -90,29 +77,26 @@ def _spec_elems(s: LayerCodecSpec) -> float:
 def _build_layer_frontier(
     spec: LayerCodecSpec, node: NodeArch, *, cluster: ClusterGraph | None, depth_L: int, depth_idx: int,
     temperature: float, max_lyapunov_shift: float,
-    cost_objective: str, partner_bases: Sequence[OrthoBasis] | None, violations: list[str],
-    require_measured: bool = False,
-    cand_cache: dict[tuple[Any, ...], list[CodecExpr]] | None = None,
-    cost_fn: Callable[[LayerCodecCandidate], Sequence[float]] | None = None,
-    resource_fn: Callable[[LayerCodecCandidate], float] | None = None,
+    require_measured: bool,
 ) -> list[LayerCodecCandidate]:
-    eff_bw, n_el, energies, rr, use_cut = max(node.total_dram_bw_gbs * 1e9, 1.0), _spec_elems(spec), None, "rtn", False
-    cands: list[CodecExpr]
+    eff_bw, n_el, energies, rr, use_cut = node.total_dram_bw_gbs * 1e9, _spec_elems(spec), None, "rtn", False
     wire_link: ca.DirectedLink | None = None
-    if spec.domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
-        kv_pts = ca.solve_compositional_codec_dp(
-            node, tensor_moments=spec.tensor_moments, partner_bases=partner_bases,
-            depth_L=depth_L, depth_idx=depth_idx, temperature=temperature,
-            m=max(1, int(spec.m)), n=max(64, int(spec.n)), k=64,
+    tm = spec.tensor_moments
+    if spec.act_moments is not None and tm is not None and spec.act_moments.act_active_fraction < tm.act_active_fraction:
+        tm = replace(tm, act_active_fraction=spec.act_moments.act_active_fraction)
+    def candidates(target, k, depth):
+        return ca.solve_compositional_codec_dp(
+            target, node=node, channel_energies=energies, tensor_moments=tm, partner_bases=spec.partner_bases,
+            depth_L=depth, depth_idx=depth_idx, temperature=temperature, m=spec.m, n=spec.n, k=k,
             max_lyapunov_shift=max_lyapunov_shift, require_measured=require_measured,
         )
+    if spec.domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
+        kv_pts = candidates(node, spec.k, depth_L)
         kv_strata = tuple(p.expr for p in kv_pts if ca._is_k_local_stratum_codec(p.expr))
-        hots = tuple(e for e in kv_strata if ca.effective_bpe(e) >= 6.0) or kv_strata[-3:]
-        colds = kv_strata
         cands = [
-            kv_c for hc in hots for cc in colds
-            if ca.effective_bpe(cc) <= ca.effective_bpe(hc) + 1e-6
-            and not ca.is_forbidden_dense_int8_codec(kv_c := KVCacheCodec(hc, cc, int(spec.hot_window), max(1, int(spec.seq_len)), bool(spec.key_value_tied), 4, str(spec.kv_mode), spec.kv_storage_factor, int(spec.window_len), bool(spec.basis_hoisted_qk)))
+            KVCacheCodec(hc, cc, spec.hot_window, spec.seq_len, spec.key_value_tied,
+                         spec.preserve_sink, spec.kv_mode, spec.kv_storage_factor, spec.window_len, spec.basis_hoisted_qk)
+            for hc in kv_strata for cc in kv_strata if not ca.is_forbidden_dense_int8_codec(cc)
         ]
     elif spec.domain == DataDomain.WIRE_COMM:
         use_cut = bool(cluster is not None and spec.comm_cut_left and spec.comm_cut_right)
@@ -125,14 +109,10 @@ def _build_layer_frontier(
             env = extract_fabric_link_envelope(cluster=cluster, node=node, link_bw_hint_gbs=spec.link_gbs, context=spec.name)
             lgbs, llat = env.bw_gbs, env.latency_us
         wire_link = ca.DirectedLink(0, 1, 1, float(lgbs), max(0.0, float(llat)))
-        wire_pts = ca.solve_compositional_codec_dp(
-            wire_link, tensor_moments=spec.tensor_moments, partner_bases=partner_bases,
-            depth_L=1, depth_idx=depth_idx, temperature=temperature, m=max(1, int(spec.m)), n=max(64, int(spec.n)), k=64,
-            max_lyapunov_shift=max_lyapunov_shift, require_measured=require_measured, node=node,
-        )
-        cands = [RecurrentCarryCodec(pt.expr, ca.ATOM_INT8, True, 64) if spec.error_feedback else pt.expr for pt in wire_pts]
+        wire_pts = candidates(wire_link, spec.k, 1)
+        cands = [pt.expr for pt in wire_pts]
     else:
-        nt, kt = int(spec.n), int(spec.k)
+        kt = spec.k
         if spec.channel_norms and len(spec.channel_norms) == kt:
             energies = [float(v) ** 2 for v in spec.channel_norms]
         elif require_measured:
@@ -140,33 +120,20 @@ def _build_layer_frontier(
         else:
             energies = None
         rr = "ldlq" if (spec.has_hessian or spec.hessian_64 is not None) else "rtn"
-        eff_tm = spec.tensor_moments
-        if spec.act_moments is not None and eff_tm is not None and spec.act_moments.act_active_fraction < eff_tm.act_active_fraction:
-            eff_tm = replace(eff_tm, act_active_fraction=float(spec.act_moments.act_active_fraction))
-        ckey = (spec.name, nt, kt, depth_idx, depth_L, round(eff_tm.act_active_fraction, 3) if eff_tm is not None else 1.0)
-        if cand_cache is not None and ckey in cand_cache:
-            cands = cand_cache[ckey]
-        else:
-            cands = [pt.expr for pt in ca.solve_compositional_codec_dp(
-                node, channel_energies=energies, tensor_moments=eff_tm, partner_bases=partner_bases,
-                depth_L=depth_L, depth_idx=depth_idx, temperature=temperature, m=int(spec.m), n=nt, k=kt,
-                max_lyapunov_shift=max_lyapunov_shift, require_measured=require_measured,
-            )]
-            if cand_cache is not None:
-                cand_cache[ckey] = cands
+        cands = [pt.expr for pt in candidates(node, kt, depth_L)]
+    if spec.is_recurrent or spec.error_feedback:
+        carries = spec.carry_choices or tuple(dict.fromkeys(cands))
+        cands = (RecurrentCarryCodec(base, carry) for base in tuple(cands) for carry in carries)
     pts, stable = [], []
-    eff_tm_eval = spec.tensor_moments
-    if spec.act_moments is not None and eff_tm_eval is not None and spec.act_moments.act_active_fraction < eff_tm_eval.act_active_fraction:
-        eff_tm_eval = replace(eff_tm_eval, act_active_fraction=float(spec.act_moments.act_active_fraction))
     for ex in cands:
-        mom = ca.evaluate_operator_moments(ex, channel_energies=energies, tensor_moments=eff_tm_eval, partner_bases=partner_bases)
-        bpe, snr, kl, tus = ca.evaluate_codec_expr(ex, channel_energies=energies, tensor_moments=eff_tm_eval, partner_bases=partner_bases, m=int(spec.m), n=int(spec.n), k=int(spec.k), node_arch=node, basis_hoisted=True, depth_L=depth_L, temperature=temperature, link=wire_link, pipelined=bool(spec.pipelined), moments=mom)
+        mom = ca.evaluate_operator_moments(ex, channel_energies=energies, tensor_moments=tm, partner_bases=spec.partner_bases)
+        bpe, snr, kl, tus = ca.evaluate_codec_expr(ex, channel_energies=energies, tensor_moments=tm, partner_bases=spec.partner_bases, m=int(spec.m), n=int(spec.n), k=int(spec.k), node_arch=node, basis_hoisted=True, depth_L=depth_L, temperature=temperature, link=wire_link, pipelined=bool(spec.pipelined), moments=mom)
         if spec.act_codec is not None and spec.domain == DataDomain.WEIGHT:
-            bp = ca.evaluate_bilinear_pair(spec.act_codec, ex, node_arch=node, m=int(spec.m), n=int(spec.n), k=int(spec.k), channel_energies=energies, tensor_moments_a=spec.act_moments, tensor_moments_w=eff_tm_eval, depth_L=depth_L, temperature=temperature)
+            bp = ca.evaluate_bilinear_pair(spec.act_codec, ex, node_arch=node, m=int(spec.m), n=int(spec.n), k=int(spec.k), channel_energies=energies, tensor_moments_a=spec.act_moments, tensor_moments_w=tm, depth_L=depth_L, temperature=temperature)
             kl, snr, tus = bp.coupled_kl, bp.coupled_snr_db, bp.total_us
         tb = n_el * (bpe / 8.0)
         if wire_link is not None and use_cut and cluster is not None:
-            cc_cost = derive_cut_comm_cost(cluster, tuple(dict.fromkeys((*spec.comm_cut_left, *spec.comm_cut_right))), int(n_el), ca._codec_expr_structure(ex), pipelined=bool(spec.pipelined))
+            cc_cost = derive_cut_comm_cost(cluster, tuple(dict.fromkeys((*spec.comm_cut_left, *spec.comm_cut_right))), int(n_el), ca.codec_expr_structure(ex), pipelined=bool(spec.pipelined))
             tus, tb = round(cc_cost.time_us, 3), cc_cost.wire_bytes
         c = LayerCodecCandidate(ex, bpe, tb, snr, spec.fisher_sensitivity * kl, tus, mom.lyapunov_shift, tb + (tus * 1e-6) * eff_bw, rr)
         pts.append(c)
@@ -174,239 +141,62 @@ def _build_layer_frontier(
     if not stable:
         msg = f"lyapunov_unstable({spec.name}): min_shift={min((p.lyapunov_shift for p in pts), default=math.inf):.6g} > {max_lyapunov_shift:.6g}"
         raise NoFeasiblePlanError(msg)
-    eff_r_fn = resource_fn or (lambda x: float(getattr(x, cost_objective)))
-    return _layer_pareto_hull(stable or pts, resource_fn=eff_r_fn, cost_fn=cost_fn)
-
-def _solve_mckp_exact_dp(
-    frontiers: Sequence[Sequence[LayerCodecCandidate]],
-    byte_cap: float,
-    *,
-    max_total_kl: float | None = None,
-    max_states: int | None = None,
-) -> tuple[list[int], float, float] | None:
-    """Exact Pareto-pruned Multiple-Choice Knapsack DP over (total_bytes, weighted_kl).
-
-    Maintains the exact nondominated (bytes, kl) frontier across layers 0..L-1 subject to
-    bytes <= byte_cap + 1e-6 (and dual lower-bound KL pruning when max_total_kl is set).
-    By default (max_states=None), zero lossy bucketing is performed so the global discrete
-    Pareto optimum is guaranteed even on large non-convex frontiers.
-    """
-    n_l = len(frontiers)
-    if n_l == 0:
-        return [], 0.0, 0.0
-    suffix_min = [0.0] * (n_l + 1)
-    suffix_min_kl = [0.0] * (n_l + 1)
-    for i in range(n_l - 1, -1, -1):
-        suffix_min[i] = suffix_min[i + 1] + min(float(c.total_bytes) for c in frontiers[i])
-        suffix_min_kl[i] = suffix_min_kl[i + 1] + min(float(c.weighted_kl) for c in frontiers[i])
-    if suffix_min[0] > byte_cap + 1e-6:
-        return None
-    kl_cap = (float(max_total_kl) + 1e-12) if max_total_kl is not None else None
-    # State tuple: (cum_bytes, cum_kl, choice_indices_tuple)
-    dp: list[tuple[float, float, tuple[int, ...]]] = [(0.0, 0.0, ())]
-    for i, front in enumerate(frontiers):
-        rem_min = suffix_min[i + 1]
-        rem_kl = suffix_min_kl[i + 1]
-        cand_list = [(k, float(c.total_bytes), float(c.weighted_kl)) for k, c in enumerate(front)]
-        nxt: list[tuple[float, float, tuple[int, ...]]] = []
-        for cb, ckl, path in dp:
-            for k, bk, klk in cand_list:
-                nb = cb + bk
-                if nb + rem_min <= byte_cap + 1e-6:
-                    nkl = ckl + klk
-                    if kl_cap is None or nkl + rem_kl <= kl_cap:
-                        nxt.append((nb, nkl, path + (k,)))
-        if not nxt:
-            # If KL-pruned frontier became empty, return exact global min-KL feasible-bytes witness
-            if kl_cap is not None:
-                return _solve_mckp_exact_dp(frontiers, byte_cap, max_total_kl=None, max_states=max_states)
-            return None
-        nxt.sort(key=lambda t: (t[0], t[1]))
-        pruned: list[tuple[float, float, tuple[int, ...]]] = []
-        best_kl = math.inf
-        for st in nxt:
-            if st[1] < best_kl:
-                pruned.append(st)
-                best_kl = st[1]
-        if max_states is not None and len(pruned) > max_states:
-            first_st, last_st = pruned[0], pruned[-1]
-            b_lo, b_hi = first_st[0], last_st[0]
-            span = max(b_hi - b_lo, 1e-9)
-            buckets: dict[int, tuple[float, float, tuple[int, ...]]] = {}
-            for st in pruned[1:-1]:
-                bidx = int((st[0] - b_lo) / span * max(1, max_states - 3))
-                prev = buckets.get(bidx)
-                if prev is None or st[1] < prev[1] or (st[1] == prev[1] and st[0] < prev[0]):
-                    buckets[bidx] = st
-            thinned = sorted([first_st, *buckets.values(), last_st], key=lambda t: (t[0], t[1]))
-            pruned = []
-            best_kl = math.inf
-            for st in thinned:
-                if st[1] < best_kl:
-                    pruned.append(st)
-                    best_kl = st[1]
-        dp = pruned
-    if not dp:
-        return None
-    if max_total_kl is not None:
-        kl_lim = float(max_total_kl) + 1e-12
-        for cb, ckl, path in dp:
-            if ckl <= kl_lim:
-                return list(path), cb, ckl
-    cb, ckl, path = dp[-1]
-    return list(path), cb, ckl
+    return stable
 
 
 def optimize_network_codecs(
-    layers: Sequence[LayerCodecSpec], target: str | NodeArch = M5_ULTRA_NODE, *, cluster: ClusterGraph | None = None,
-    max_avg_bpe: float | None = 5.5, max_total_bytes: float | None = None, max_total_kl: float | None = None,
-    temperature: float = 0.7, max_lyapunov_shift: float = 0.015,
-    cost_objective: str = "total_bytes", vram_headroom_frac: float = 0.80,
+    layers: Sequence[LayerCodecSpec], target: str | NodeArch, *, cluster: ClusterGraph | None = None,
+    max_avg_bpe: float | None = None, max_total_bytes: float | None = None, max_total_kl: float | None = None,
+    temperature: float, max_lyapunov_shift: float = math.inf,
+    cost_objective: str | Callable[[LayerCodecCandidate], float], vram_headroom_frac: float | None = None,
     require_measured: bool = False,
-    cand_cache: dict[tuple[Any, ...], list[CodecExpr]] | None = None,
     cost_fn: Callable[[LayerCodecCandidate], Sequence[float]] | None = None,
-    resource_fn: Callable[[LayerCodecCandidate], float] | None = None,
 ) -> NetworkCodecPlan:
     if cluster is not None and not cluster.is_connected(): raise NoFeasiblePlanError(f"Disconnected ClusterGraph nodes={cluster.node_ids}")
     node = ca.resolve_target_node(target)
     if not layers: return NetworkCodecPlan(node.sku_id, (), 0.0, 0.0, 0.0, 0.0, True)
-    eff_r_fn = resource_fn or (lambda x: float(getattr(x, cost_objective)))
-    depth_L, total_p = max(1, len(layers)), sum(_spec_elems(l) for l in layers)
-    byte_cap = min(node.total_dram_bytes * vram_headroom_frac, float(max_total_bytes) if max_total_bytes is not None else math.inf, total_p * (float(max_avg_bpe) / 8.0) if (max_avg_bpe is not None and total_p > 0.0) else math.inf)
-    w_depths = {int(s.layer_idx) & 63 for s in layers if s.domain == DataDomain.WEIGHT}
-    viols: list[str] = []
-    frontiers = [_build_layer_frontier(s, node, cluster=cluster, depth_L=depth_L, depth_idx=int(s.layer_idx) & 63, temperature=temperature, max_lyapunov_shift=max_lyapunov_shift, cost_objective=cost_objective, partner_bases=(ca.antithetic_fwht64_basis((int(s.layer_idx) & 63) ^ 1),) if (s.domain == DataDomain.WEIGHT and ((int(s.layer_idx) & 63) ^ 1) in w_depths) else None, violations=viols, require_measured=require_measured, cand_cache=cand_cache, cost_fn=cost_fn, resource_fn=eff_r_fn) for s in layers]
-    pos = [0] * len(layers)
-    cur_b = sum(f[0].total_bytes for f in frontiers)
-    if cur_b > byte_cap + 1e-6 and (resource_fn is not None or cost_objective != "total_bytes"):
-        pos = [min(range(len(f)), key=lambda k: f[k].total_bytes) for f in frontiers]
-        cur_b = sum(frontiers[i][pos[i]].total_bytes for i in range(len(layers)))
-    cur_kl = sum(frontiers[i][pos[i]].weighted_kl for i in range(len(layers)))
-    if cur_b > byte_cap + 1e-6: viols.append(f"byte_budget_exceeded: min_bytes={cur_b:.1f} > byte_cap={byte_cap:.1f}")
-    else:
-        heap: list[tuple[float, int, int, int]] = []
-        def _push_best_jump(i: int) -> None:
-            j0 = pos[i]
-            cur_p = frontiers[i][j0]
-            best_slope = -1.0
-            best_k = -1
-            for k in range(j0 + 1, len(frontiers[i])):
-                nxt_p = frontiers[i][k]
-                dkl = float(cur_p.weighted_kl) - float(nxt_p.weighted_kl)
-                if dkl <= 0.0:
-                    continue
-                if cur_b + (float(nxt_p.total_bytes) - float(cur_p.total_bytes)) > byte_cap + 1e-6:
-                    continue
-                slope = dkl / max(eff_r_fn(nxt_p) - eff_r_fn(cur_p), 1e-9)
-                if slope > best_slope:
-                    best_slope, best_k = slope, k
-            if best_k >= 0:
-                heapq.heappush(heap, (-best_slope, i, j0, best_k))
-        for i in range(len(layers)):
-            _push_best_jump(i)
-        while heap and (max_total_kl is None or cur_kl > float(max_total_kl)):
-            _, i, j, k = heapq.heappop(heap)
-            if pos[i] != j:
-                continue
-            db_i = float(frontiers[i][k].total_bytes) - float(frontiers[i][j].total_bytes)
-            if cur_b + db_i <= byte_cap + 1e-6:
-                cur_b += db_i
-                cur_kl += float(frontiers[i][k].weighted_kl) - float(frontiers[i][j].weighted_kl)
-                pos[i] = k
-                _push_best_jump(i)
-            else:
-                _push_best_jump(i)
-        # Discrete refinement (1-step upgrades + pairwise downgrade/upgrade swaps) for non-convex Pareto optima
-        if max_total_kl is None or cur_kl > float(max_total_kl) + 1e-12:
-            improved = True
-            while improved and (max_total_kl is None or cur_kl > float(max_total_kl) + 1e-12):
-                improved = False
-                best_up: tuple[float, int, int] | None = None
-                for i in range(len(layers)):
-                    j0 = pos[i]
-                    for k in range(len(frontiers[i])):
-                        if k == j0:
-                            continue
-                        db_i = float(frontiers[i][k].total_bytes) - float(frontiers[i][j0].total_bytes)
-                        dkl = float(frontiers[i][j0].weighted_kl) - float(frontiers[i][k].weighted_kl)
-                        if dkl > 1e-15 and cur_b + db_i <= byte_cap + 1e-6:
-                            if best_up is None or dkl > best_up[0]:
-                                best_up = (dkl, i, k)
-                if best_up is not None:
-                    _, bi, bk = best_up
-                    j0 = pos[bi]
-                    cur_b += float(frontiers[bi][bk].total_bytes) - float(frontiers[bi][j0].total_bytes)
-                    cur_kl += float(frontiers[bi][bk].weighted_kl) - float(frontiers[bi][j0].weighted_kl)
-                    pos[bi] = bk
-                    improved = True
-                    continue
-                # Pairwise swap: trade bytes from layer i to layer j if net KL strictly drops within byte_cap
-                best_swap: tuple[float, int, int, int, int] | None = None
-                n_l = len(layers)
-                for i in range(n_l):
-                    ji = pos[i]
-                    for ki in range(len(frontiers[i])):
-                        if ki == ji:
-                            continue
-                        db_i = float(frontiers[i][ki].total_bytes) - float(frontiers[i][ji].total_bytes)
-                        if db_i >= 0.0:
-                            continue
-                        dkl_i = float(frontiers[i][ki].weighted_kl) - float(frontiers[i][ji].weighted_kl)
-                        for j in range(n_l):
-                            if j == i:
-                                continue
-                            jj = pos[j]
-                            for kj in range(len(frontiers[j])):
-                                if kj == jj:
-                                    continue
-                                db_j = float(frontiers[j][kj].total_bytes) - float(frontiers[j][jj].total_bytes)
-                                if cur_b + db_i + db_j > byte_cap + 1e-6:
-                                    continue
-                                net_drop = -(dkl_i + (float(frontiers[j][kj].weighted_kl) - float(frontiers[j][jj].weighted_kl)))
-                                if net_drop > 1e-12 and (best_swap is None or net_drop > best_swap[0]):
-                                    best_swap = (net_drop, i, ki, j, kj)
-                if best_swap is not None:
-                    _, bi, bki, bj, bkj = best_swap
-                    cur_b += (float(frontiers[bi][bki].total_bytes) - float(frontiers[bi][pos[bi]].total_bytes)) + (float(frontiers[bj][bkj].total_bytes) - float(frontiers[bj][pos[bj]].total_bytes))
-                    cur_kl += (float(frontiers[bi][bki].weighted_kl) - float(frontiers[bi][pos[bi]].weighted_kl)) + (float(frontiers[bj][bkj].weighted_kl) - float(frontiers[bj][pos[bj]].weighted_kl))
-                    pos[bi], pos[bj] = bki, bkj
-                    improved = True
-        # Exact Pareto-pruned discrete MCKP DP: solves multi-way non-convex trade-offs
-        # (e.g. 2-for-1 downgrades) where greedy + pairwise 1-swaps get trapped.
-        need_exact_dp = (
-            (resource_fn is None and cost_objective == "total_bytes")
-            or (max_total_kl is not None and cur_kl > float(max_total_kl) + 1e-12)
+    from .native_frontier import allocate_frontiers
+    resource = cost_objective if callable(cost_objective) else lambda x: float(getattr(x, cost_objective))
+    total_p = sum(map(_spec_elems, layers))
+    byte_cap = node.total_dram_bytes
+    if vram_headroom_frac is not None:
+        byte_cap = min(byte_cap, node.total_dram_bytes * vram_headroom_frac)
+    if max_total_bytes is not None:
+        byte_cap = min(byte_cap, max_total_bytes)
+    if max_avg_bpe is not None:
+        byte_cap = min(byte_cap, total_p * max_avg_bpe / 8)
+    def axes(c):
+        return (c.total_bytes, c.weighted_kl, resource(c), *(cost_fn(c) if cost_fn else ()))
+    frontiers = []
+    for layer in layers:
+        choices = _build_layer_frontier(
+            layer, node, cluster=cluster, depth_L=len(layers), depth_idx=layer.layer_idx,
+            temperature=temperature, max_lyapunov_shift=max_lyapunov_shift,
+            require_measured=require_measured,
         )
-        if need_exact_dp:
-            dp_sol = _solve_mckp_exact_dp(frontiers, byte_cap, max_total_kl=max_total_kl)
-            if dp_sol is not None:
-                dp_pos, dp_b, dp_kl = dp_sol
-                use_dp = False
-                if max_total_kl is not None:
-                    kl_lim = float(max_total_kl) + 1e-12
-                    greedy_ok = cur_kl <= kl_lim
-                    dp_ok = dp_kl <= kl_lim
-                    if dp_ok and not greedy_ok:
-                        use_dp = True
-                    elif dp_ok and greedy_ok and resource_fn is None and cost_objective == "total_bytes" and dp_b < cur_b - 1e-6:
-                        use_dp = True
-                    elif (not dp_ok) and (not greedy_ok) and dp_kl < cur_kl - 1e-12:
-                        use_dp = True
-                elif dp_kl < cur_kl - 1e-12 or (abs(dp_kl - cur_kl) <= 1e-12 and dp_b < cur_b - 1e-6):
-                    use_dp = True
-                if use_dp:
-                    pos, cur_b, cur_kl = dp_pos, dp_b, dp_kl
-    assigns: list[LayerCodecAssignment] = []; tot_t, all_st, max_sh = 0.0, True, 0.0; db: dict[str, float] = {}; dt: dict[str, float] = {}
+        frontiers.append(ca.pareto_nondominated(choices, axes, eps=0.0))
+    kl_cap = math.inf if max_total_kl is None else max_total_kl
+    pos = allocate_frontiers(frontiers, resource, byte_cap, kl_cap)
+    if pos is None:
+        raise NoFeasiblePlanError(f"No allocation within {byte_cap} bytes and {kl_cap} weighted KL")
+    cur_b = cur_kl = 0.0
+    assigns: list[LayerCodecAssignment] = []
+    tot_t, max_shift = 0.0, -math.inf
+    db: dict[str, float] = {}
+    dt: dict[str, float] = {}
     for i, s in enumerate(layers):
         ch = frontiers[i][pos[i]]
-        carry = RecurrentCarryCodec(ca.ATOM_INT8, ca.ATOM_INT8, True, 64) if s.is_recurrent else None
-        max_sh, all_st, tot_t = max(max_sh, ch.lyapunov_shift), all_st and (ch.lyapunov_shift <= max_lyapunov_shift), tot_t + ch.time_us
+        cur_b += ch.total_bytes
+        cur_kl += ch.weighted_kl
+        carry = ch.expr if isinstance(ch.expr, RecurrentCarryCodec) else None
+        tot_t += ch.time_us
+        max_shift = max(max_shift, ch.lyapunov_shift)
         db[s.domain.value], dt[s.domain.value] = db.get(s.domain.value, 0.0) + ch.total_bytes, dt.get(s.domain.value, 0.0) + ch.time_us
         assigns.append(LayerCodecAssignment(s.name, s.layer_idx, i, ch.expr, carry, ch.bpe, ch.total_bytes, ch.snr_db, ch.weighted_kl, ch.time_us, s.domain, ch.realized_rounding))
-    if max_total_kl is not None and cur_kl > float(max_total_kl) + 1e-12: viols.append(f"kl_budget_exceeded: {cur_kl:.6g} > {float(max_total_kl):.6g}")
-    if not all_st and not any(v.startswith("lyapunov_unstable") for v in viols): viols.append(f"lyapunov_unstable: max_shift={max_sh:.6g} > {max_lyapunov_shift:.6g}")
-    if viols: raise NoFeasiblePlanError("No feasible network codec plan: " + "; ".join(viols))
-    return NetworkCodecPlan(node.sku_id, tuple(assigns), round((cur_b * 8.0 / total_p) if total_p > 0.0 else 0.0, 3), cur_b, cur_kl, round(tot_t, 3), all_st, tuple(sorted((k, round(v, 1)) for k, v in db.items())), tuple(sorted((k, round(v, 3)) for k, v in dt.items())), not viols, tuple(viols))
+    return NetworkCodecPlan(
+        node.sku_id, tuple(assigns), cur_b * 8 / total_p if total_p else 0.0, cur_b, cur_kl, tot_t,
+        max_shift <= max_lyapunov_shift, tuple(sorted(db.items())), tuple(sorted(dt.items())),
+    )
 
 
 def compute_depthwise_sensitivity(
@@ -415,12 +205,10 @@ def compute_depthwise_sensitivity(
     layer_scalars: Mapping[int, float] | Sequence[float] | None = None,
     branch_gains: Mapping[str, float] | None = None,
     kv_fanout_targets: Mapping[str, Sequence[int]] | None = None,
-    output_layer_names: Sequence[str] = ("lm_head", "embed_tokens"),
-    output_layer_gain: float = 2.5,
-    nonlinear_expansion: float = 0.03,
+    output_layer_names: Sequence[str] = (),
+    output_layer_gain: float = 1.0,
+    nonlinear_expansion: float = 0.0,
     empirical_sensitivities: Mapping[str, float] | None = None,
-    min_weight: float = 0.35,
-    max_weight: float = 5.0,
 ) -> list[LayerCodecSpec]:
     """Compute depthwise-recursion error-amplification weights for each LayerCodecSpec.
 
@@ -430,6 +218,8 @@ def compute_depthwise_sensitivity(
     """
     if not layers:
         return []
+    if layer_scalars is None and branch_gains is None and not output_layer_names and not kv_fanout_targets and not nonlinear_expansion:
+        return [replace(s, fisher_sensitivity=(empirical_sensitivities or {}).get(s.name, s.fisher_sensitivity)) for s in layers]
     layer_ids = sorted({int(s.layer_idx) for s in layers if int(s.layer_idx) >= 0})
     n_depth = (max(layer_ids) + 1) if layer_ids else 1
 
@@ -485,7 +275,7 @@ def compute_depthwise_sensitivity(
         elif 0 <= l_idx < n_depth:
             # Amplitude-damped branch injection ratio avoids quadratic over-starvation of low-gain late layers
             beta_i = math.sqrt(proj_g2[s.name] / max(tot_var[l_idx], 1e-12))
-            w = j_sens[l_idx + 1] * max(beta_i, 0.10)
+            w = j_sens[l_idx + 1] * beta_i
             if kv_fanout_targets and s.name in kv_fanout_targets:
                 for dst_l in kv_fanout_targets[s.name]:
                     dl = int(dst_l)
@@ -498,9 +288,7 @@ def compute_depthwise_sensitivity(
         raw_w.append(max(1e-9, float(w)))
 
     mean_w = sum(raw_w) / float(len(raw_w)) if raw_w else 1.0
-    norm_w = [max(float(min_weight), min(float(max_weight), w / max(mean_w, 1e-12))) for w in raw_w]
-    mean_clamped = sum(norm_w) / float(len(norm_w)) if norm_w else 1.0
-    return [replace(s, fisher_sensitivity=round(w / max(mean_clamped, 1e-12), 6)) for s, w in zip(layers, norm_w)]
+    return [replace(s, fisher_sensitivity=w / mean_w) for s, w in zip(layers, raw_w)]
 
 
 # 2. Offline Compression, Quantizers & Descriptor Packers
