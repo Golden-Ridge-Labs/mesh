@@ -32,7 +32,7 @@ from .codec_micro_ir import (
     emit_codec_cuda,
     lift_domain_to_codec_expr,
     lower_codec_expr,
-    lower_codec_to_transducer, sm120_raw_payload, sm120_stage_bytes,
+    lower_codec_to_transducer, sm120_raw_payload, sm120_stage_bytes, sm120_stratum_mma,
 )
 from .contract_ir import MixedTensorDomain, StratumSpec, TensorAtom
 from .sm120_jit_codegen import (
@@ -927,7 +927,7 @@ def _emit_unified_tc_gemm(
     if tspec is not None:
         for si, st in enumerate(tspec.strata):
             _st_core = st.codec.unwrap_transforms().core
-            if st.radix_spec is not None and isinstance(_st_core, MixedRadixPack):
+            if sm120_stratum_mma(st) == ExecCodomain.I8:
                 mr_entries.append((si, st, _st_core))
     if mr_entries:
         assert tspec is not None
@@ -1179,7 +1179,7 @@ def _emit_unified_tc_gemm(
             k0, kl, s_micro = int(st.k_start), int(st.k_len), st.micro
             pfx = st.stream_prefix
             stream_paths.update((pfx + key, st.stream_path + key) for key in ("data", "scale", "gscale"))
-            if st.is_pure_nvfp4 and (kl % 64) == 0:
+            if sm120_stratum_mma(st) == ExecCodomain.FP4:
                 s_bk = eff_bk if eff_bk in (64, 128) else 64
                 has_nvfp4 = True
                 s_rv4, s_kps = s_bk // 32, s_bk // 64

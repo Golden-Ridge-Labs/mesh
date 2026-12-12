@@ -1080,7 +1080,7 @@ _CODOMAIN_TO_HW_OPERAND = {ExecCodomain.FP4: HwOperand.FP4, ExecCodomain.FP8: Hw
 from .codec_algebra import CodecExpr, INT8_SCALE_LAYOUTS, RadixSpec as MixedRadixSpec
 from .codec_micro_ir import (
     CodecTransducerSpec, TransducerProduct, TransducerStratum, describe_transducer_footprint,
-    lift_domain_to_codec_expr, lower_codec_to_transducer,
+    lift_domain_to_codec_expr, lower_codec_to_transducer, sm120_stratum_mma,
 )
 
 def _effective_contraction_codec(prog: TileMonoidProgram, is_2c: bool) -> Any:
@@ -2248,6 +2248,12 @@ def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTra
     max_sg_hw = max(1, cu.max_threads_per_tg // max(1, cu.warp_size))
     max_bm_sm = min(256, max(64, 1 << (max(1, int(prog.m)) - 1).bit_length()))
     bm_tiles, bn_tiles, sm_sgs = _pow2_range(64, max_bm_sm), _pow2_range(64, 128), _pow2_range(4, min(8, max_sg_hw))
+    # Multi-stratum codec staging executes a block of 64 BF16 values
+    # regardless of the width of the incoming activation stream.
+    bf16_strata = (len(tspec.strata) > 1 and tspec.ozaki_spec is None
+                   and all(sm120_stratum_mma(st) == ExecCodomain.BF16 for st in tspec.strata))
+    if bf16_strata:
+        cand_cds = (ExecCodomain.BF16,)
     for cd in cand_cds:
         is_oz_sm = (cd == ExecCodomain.I8 and tspec.ozaki_spec is not None)
         mr_p_sm = tspec.radix_spec if cd in (ExecCodomain.I8, ExecCodomain.FP4) else None
@@ -2256,7 +2262,7 @@ def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTra
         if is_oz_sm and tspec.ozaki_spec is not None:
             layout = tspec.ozaki_spec.layout(prog.k)
             max_bk_sm = min(max_bk_sm, max(min_bk, layout.block))
-        bks_sm = _pow2_range(min_bk, max_bk_sm)
+        bks_sm = (64,) if bf16_strata else _pow2_range(min_bk, max_bk_sm)
         em_sm = ExecutionMode.OZAKI_CRT if is_oz_sm else ExecutionMode.MMA
         for bm in bm_tiles:
             for bn in bn_tiles:

@@ -4396,12 +4396,20 @@ def sm120_stage_bytes(bm: int, bn: int, bk: int, operand: ExecCodomain,
     return bm * row + bn * (payload or row) + scales, bn * row if payload else 0, scales
 
 
+def sm120_stratum_mma(st: TransducerStratum) -> ExecCodomain:
+    if st.radix_spec is not None and isinstance(st.codec.unwrap_transforms().core, MixedRadixPack):
+        return ExecCodomain.I8
+    if st.is_pure_nvfp4 and st.k_len % 64 == 0:
+        return ExecCodomain.FP4
+    return ExecCodomain.BF16
+
+
 def sm120_staged_workspace(spec: CodecTransducerSpec, bm: int, bn: int, bk: int,
                            stages: int, ec: ExecCodomain, lut_bytes: int) -> int:
     multi = len(spec.strata) > 1
     peak_stage = scratch = tail = 0
     for st in spec.strata:
-        nv = (st.is_pure_nvfp4 and st.k_len % 64 == 0) if multi else (st.is_pure_nvfp4 or st.sparse_nvfp4 is not None)
+        nv = (sm120_stratum_mma(st) == ExecCodomain.FP4) if multi else (st.is_pure_nvfp4 or st.sparse_nvfp4 is not None)
         mx = not multi and (st.is_pure_fp8 or ec == ExecCodomain.FP8)
         operand = ExecCodomain.FP4 if nv else (ExecCodomain.FP8 if mx else ExecCodomain.BF16)
         depth = (bk if nv and bk in (64, 128) else 64) if multi else bk
