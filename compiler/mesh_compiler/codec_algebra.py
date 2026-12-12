@@ -923,7 +923,7 @@ class TensorMoments:
         default=None, repr=False, compare=False,
     )
 
-    cancelling_zero_runs: Callable[[], tuple[tuple[int, int], ...]] | None = field(default=None, repr=False, compare=False)
+    cancelling_zero_subsets: Callable[[float], tuple[tuple[int, ...], ...]] | None = field(default=None, repr=False, compare=False)
     contraction_certificate_floor: Callable | None = field(default=None, repr=False, compare=False)
     plan_contraction_splits: Callable[[Iterable[tuple[BlockStratum, ...]]], None] | None = field(
         default=None, repr=False, compare=False,
@@ -3400,14 +3400,26 @@ def _solve_nax_contraction_frontier(
         return time
 
     def aligned_runs():
-        if tm.cancelling_zero_runs and ATOM_ZERO in strata:
+        if tm.cancelling_zero_subsets and ATOM_ZERO in strata:
             zero = strata.index(ATOM_ZERO)
-            for i, j in tm.cancelling_zero_runs():
-                if norm(zero, 0, i * block) is None or norm(zero, j * block, k - j * block) is None:
+            columns = [j for j, ci in enumerate(active) if ci != zero]
+            for subset in tm.cancelling_zero_subsets(max_rel_rmse):
+                live = sorted(set(range(len(distortion))).difference(subset))
+                if not live or not columns:
                     continue
-                for ci in active:
-                    if ci != zero and i * block % alignments[ci] == j * block % alignments[ci] == 0:
-                        runs_set.add(((zero, i), (ci, j - i), (zero, math.ceil(k / block) - j)))
+                rows = [[distortion[b][j] for j in columns] for b in live]
+                assignment = [zero] * len(distortion)
+
+                def record(choices):
+                    for b, choice in zip(live, choices, strict=True):
+                        assignment[b] = active[columns[choice]]
+                    runs_set.add(tuple((ci, sum(1 for _ in run)) for ci, run in groupby(assignment)))
+
+                for choice in range(len(columns)):
+                    record([choice] * len(live))
+                for axis in axes:
+                    for choices in _waterfilling_assignments([axis[j] for j in columns], rows):
+                        record(choices)
         yield from (runs for runs in sorted(runs_set) if len(runs) > 2)
         nb = math.ceil(k / block)
         for cut in range(1, nb):

@@ -2490,13 +2490,52 @@ def measure_nax_contraction_moments(
     deferred = tuple((codec, measurement_snapshot(lambda c=equivalent[codec]: self_gram(c, False)[0])) for codec in pool)
     planned, coverage = {}, {}
 
-    def cancelling_zero_runs():
-        # The zero codec's error Gram is the measured signal Gram. Its
-        # rectangle sum includes every prefix/suffix cross term exactly once.
-        self_gram(ca.ATOM_ZERO, not identity)
-        table = tables[ca.ATOM_ZERO, ca.ATOM_ZERO]
-        return tuple((i, j) for i in range(1, nb - 1) for j in range(i + 1, nb)
-                     if rectangle(table, 0, i, j, nb) < 0)
+    signal_blocks = signal_table.tolist()
+
+    def cancelling_zero_subsets(max_rel_rmse):
+        # G is already in contraction order. Extend each negative edge by
+        # the block minimizing ||sum(Z) + b||², retaining intermediate sets
+        # even when only a later union can fit the omission budget.
+        gram = signal_blocks
+        limit = up(up(max_rel_rmse**2) * signal_energy)
+        # Any subset costs at least the sum of its diagonal entries
+        # plus every negative entry in its rows (including outside it).
+        floors = [down(math.fsum(v for j, v in enumerate(row) if j == i or v < 0))
+                  for i, row in enumerate(gram)]
+        negative = down(math.fsum(min(0, x) for x in floors))
+        possible = [i for i, x in enumerate(floors) if down(max(0, x) + negative) <= limit]
+        found = set()
+        visited = set()
+
+        def energy(indices):
+            return math.fsum(gram[i][j] for i in indices for j in indices)
+
+        for pos, i in enumerate(possible):
+            for j in possible[:pos]:
+                if gram[i][j] >= 0:
+                    continue
+                group = frozenset((i, j))
+                while group not in visited:
+                    visited.add(group)
+                    total = energy(group)
+                    if total <= limit and total < min(gram[b][b] for b in group):
+                        found.add(group)
+                    cross = ((math.fsum(gram[b][c] for c in group), b)
+                             for b in possible if b not in group)
+                    step = min(((gram[b][b] + 2 * cov, b) for cov, b in cross if cov < 0),
+                               default=None)
+                    if step is None:
+                        break
+                    group |= {step[1]}
+
+        # Disjoint cancellations need not have any mutual covariance.
+        nested = frozenset()
+        for group in sorted(found, key=lambda z: (energy(z), tuple(sorted(z)))):
+            union = nested | group
+            if energy(union) <= limit:
+                nested = union
+                found.add(nested)
+        return tuple(sorted(tuple(sorted(z)) for z in found))
 
     def plan_splits(splits):
         planned.clear()
@@ -2549,6 +2588,32 @@ def measure_nax_contraction_moments(
         return rectangle(p, i, j, r, s)
 
     @lru_cache(maxsize=nb*len(pool))
+    def disjoint_zero_norm(omitted):
+        # Partition the negative covariance graph into independent
+        # cancellation searches. Cross-component error is bounded by
+        # the triangle inequality, never assumed zero.
+        unseen = {b for lo, hi in omitted for b in range(lo, hi)}
+        components = []
+        while unseen:
+            group = [unseen.pop()]
+            for i in group:
+                neighbours = {j for j in unseen if signal_blocks[i][j] < 0}
+                unseen -= neighbours
+                group.extend(neighbours)
+            components.append(group)
+        if len(components) < 2:
+            return math.inf
+        d, prefix, pa, pw = envelopes[ca.ATOM_ZERO, not identity]
+        norms = []
+        for group in components:
+            energy = math.fsum(signal_blocks[i][j] for i in group for j in group)
+            mass = sum(prefix[i+1] - prefix[i] for i in group)
+            uncertainty = gram_radius(d, d * len(group), mass, pa, pw)
+            bound = up(max(0.0, up(energy)) + uncertainty)
+            norms.append(up(math.sqrt(up(bound / lower_signal))))
+        return up(math.fsum(norms))
+
+    @lru_cache(maxsize=nb*len(pool))
     def measure_split(intervals):
         with allow_compiler_frontend("codec_optimizer.measure_nax_contraction_split"):
             blocks = tuple((equivalent[codec], start // block, math.ceil((start + length) / block))
@@ -2581,10 +2646,13 @@ def measure_nax_contraction_moments(
             # ||sum_i E_i||² <= min(joint, (sum_i hi(E_i))²).
             if len(blocks) == 1:
                 return joint
-            triangle = up(math.fsum(
-                norm_interval(c, start, length, measure_split(((start, length, c),)))[1]
-                for start, length, c in intervals
-            ))
+            norms = [norm_interval(c, start, length, measure_split(((start, length, c),)))[1]
+                     for start, length, c in intervals]
+            triangle = up(math.fsum(norms))
+            omitted = tuple((lo, hi) for c, lo, hi in blocks if c == ca.ATOM_ZERO)
+            if omitted:
+                live = [v for v, (c, _, _) in zip(norms, blocks, strict=True) if c != ca.ATOM_ZERO]
+                triangle = min(triangle, up(math.fsum([disjoint_zero_norm(omitted), *live])))
             return min(joint, up(triangle * triangle))
 
     # tr(G_A G_row) <= tr(G_A) tr(G_row) for positive semidefinite Grams.
@@ -2614,7 +2682,7 @@ def measure_nax_contraction_moments(
         contraction_uniform_interval=measurement_snapshot(lambda c: norm_interval(c, 0, k, self_gram(equivalent[c], False)[0], ordered=False)),
         contraction_strata=strata, contraction_blocks=measurement_snapshot(block_mse),
         measure_contraction_split=measurement_snapshot(measure_split),
-        cancelling_zero_runs=measurement_snapshot(cancelling_zero_runs),
+        cancelling_zero_subsets=measurement_snapshot(cancelling_zero_subsets),
         contraction_certificate_floor=measurement_snapshot(certificate_floor),
         plan_contraction_splits=measurement_snapshot(plan_splits), deferred_contraction_mse=deferred,
     )

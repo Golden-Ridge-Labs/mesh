@@ -9,7 +9,7 @@ from .node_annotations import ADPhase
 from .physical_types import KernelKind, RopeLayout
 
 from .operation_types import MonoidKind, StageRole
-from .codec_types import BufferDtype, MicroAtom, ScaleGranularity, Direction, ExecCodomain, StreamRole
+from .codec_types import BufferDtype, MicroAtom, ScaleGranularity, Direction, ExecCodomain, StreamRole, StratumKind
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -929,7 +929,7 @@ def _emit_unified_tc_gemm(
         if any(int(mc.row_pack) != ra or int(mc.col_pack) != rw for _, _, mc in mr_entries):
             raise ValueError(f"Multi-stratum SM120 MR composition requires uniform (row_pack, col_pack), got {[(int(mc.row_pack), int(mc.col_pack)) for _, _, mc in mr_entries]}")
         kw = mr0.radix_spec.proven_k_window()
-        non_mr = [(si, st) for si, st in enumerate(tspec.strata) if si not in mr_sis]
+        non_mr = [(si, st) for si, st in enumerate(tspec.strata) if si not in mr_sis and st.stratum_kind != StratumKind.ZERO]
         eff_khi, hi_stream = 0, ""
         aux_strata: list[tuple[int, int, str, str]] = []
         for si, st in non_mr:
@@ -947,7 +947,7 @@ def _emit_unified_tc_gemm(
         eff_mr_strata: tuple[tuple[int, int | None, Any, str, str, str, str, str], ...] = (
             tuple((int(st.k_start), int(st.k_len), mc, f"W_s{idx}", f"SW_s{idx}", f"{st.stream_path}data", f"{st.stream_path}rscale", st.gain_path) for idx, (si, st, mc) in enumerate(mr_entries))
             if multi_mr else
-            ((int(mr_entries[0][1].k_start) if (len(tspec.strata) > 1) else eff_khi, int(mr_entries[0][1].k_len) if aux_strata else None, mr0, "W", "SW", f"{mr_entries[0][1].stream_path}data", f"{mr_entries[0][1].stream_path}rscale", mr_entries[0][1].gain_path),)
+            ((int(mr_entries[0][1].k_start) if (len(tspec.strata) > 1) else eff_khi, int(mr_entries[0][1].k_len) if len(tspec.strata) > 1 else None, mr0, "W", "SW", f"{mr_entries[0][1].stream_path}data", f"{mr_entries[0][1].stream_path}rscale", mr_entries[0][1].gain_path),)
         )
         all_aux: tuple[tuple[int, int, str, str, str], ...] = (
             *(((0, eff_khi, "bf16", "W_hi", hi_stream or "s0_data"),) if eff_khi > 0 else ()),
@@ -1133,8 +1133,8 @@ def _emit_unified_tc_gemm(
         )
 
     # Mode C: Multi-stratum K-axis BlockSplitSum (NVFP4 + BF16 + CodecMicroIR)
-    if prog is not None and tspec is not None and len(tspec.strata) > 1:
-        final_gain_param = f"w_{tspec.final_gain_path}" if tspec.final_gain_path else None
+    if prog is not None and tspec is not None and (len(tspec.strata) > 1 or not tspec.products):
+        final_gain_param = f"w_{tspec.final_gain_path}" if tspec.products and tspec.final_gain_path else None
         eff_act = _resolve_act_codomain(prog, act_codomain)
         smem_a_bf16_v4, smem_b_bf16_v4 = eff_bm * 8, eff_bn * 8
         swz_bf16_src, swz_tag = emit_smem_swizzle_fn("tc_swz", _build_smem_layout(max(eff_bm, eff_bn), 128, 1, **swz_kw))
@@ -1160,6 +1160,8 @@ def _emit_unified_tc_gemm(
         lut_decls: list[str] = []
         lut_preload: list[str] = []
         for si, st in enumerate(tspec.strata):
+            if st.stratum_kind == StratumKind.ZERO:
+                continue
             k0, kl, s_micro = int(st.k_start), int(st.k_len), st.micro
             pfx = st.stream_prefix
             stream_paths.update((pfx + key, st.stream_path + key) for key in ("data", "scale", "gscale"))
@@ -1247,6 +1249,8 @@ def _emit_unified_tc_gemm(
         setup_a = (["    const int64_t a_batch = (int64_t)b * M * K; const bool fast_a = ((K & 7) == 0) && ((reinterpret_cast<uintptr_t>(A + a_batch) & 15ULL) == 0ULL);"] if eff_act in (ExecCodomain.BF16, ExecCodomain.MIXED_BF16_NVFP4) else []) + (_emit_tc_nvfp4_a_tail_setup(a_nv_ptr) if eff_act in (ExecCodomain.FP4, ExecCodomain.MIXED_BF16_NVFP4) else [])
         if eff_act in (ExecCodomain.FP8, ExecCodomain.I8, ExecCodomain.F32):
             setup_a = ["    const int64_t a_batch = (int64_t)b * M * K;"]
+        if not meta_strata:
+            setup_a = []
         smem_decls = ([f"    u128_t* sB_scratch = smem + {staging.pipeline_bytes // 16};"] if staging.scratch_bytes else []) + ([f"    u128_t* s_lut_root = smem + {staging.sram_bytes() // 16};", *lut_decls] if lut_total else [])
         ms_trav = _resolve_sm120_cta_traversal(prog, bm=eff_bm, bn=eff_bn, elem_bytes_a=2.0, elem_bytes_b=1.0)
         body = [*_emit_tc_gemm_cta_prologue(bm=eff_bm, bn=eff_bn, wn=wn, split_k=eff_sk, smem_decls=smem_decls, cta_trav=ms_trav), "    (void)sigma_q_grp;", *setup_a, *lut_preload, *_emit_tc_gemm_acc_zero(tm, tn), *stratum_blocks, *_emit_tc_gemm_epilogue_store(tm=tm, tn=tn, eff_out_bf16=eff_out_bf16, eff_eps=eff_eps, ep_call=ep_call, split_k=eff_sk, scale_mul=f" * {final_gain_param}[0]" if final_gain_param else "")]

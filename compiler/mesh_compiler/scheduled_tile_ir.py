@@ -292,6 +292,9 @@ def sm120_staging(spec: CodecTransducerSpec, bm: int, bn: int, bk: int,
     multi = len(spec.strata) > 1
     peak_stage = scratch = tail = 0
     for st in spec.strata:
+        if st.stratum_kind == StratumKind.ZERO:
+            strata.append((0, 0))
+            continue
         nv = (sm120_stratum_mma(st) == ExecCodomain.FP4) if multi else (st.is_pure_nvfp4 or st.sparse_nvfp4 is not None)
         mx = not multi and (st.is_pure_fp8 or ec == ExecCodomain.FP8)
         operand = ExecCodomain.FP4 if nv else (ExecCodomain.FP8 if mx else ExecCodomain.BF16)
