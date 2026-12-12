@@ -6,12 +6,12 @@ using namespace metal;
 #else
 #define MEM
 #define LOCAL
+using uint = unsigned;
+using uchar = unsigned char;
 using std::min;
 using std::max;
 inline uint clz(uint x){return __builtin_clz(x);}
 inline uint ctz(uint x){return __builtin_ctz(x);}
-using uint = unsigned;
-using uchar = unsigned char;
 #endif
 
 inline uint window8(MEM const uchar *a, uint n, uint bit, uint origin, uint m) {
@@ -29,7 +29,7 @@ inline uint significand(uint v) {return (v&0x7fffff) | (uint((v&0x7fffffff)>=0x8
 inline uint exponent_offset(uint v) {return max(1u,(v>>23)&255)-1;}
 
 inline void binary_group(LOCAL const uint *g, MEM const uint *lanes, MEM const uchar *src, MEM uchar *dst, bool live) {
-    uint width=g[2], eb=g[3], p=width-1-eb, scale=g[4], low=g[5], packed=0;
+    uint width=g[2], eb=g[3], p=width-g[7]-eb, scale=g[4], low=g[5], packed=0;
     MEM uchar *out = dst + g[0];
     for (uint i=0; i<g[6]; ++i) {
         uint k=g[1]+i;
@@ -64,11 +64,68 @@ inline void binary_group(LOCAL const uint *g, MEM const uint *lanes, MEM const u
         uint delta = scale-shift;
         for (uint k=0; delta; ++k,delta>>=1)
             out[(p+k)/8] |= uchar((delta&1)<<((p+k)&7));
-        out[(width-1)/8] |= uchar(sign<<((width-1)&7));
+        if (g[7]==1) out[(width-1)/8] |= uchar(sign<<((width-1)&7));
+        else for (uint b=0; b<g[7]; ++b) {
+            uint bit=width-g[7]+b;
+            out[bit/8] |= uchar(((a[n+b/8]>>(b&7))&1)<<(bit&7));
+        }
         if (width < 8) packed |= uint(out[0]) << (i*width);
     }
     if (width < 8) out[0] = uchar(packed);
 }
+
+inline uint field_byte(MEM const uchar *x, uint first, uint length, uint offset) {
+    if (offset>=length) return 0;
+    uint start=first+offset, n=min(8u,length-offset);
+    uint a=x[start/8]>>(start&7);
+    if ((start&7)+n>8) a|=uint(x[start/8+1])<<(8-(start&7));
+    return a&((1u<<n)-1);
+}
+
+inline void binary_product_lane(MEM const uint *g, MEM const uchar *a, MEM const uchar *b, MEM uchar *dst) {
+    uint wa=g[3], wb=g[4], wo=g[5], pa=g[6], pb=g[7], po=max(pa,pb);
+    uint ea=g[8], eb=g[9], eo=g[10], i=g[11];
+    uint ma=wa-ea-pa, mb=wb-eb-pb, mo=wo-eo-po;
+    a+=g[0]+(i/8)*wa; b+=g[1]+(i/8)*wb;
+    uint ia=(i&7)*wa, ib=(i&7)*wb;
+    MEM uchar *z=dst+g[2]+i*(wo/8);
+    for(uint j=0;j<wo/8;++j) z[j]=0;
+    for(uint j=0;j<(ma+7)/8;++j) {
+        uint x=field_byte(a,ia,ma,8*j);
+        if (!x) continue;
+        uint carry=0, k=0;
+        for(; k<(mb+7)/8; ++k) {
+            uint v=x*field_byte(b,ib,mb,8*k)+z[j+k]+carry;
+            z[j+k]=uchar(v);
+            carry=v>>8;
+        }
+        if(carry) z[j+k]=uchar(carry);
+    }
+    for(uint field=0;field<2;++field) {
+        uint bits=field ? po : eo, base=field ? wo-po : mo, carry=0;
+        for(uint j=0;j<bits;++j) {
+            uint x=field ? (j<po-pa ? 0 : field_byte(a,ia+wa-pa,pa,j-(po-pa))&1)
+                         : field_byte(a,ia+ma,ea,j)&1;
+            uint y=field ? (j<po-pb ? 0 : field_byte(b,ib+wb-pb,pb,j-(po-pb))&1)
+                         : field_byte(b,ib+mb,eb,j)&1;
+            uint sum=x+y+carry;
+            z[(base+j)/8]|=uchar((sum&1)<<((base+j)&7));
+            carry=sum>>1;
+        }
+    }
+}
+
+#ifdef __METAL_VERSION__
+kernel void binary_product(device const uint *groups, device const uchar *a, device const uchar *b,
+                           device uchar *dst, constant uint &count, uint i [[thread_position_in_grid]]) {
+    if(i<count) binary_product_lane(groups+12*i,a,b,dst);
+}
+#else
+extern "C" void mesh_binary_product(const uint *groups, const uchar *a,
+                                     const uchar *b, uchar *dst, uint count) {
+    for(uint i=0;i<count;++i) binary_product_lane(groups+12*i,a,b,dst);
+}
+#endif
 
 struct Tile {uint first,count,logw,eb,scale,pos;};
 
@@ -121,7 +178,7 @@ inline void emit_tile(Tile t, MEM const uint *x, MEM uchar *dst, uint tid, uint 
     }
     for(uint k=tid; k*step<t.count; k+=stride) {
         uint i=k*step;
-        uint g[]={t.pos+18+k*max(1u,w/8),t.first+i,w,t.eb,t.scale,low,min(step,t.count-i)};
+        uint g[]={t.pos+18+k*max(1u,w/8),t.first+i,w,t.eb,t.scale,low,min(step,t.count-i),1};
         binary_group(g,x,dst,dst,true);
     }
 }
@@ -131,8 +188,8 @@ kernel void binary_pack(device const uint *groups, device const uint *lanes,
                         device const uchar *src, device uchar *dst,
                         constant uint &count, uint i [[thread_position_in_grid]]) {
     if (i<count) {
-        uint g[7];
-        for(uint j=0;j<7;++j) g[j]=groups[7*i+j];
+        uint g[8];
+        for(uint j=0;j<8;++j) g[j]=groups[8*i+j];
         binary_group(g,lanes,src,dst,false);
     }
 }
@@ -179,7 +236,7 @@ extern "C" uint mesh_binary_bind(const uint *x, uint rows, uint cols, uint block
 
 extern "C" void mesh_binary_pack(const uint *groups, const uint *lanes,
                                   const uchar *src, uchar *dst, uint count) {
-    for (uint i=0; i<count; ++i) binary_group(groups+7*i, lanes, src, dst,false);
+    for (uint i=0; i<count; ++i) binary_group(groups+8*i, lanes, src, dst,false);
 }
 #endif
 #undef MEM

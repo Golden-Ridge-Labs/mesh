@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="790" viewBox="0 0 1120 790">
+<title>One complex step through a square</title>
+<desc>Near 9, a tiny real increment rounds away in a 24-bit significand. A complex increment produces two positive imaginary terms along a separate axis. The selected pages store these terms exactly.</desc>
+<defs>
+ <marker id="a" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="9" refY="5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#096c65"/></marker>
+ <style>text{font:18px Helvetica,Arial,sans-serif;fill:#192838}.h{font:bold 34px Georgia,serif}.sub{font:bold 21px Helvetica,Arial,sans-serif}.math{font:italic 24px Georgia,serif}.cap{font:bold 14px Helvetica,Arial,sans-serif;letter-spacing:1.5px;fill:#096c65}.note{font-size:16px;fill:#3e5161}.line{fill:none;stroke:#8796a1;stroke-width:1.5}.vec{fill:none;stroke:#096c65;stroke-width:3;marker-end:url(#a)}.bad{fill:#ae4928}.good{fill:#096c65}.bar{font:bold 14px Helvetica,Arial,sans-serif;fill:white}</style>
+</defs>
+<rect width="1120" height="790" fill="#fbf9f3"/>
+<text x="48" y="43" class="cap">PAGE 9   /   A WORKED DERIVATIVE</text>
+<text x="48" y="91" class="h">Where the small increment goes</text>
+<text x="1070" y="87" text-anchor="end" class="math">f(z) = z²   ·   x = 3   ·   h = 2⁻⁴⁰⁰⁰⁰</text>
+<path class="line" d="M48 117H1072 M550 142V468 M48 492H1072"/>
+<text x="48" y="163" class="sub">Real step near 9</text>
+<text x="48" y="201" class="math">(3 + h)² − 9 = 6h + h²</text>
+<text x="48" y="238" class="note">Grid for a 24-bit binary significand</text>
+<rect x="75" y="275" width="214" height="57" fill="#f3dfce"/>
+<path class="line" d="M75 302H503 M75 289V317 M289 270V334 M503 289V317"/>
+<path d="M75 278V326" stroke="#ae4928" stroke-width="5"/>
+<circle cx="75" cy="302" r="6" fill="#ae4928"/>
+<text x="75" y="355" text-anchor="middle">9</text>
+<text x="289" y="355" text-anchor="middle">9 + 2⁻²¹</text>
+<text x="503" y="355" text-anchor="end">9 + 2⁻²⁰</text>
+<text x="94" y="308" class="bad">rounds to 9</text>
+<text x="48" y="404">6h + h² is below the midpoint.</text>
+<text x="48" y="449" class="math bad">(round(9 + 6h + h²) − 9) / h = 0</text>
+<text x="583" y="163" class="sub">Complex step in local coordinates</text>
+<text x="583" y="201" class="math">(3 + ih)² = 9 − h² + 6ih</text>
+<text x="583" y="238" class="note">Horizontal units of h², vertical units of h</text>
+<path class="line" d="M620 381H1040 M820 394V256"/>
+<path d="M684 261H820 M684 261V381" stroke="#8796a1" fill="none" stroke-dasharray="4 5"/>
+<path class="vec" d="M820 381H684"/><path class="vec" d="M684 381V321"/><path class="vec" d="M684 321V261"/>
+<text x="630" y="354" class="good">3ih</text><text x="630" y="294" class="good">3ih</text>
+<text x="715" y="371" class="good">−h²</text><text x="831" y="402">9</text>
+<text x="833" y="268">6ih</text><text x="1039" y="373" text-anchor="end" class="note">real</text>
+<text x="583" y="449" class="math good">Im(f(3 + ih)) / h = 6</text>
+<text x="48" y="535" class="sub">Encoded multiplication on Metal</text>
+<text x="1072" y="535" text-anchor="end" class="note">Bar length is proportional to lane width</text>
+<text x="48" y="584">Each input</text>
+<rect x="209" y="559" width="168" height="35" fill="#096c65"/><rect x="377" y="559" width="192" height="35" fill="#38557e"/><rect x="569" y="559" width="24" height="35" fill="#ae4928"/>
+<text x="219" y="582" class="bar">14 magnitude</text><text x="388" y="582" class="bar">16 exponent delta</text><text x="577" y="582" class="bar">2</text>
+<text x="610" y="583" class="note">32 bits including 2 phase bits</text>
+<text x="48" y="637">Each product</text>
+<rect x="209" y="612" width="540" height="35" fill="#096c65"/><rect x="749" y="612" width="204" height="35" fill="#38557e"/><rect x="953" y="612" width="24" height="35" fill="#ae4928"/>
+<text x="219" y="635" class="bar">45 magnitude</text><text x="759" y="635" class="bar">17 exponent delta</text><text x="961" y="635" class="bar">2</text>
+<text x="48" y="689">Four lanes per page and a 20-byte header give 36 + 36 + 52 = 124 bytes.</text>
+<text x="48" y="729">Host reduction adds the two imaginary terms. The real correction stays in its own coefficient.</text>
+<text x="48" y="764" class="note">This identity is exact for the square. A general analytic function can have higher odd powers of h.</text>
+</svg>

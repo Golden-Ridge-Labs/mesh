@@ -41,8 +41,9 @@ def _kernel():
     ptr, size = ct.c_void_p, ct.c_size_t
     lib.mesh_binary_bind.argtypes = [ptr, ct.c_uint, ct.c_uint, ct.c_uint] + [ptr]*2
     lib.mesh_binary_bind.restype = ct.c_uint
-    lib.mesh_binary_pack.argtypes = [ptr, ptr, ptr, ptr, ct.c_uint]
-    lib.mesh_binary_pack.restype = None
+    for fn in (lib.mesh_binary_pack, lib.mesh_binary_product):
+        fn.argtypes = [ptr, ptr, ptr, ptr, ct.c_uint]
+        fn.restype = None
     lib.mesh_skyline.argtypes = [ptr, size, ptr]
     lib.mesh_skyline.restype = size
     lib.mesh_allocate.argtypes = [ptr, ptr, size, ct.c_double, ct.c_double, ptr]

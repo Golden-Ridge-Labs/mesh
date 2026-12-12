@@ -30,7 +30,6 @@ from .codec_algebra import (
     DiagonalGauge, KVCacheCodec, LogRangeCode, MixedRadixPack, OrthoKind, OrthoWrap, OzakiCrtCode, RecurrentCarryCodec, ResidualCode,
     OutputRowSupport, IntervalSupport, RadixSpec, ScaleFmt, SparseOutlierSplit, StreamLutCode, SubspaceSplitSum, effective_bpe,
 )
-from .ozaki_cyclotomic import ozaki_effective_block_size
 
 _MASK64 = (1 << 64) - 1
 _RAD_BASE_MASK64 = int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64
@@ -89,7 +88,7 @@ class DequantAtomOp:
     coset_buf: str | None = None; entropy_wrap: str | None = None; rans_words_buf: str | None = None
     rans_lut_buf: str | None = None; rans_state_buf: str | None = None; rans_count_buf: str | None = None; mealy_alpha_idx: int = 4
     group_dim: int = 1; mr_col_pack: int = 1; mr_base_w: int = 1; mr_radices: tuple[int, ...] = (); mr_unsigned_dense: bool = False
-    ozaki_moduli: tuple[int, ...] = (); ozaki_unsigned: bool = False; ozaki_phase_bits: int = 1; ozaki_is_complex: bool = False; ozaki_block_size: int = 64
+    ozaki: OzakiCrtCode | None = None
 
 @dataclass(frozen=True)
 class ScaleApplyOp:
@@ -125,7 +124,7 @@ class QuantEncodeOp:
     out: str; src: str; out_buf: str; scale_buf: str | None; atom_kind: MicroAtom; scale_fmt: ScaleEncoding
     bitwidth: int; packing: Packing; block_size: int = 64; row_scale_buf: str | None = None; global_scale_mode: GlobalScaleMode = GlobalScaleMode.NONE
     lut_entries: int = 16; bias: int = 0
-    ozaki_moduli: tuple[int, ...] = (); ozaki_mantissa_bits: int = 16; ozaki_unsigned: bool = False; ozaki_phase_bits: int = 1; ozaki_is_complex: bool = False
+    ozaki: OzakiCrtCode | None = None
     lane_offset: int = 0; stratum_width: int = 64; qmax_override: float = 0.0
     coset_buf: str | None = None; lattice_coset: str | None = None
     rans_states_buf: str | None = None; rans_counts_buf: str | None = None; rans_lut_buf: str | None = None
@@ -264,36 +263,17 @@ class _LowerBuilder:
 
     def _compact_stratum_specs(self, spec_list: list[BufferSpec], spec_start: int, op_start: int, lo: int, w_s: int) -> None:
         """Compact per-block BufferSpec byte counts and tag LoadBitsOp/ScaleApplyOp/QuantEncodeOp/OrthoTransformOp for a w_s-lane BlockSplitSum stratum."""
-        from .ozaki_cyclotomic import ozaki_effective_block_size
-        oz_scale_bb: dict[str, int] = {}
-        oz_data_bb: dict[str, int] = {}
-        load_buf_by_ssa = {op.out: op.buf_name for op in self.ops[op_start:] if isinstance(op, LoadBitsOp)}
-        rscale_by_src = {op.src: op.row_scale_buf for op in self.ops[op_start:] if isinstance(op, ScaleApplyOp) and op.row_scale_buf}
-        for idx in range(op_start, len(self.ops)):
-            op = self.ops[idx]
-            if isinstance(op, QuantEncodeOp) and op.atom_kind == MicroAtom.OZAKI_CRT_I8:
-                is_cplx = bool(op.ozaki_is_complex and int(op.ozaki_phase_bits) > 1)
-                active_cp = (1 << max(0, int(op.ozaki_phase_bits) - 1)) if is_cplx else 1
-                k_eff = max(1, (int(w_s) + active_cp - 1) // active_cp) if is_cplx else int(w_s)
-                eff_bk = ozaki_effective_block_size(k_eff, int(op.block_size))
-                n_oz_blks = max(1, k_eff // eff_bk)
-                n_planes = 3 if (bool(op.ozaki_unsigned) and not is_cplx) else 1
-                if op.scale_buf:
-                    oz_scale_bb[op.scale_buf] = 4 * n_planes * n_oz_blks
-                n_mod = len(op.ozaki_moduli) if op.ozaki_moduli else 3
-                oz_data_bb[op.out_buf] = k_eff * active_cp * n_mod
-            elif isinstance(op, DequantAtomOp) and op.atom_kind == MicroAtom.OZAKI_CRT_I8:
-                is_cplx = bool(op.ozaki_is_complex and int(op.ozaki_phase_bits) > 1)
-                active_cp = (1 << max(0, int(op.ozaki_phase_bits) - 1)) if is_cplx else 1
-                k_eff = max(1, (int(w_s) + active_cp - 1) // active_cp) if is_cplx else int(w_s)
-                eff_bk = ozaki_effective_block_size(k_eff, int(op.ozaki_block_size))
-                n_oz_blks = max(1, k_eff // eff_bk)
-                n_planes = 3 if (bool(op.ozaki_unsigned) and not is_cplx) else 1
-                if (rb_nm := rscale_by_src.get(op.out)) is not None:
-                    oz_scale_bb[rb_nm] = 4 * n_planes * n_oz_blks
-                if (db_nm := load_buf_by_ssa.get(op.src)) is not None:
-                    n_mod = len(op.ozaki_moduli) if op.ozaki_moduli else 3
-                    oz_data_bb[db_nm] = k_eff * active_cp * n_mod
+        oz_scale_bb, oz_data_bb = {}, {}
+        ops = self.ops[op_start:]
+        loads = {op.out: op.buf_name for op in ops if isinstance(op, LoadBitsOp)}
+        scales = {op.src: op.row_scale_buf for op in ops if isinstance(op, ScaleApplyOp)}
+        for op in ops:
+            if isinstance(op, (QuantEncodeOp, DequantAtomOp)) and op.ozaki is not None:
+                layout = op.ozaki.layout(w_s)
+                data, scale = ((op.out_buf, op.scale_buf) if isinstance(op, QuantEncodeOp)
+                               else (loads[op.src], scales[op.out]))
+                oz_scale_bb[scale] = 4*layout.scale_elements
+                oz_data_bb[data] = layout.payload_bytes
         for idx in range(spec_start, len(spec_list)):
             sp = spec_list[idx]
             if sp.is_scalar or sp.block_bytes <= 0:
@@ -440,25 +420,15 @@ class _LowerBuilder:
             ])
             return sv_lr
         if isinstance(expr, OzakiCrtCode):
-            from .ozaki_cyclotomic import ozaki_effective_block_size
             dn, rb, rv, dv, sv = f"{pfx}data", f"{pfx}rscale", self.next_ssa("oz_bits"), self.next_ssa("oz_deq"), self.next_ssa("oz_sc")
-            is_cplx = bool(expr.is_complex and int(expr.active_phase_channels) > 1)
-            active_cp = int(expr.active_phase_channels) if is_cplx else 1
-            k_tile = max(1, 64 // active_cp) if is_cplx else 64
-            eff_bk_tile = ozaki_effective_block_size(k_tile, int(expr.block_size))
-            n_oz_blks_tile = max(1, k_tile // eff_bk_tile)
-            n_sc_planes = 3 if (bool(expr.unsigned_intra_block) and not is_cplx) else 1
-            self.add_input(BufferSpec(dn, BufferDtype.I8, StreamRole.PAYLOAD, 64 * len(expr.moduli)))
-            self.add_input(BufferSpec(rb, BufferDtype.F32, StreamRole.ROW_SCALE, 4 * n_sc_planes * n_oz_blks_tile))
+            layout = expr.layout(64)
+            self.add_input(BufferSpec(dn, BufferDtype.I8, StreamRole.PAYLOAD, layout.payload_bytes))
+            self.add_input(BufferSpec(rb, BufferDtype.F32, StreamRole.ROW_SCALE, 4 * layout.scale_elements))
             self.ops.extend([
                 LoadBitsOp(rv, dn, 8, Packing.BYTE, 64, signed=True, stratum=pfx.rstrip("_")),
                 DequantAtomOp(
                     dv, rv, MicroAtom.OZAKI_CRT_I8, None, 0, 0, ExecCodomain.I8,
-                    ozaki_moduli=tuple(int(m) for m in expr.moduli),
-                    ozaki_unsigned=bool(expr.unsigned_intra_block and not is_cplx),
-                    ozaki_phase_bits=int(expr.phase_bits),
-                    ozaki_is_complex=is_cplx,
-                    ozaki_block_size=max(1, int(expr.block_size) or 64),
+                    ozaki=expr,
                 ),
                 ScaleApplyOp(sv, dv, None, ScaleEncoding.NONE, 64, rb, GlobalScaleMode.ROW_F32),
             ])
@@ -606,25 +576,13 @@ class _LowerBuilder:
             self.ops.append(QuantEncodeOp(qo_lr, src, ob_lr, sb_lr, MicroAtom.LOG_RANGE, ScaleEncoding.FP16_ZP, bw, pk_lr, max(1, int(expr.block_size) or 64)))
             return qo_lr
         if isinstance(expr, OzakiCrtCode):
-            from .ozaki_cyclotomic import ozaki_effective_block_size
             ob, rsb, qo = f"{pfx}data", f"{pfx}rscale", self.next_ssa("oz_enc")
-            is_cplx = bool(expr.is_complex and int(expr.active_phase_channels) > 1)
-            active_cp = int(expr.active_phase_channels) if is_cplx else 1
-            k_tile = max(1, 64 // active_cp) if is_cplx else 64
-            eff_bk_tile = ozaki_effective_block_size(k_tile, int(expr.block_size))
-            n_oz_blks_tile = max(1, k_tile // eff_bk_tile)
-            n_sc_planes = 3 if (bool(expr.unsigned_intra_block) and not is_cplx) else 1
-            # For 64 real input lanes: real has 64*len(moduli) residue bytes; complex with c_p=2^(p-1) has (64/c_p) complex elems * (len(moduli)*c_p) slices = 64*len(moduli) residue bytes.
-            res_bb = 64 * len(expr.moduli)
-            self.add_output(BufferSpec(ob, BufferDtype.I8, StreamRole.OUTPUT, res_bb, read_only=False))
-            self.add_output(BufferSpec(rsb, BufferDtype.F32, StreamRole.ROW_SCALE, 4 * n_sc_planes * n_oz_blks_tile, read_only=False))
+            layout = expr.layout(64)
+            self.add_output(BufferSpec(ob, BufferDtype.I8, StreamRole.OUTPUT, layout.payload_bytes, read_only=False))
+            self.add_output(BufferSpec(rsb, BufferDtype.F32, StreamRole.ROW_SCALE, 4 * layout.scale_elements, read_only=False))
             self.ops.append(QuantEncodeOp(
-                qo, src, ob, rsb, MicroAtom.OZAKI_CRT_I8, ScaleEncoding.ROW_F32, 8, Packing.BYTE, max(1, int(expr.block_size) or 64),
-                ozaki_moduli=tuple(int(m) for m in expr.moduli),
-                ozaki_mantissa_bits=int(expr.mantissa_bits),
-                ozaki_unsigned=bool(expr.unsigned_intra_block and not is_cplx),
-                ozaki_phase_bits=int(expr.phase_bits),
-                ozaki_is_complex=is_cplx,
+                qo, src, ob, rsb, MicroAtom.OZAKI_CRT_I8, ScaleEncoding.ROW_F32, 8, Packing.BYTE, layout.block,
+                ozaki=expr,
             ))
             return qo
         if isinstance(expr, MixedRadixPack):
@@ -2236,25 +2194,19 @@ class AirSsaBackend:
         is_compact = 0 < w_s < 64
         hi_s = lo_s + w_s
         if ak == MicroAtom.OZAKI_CRT_I8:
-            from .ozaki_cyclotomic import build_ozaki_modulus_plans, ozaki_effective_block_size, ozaki_safe_mantissa_qmax
-            moduli = op.ozaki_moduli or (251, 241, 239)
-            w_eff = w_s if is_compact else 64
-            is_cplx = bool(op.ozaki_is_complex and int(op.ozaki_phase_bits) > 1)
-            active_cp = (1 << max(0, int(op.ozaki_phase_bits) - 1)) if is_cplx else 1
-            k_eff = max(1, (w_eff + active_cp - 1) // active_cp) if is_cplx else w_eff
-            eff_bk = ozaki_effective_block_size(k_eff, int(op.block_size))
-            n_oz_blks = max(1, k_eff // eff_bk)
-            m_prod, mod_plans = build_ozaki_modulus_plans(moduli, phase_bits=max(1, int(op.ozaki_phase_bits)), active_channels=active_cp, k_dim=eff_bk)
-            sqrt_m = math.sqrt(float(m_prod))
-            q_max = float(ozaki_safe_mantissa_qmax(m_prod, eff_bk, int(op.ozaki_mantissa_bits), active_channels=active_cp))
+            layout = op.ozaki.layout(w_s)
+            active_cp, k_eff, eff_bk = layout.channels, layout.width, layout.block
+            is_cplx, is_unsigned = active_cp > 1, layout.affine
+            n_oz_blks = k_eff // eff_bk
+            m_prod, mod_plans = layout.modulus_plans
+            sqrt_m, q_max = math.sqrt(m_prod), float(layout.peak)
             hqm, hmqm, hinv_qm, hsqrtm = _air_f32_hex(q_max), _air_f32_hex(-q_max), _air_f32_hex(1.0 / q_max), _air_f32_hex(sqrt_m)
-            is_unsigned = bool(op.ozaki_unsigned and not is_cplx)
             hinv_bk = _air_f32_hex(1.0 / float(max(1, eff_bk)))
             cur_qi0, cur_qi1, cur_rec0, cur_rec1 = "0", "0", "0.000000e+00", "0.000000e+00"
             rsce_list: list[str] = []
             mid_list: list[str] = []
             sumc_list: list[str] = []
-            real_stride = eff_bk * active_cp if is_cplx else eff_bk
+            real_stride = eff_bk * active_cp
             for bi in range(n_oz_blks):
                 qb = f"{q}_b{bi}"
                 b_lo = lo_s + bi * real_stride
@@ -3347,20 +3299,14 @@ class CudaBackend:
             else:
                 out.append(_c_store_nib(f"{q}_c0", f"{q}_c1"))
         elif ak == MicroAtom.OZAKI_CRT_I8:
-            from .ozaki_cyclotomic import build_ozaki_modulus_plans, ozaki_effective_block_size, ozaki_safe_mantissa_qmax
-            moduli = op.ozaki_moduli or (251, 241, 239)
-            w_eff = w_s if is_compact else 64
-            is_cplx = bool(op.ozaki_is_complex and int(op.ozaki_phase_bits) > 1)
-            active_cp = (1 << max(0, int(op.ozaki_phase_bits) - 1)) if is_cplx else 1
-            k_eff = max(1, (w_eff + active_cp - 1) // active_cp) if is_cplx else w_eff
-            eff_bk = ozaki_effective_block_size(k_eff, int(op.block_size))
-            n_oz_blks = max(1, k_eff // eff_bk)
-            m_prod, mod_plans = build_ozaki_modulus_plans(moduli, phase_bits=max(1, int(op.ozaki_phase_bits)), active_channels=active_cp, k_dim=eff_bk)
-            sqrt_m = math.sqrt(float(m_prod))
-            q_max = float(ozaki_safe_mantissa_qmax(m_prod, eff_bk, int(op.ozaki_mantissa_bits), active_channels=active_cp))
-            is_unsigned = bool(op.ozaki_unsigned and not is_cplx)
+            layout = op.ozaki.layout(w_s)
+            active_cp, k_eff, eff_bk = layout.channels, layout.width, layout.block
+            is_cplx, is_unsigned = active_cp > 1, layout.affine
+            n_oz_blks = k_eff // eff_bk
+            m_prod, mod_plans = layout.modulus_plans
+            sqrt_m, q_max = math.sqrt(m_prod), float(layout.peak)
             inv_bk = 1.0 / float(max(1, eff_bk))
-            real_stride = eff_bk * active_cp if is_cplx else eff_bk
+            real_stride = eff_bk * active_cp
             out.append(f"    int32_t {q}_qi0 = 0, {q}_qi1 = 0; float {va} = 0.0f, {vb} = 0.0f;")
             for bi in range(n_oz_blks):
                 b_lo = lo_s + bi * real_stride
@@ -4171,8 +4117,7 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
             kind = StratumKind.MR
         elif oz_s is not None:
             kind = StratumKind.OZAKI
-            k_eff = (kl + oz_s.active_phase_channels - 1) // oz_s.active_phase_channels
-            scale_block_k = ozaki_effective_block_size(k_eff, oz_s.block_size) if kl else oz_s.block_size
+            scale_block_k = oz_s.layout(kl).block if kl else oz_s.block_size
         elif isinstance(sc_u, CodecAtom) and sc_u.kind == AtomKind.FP16:
             kind, cds, direct_atoms = StratumKind.FP16, (ExecCodomain.F16,), (ExecCodomain.F16,)
         elif isinstance(sc_u, CodecAtom) and sc_u.kind in (AtomKind.INT4, AtomKind.INT2) and sc_u.scale_fmt is not None:
@@ -4505,10 +4450,8 @@ def describe_transducer_footprint(
             c_regs = (bm * bn + threads - 1) // threads
             d_regs = (bm * bn + 2 * threads - 1) // (2 * threads)
             if oz is not None:
-                from .ozaki_cyclotomic import ozaki_effective_block_size
-                oz_cp = max(1, int(oz.active_phase_channels))
-                oz_ke = (k // oz_cp) if (oz_cp > 1 and (k % oz_cp) == 0) else k
-                oz_nb = max(1, oz_ke // ozaki_effective_block_size(oz_ke, int(oz.block_size)))
+                layout = oz.layout(k)
+                oz_cp, oz_nb = layout.channels, layout.width // layout.block
                 acc_mult = (3 if oz_nb > 1 else 2) if (len(oz.moduli) <= 4 and oz_cp == 1) else (1 + (2 if oz_nb > 1 else 1) * oz_cp + oz_cp)
                 if oz_nb > 1:
                     sram_b += (3 if (oz.unsigned_intra_block and oz_cp == 1) else 1) * (bm + bn) * 4

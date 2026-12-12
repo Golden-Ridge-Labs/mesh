@@ -5123,7 +5123,7 @@ def _basis_str(st: PhysicalEdgeRepr) -> str:
 
 def _phase_graph(
     graph: MeshIRGraph, node: NodeArch, codecs: Mapping[str, CodecExpr], channels: int, phase_bits: int,
-    constraints: dict[str, Sequence[CodecExpr]], budget: ErrorBudget | None,
+    constraints: dict[str, Sequence[CodecExpr]],
 ) -> tuple[MeshIRGraph, dict[str, CodecExpr]]:
     """Materialize coefficient strides before the DP prices edges and tiles."""
     from .codec_algebra import _integer_crt_candidates
@@ -5160,10 +5160,10 @@ def _phase_graph(
             code = _lookup_weight_codec(weight, codecs, val=values[weight], node_attrs=nd.attrs) or nd.attrs.weight_codec
             if weight in constraints:
                 constraints[weight] = tuple(physical(c) for c in constraints[weight])
-            elif code is None and budget is not None:
+            elif code is None:
                 constraints[weight] = tuple(_integer_crt_candidates(node, u[2], phase_bits=phase_bits, complex_support=channels > 1))
-            if code is not None or weight not in constraints:
-                bindings[weight] = physical(code or OzakiCrtCode())
+            if code is not None:
+                bindings[weight] = physical(code)
                 attrs = attrs.updated(weight_codec=bindings[weight])
             u[2] *= channels
         elif isinstance(op, PointwiseOp) and scalar_expr_is_linear(op.expr):
@@ -5219,21 +5219,22 @@ def compile_to_solved_tile_graph(
 
 def _solve_specializations(ir_graph, node, weight_codecs, options):
     edge_codec_constraints = options["edge_codec_constraints"]
-    error_budget = options["error_budget"]
     if not any(v.phase_dtype for v in ir_graph.values.values()):
-        if ir_graph.source_program is not None and weight_codecs:
-            weight_codecs = {k: dc_replace(c, is_complex=False) if isinstance(c, OzakiCrtCode) else c
-                             for k, c in weight_codecs.items()}
         return _compile_physical_graph(ir_graph, node, weight_codecs=weight_codecs, **options)
     codes = weight_codecs or {}
-    widths = {code.phase_channels for code in codes.values() if isinstance(code, OzakiCrtCode) and code.phase_bits > 1}
+    declared = [*codes.values(), *(nd.attrs.weight_codec for nd in ir_graph.nodes)]
+    widths = {code.phase_channels for code in declared if isinstance(code, OzakiCrtCode) and code.phase_bits > 1}
+    candidate_widths = {c.phase_channels for pool in (edge_codec_constraints or {}).values()
+                        for c in pool if isinstance(c, OzakiCrtCode) and c.phase_bits > 1}
+    if not widths and len(candidate_widths) == 1:
+        widths = candidate_widths
     if len(widths) > 1:
         raise ValueError("A change of complex ring degree requires a coordinate conversion")
     degree = next(iter(widths), 2)
 
     def solve(channels: int) -> SolvedTileGraph:
         constraints = dict(edge_codec_constraints or {})
-        physical, bindings = _phase_graph(ir_graph, node, codes, channels, degree.bit_length(), constraints, error_budget)
+        physical, bindings = _phase_graph(ir_graph, node, codes, channels, degree.bit_length(), constraints)
         plan = _compile_physical_graph(physical, node, weight_codecs=bindings, **{**options, "edge_codec_constraints": constraints})
         return dc_replace(plan, source_graph=ir_graph, phase_channels=channels)
 
@@ -5366,14 +5367,7 @@ def _compile_physical_graph(
                 sb_map["row_scale"] = se
                 st_core = st.codec.unwrap_transforms().core
                 if isinstance(st_core, OzakiCrtCode):
-                    from . import ozaki_cyclotomic as _ozc
-                    _oz_se = getattr(_ozc, "ozaki_scale_elements", None)
-                    if callable(_oz_se):
-                        is_cplx_oz = bool(st_core.is_complex and int(st_core.active_phase_channels) > 1)
-                        eff_k_sc = max(1, s_cols // int(st_core.active_phase_channels)) if is_cplx_oz else s_cols
-                        n_sc_el = int(_oz_se(s_rows, eff_k_sc, int(st_core.block_size), bool(st_core.unsigned_intra_block and not is_cplx_oz)))
-                    else:
-                        n_sc_el = (3 if bool(st_core.unsigned_intra_block) else 2) * s_rows
+                    n_sc_el = s_rows * st_core.layout(s_cols).scale_elements
                     _reg_edge(se, (n_sc_el,), n_sc_el, STD_F32_STATE, prod_id, pus)
                 else:
                     _reg_edge(se, (2 * s_rows,), 2 * s_rows, STD_F32_STATE, prod_id, pus)
@@ -5393,7 +5387,6 @@ def _compile_physical_graph(
         st_core = st.codec.unwrap_transforms().core
         if isinstance(st_core, (BlockSplitSum, ResidualCode, SubspaceSplitSum, SparseOutlierSplit, RecurrentCarryCodec, KVCacheCodec)):
             from .codec_micro_ir import QuantEncodeOp, lower_codec_expr
-            from .ozaki_cyclotomic import ozaki_scale_elements
             enc_micro = lower_codec_expr(st.codec, direction=Direction.ENCODE, skip_fwht=True)
             s_cols = max(1, int(sh[-1])) if sh else max(1, int(el))
             n_blks_2d = (s_rows * max(1, (s_cols + 63) // 64)) if len(sh) >= 2 else max(1, (int(el) + 63) // 64)
@@ -5428,8 +5421,7 @@ def _compile_physical_graph(
                 eb_sp = bsp.dtype.byte_width
                 if bsp.name in oz_scale_ops:
                     oz_op = oz_scale_ops[bsp.name]
-                    k_oz = max(1, (s_cols + (1 << max(0, int(oz_op.ozaki_phase_bits) - 1)) - 1) // (1 << max(0, int(oz_op.ozaki_phase_bits) - 1))) if (oz_op.ozaki_is_complex and int(oz_op.ozaki_phase_bits) > 1) else s_cols
-                    sp_el = ozaki_scale_elements(s_rows, k_oz, int(oz_op.block_size), bool(oz_op.ozaki_unsigned and not oz_op.ozaki_is_complex))
+                    sp_el = s_rows * oz_op.ozaki.layout(s_cols).scale_elements
                 else:
                     sp_el = 1 if bsp.role == StreamRole.GLOBAL_SCALE else max(1, (n_blks_2d * max(1, int(bsp.block_bytes)) + eb_sp - 1) // eb_sp)
                 sp_st = STD_F32_STATE if eb_sp == 4 else (STD_BF16_STATE if eb_sp == 2 else PhysicalEdgeRepr.from_codec(ATOM_INT8, row_scaled=False))

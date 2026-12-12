@@ -685,9 +685,21 @@ class OzakiLayout:
         return LatticeImage.quantize(lanes, self)
 
     @property
+    def payload_bytes(self):
+        return len(self.moduli) * self.channels * self.width
+
+    @property
+    def scale_elements(self):
+        return ozaki_scale_stride(self.affine) * (self.width // self.block)
+
+    @property
     def row_bits(self) -> int:
-        return (8 * len(self.moduli) * self.channels * self.width
-                + 32 * ozaki_scale_stride(self.affine) * (self.width // self.block))
+        return 8*self.payload_bytes + 32*self.scale_elements
+
+    @cached_property
+    def modulus_plans(self):
+        return build_ozaki_modulus_plans(self.moduli, phase_bits=self.phase_bits,
+                                         active_channels=self.channels, k_dim=self.block)
 
 
 @cache
@@ -2723,7 +2735,7 @@ def select_roofline_pareto_optimal(
 
 
 def _integer_crt_candidates(
-    arch: NodeArch, k: int, *, phase_bits: int = 1, complex_support: bool = False,
+    arch: NodeArch, k: int, *, phase_bits: int, complex_support: bool,
 ) -> Iterator[OzakiCrtCode]:
     # design/SPEC-13-annotated-program-and-joint-allocation.md
     mma = arch.primary_cu.mma_for(HwOperand.I8)
@@ -2781,7 +2793,7 @@ def _enumerate_single_stratum_polycodecs(
     if not is_link and nt >= 256 and kt >= 64:
         l0_atoms.append(StreamLutCode(4, 64, 1, ExecCodomain.I8, False, scale_fmt=ScaleFmt.PER_ROW_FP32))
     if not is_link:
-        l0_atoms.extend(_integer_crt_candidates(arch, kt))
+        l0_atoms.extend(_integer_crt_candidates(arch, kt, phase_bits=1, complex_support=False))
     if not is_link and (nt == 1 or kt == 1) and tensor_moments is not None and tensor_moments.is_measured and (tensor_moments.norm_log2_span_global > 0.0 or tensor_moments.norm_log2_span_blk64 > 0.0):
         l0_atoms.extend(log_cands)
     if not is_link and nt > 1 and kt >= 64:
@@ -3160,7 +3172,7 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
 
     mrs = radix_frontier((1, 2))
     pool: list[CodecExpr] = [ATOM_ZERO, ATOM_WIRE_BF16, replace(ATOM_INT8, scale_fmt=ScaleFmt.PER_ROW_FP32), base, wide, base_f32, wide_f32,
-                            ResidualCode(base, base, mmse_gauge=False), *_integer_crt_candidates(node, k)]
+                            ResidualCode(base, base, mmse_gauge=False), *_integer_crt_candidates(node, k, phase_bits=1, complex_support=False)]
     pool.append(replace(ATOM_INT8, scale_fmt=ScaleFmt.BLK512_FP16))
     pool.extend(replace(atom, scale_fmt=fmt) for atom in (ATOM_INT4, ATOM_INT2)
                 for fmt in (base.scale_fmt, wide.scale_fmt, ScaleFmt.BLK512_FP16))
