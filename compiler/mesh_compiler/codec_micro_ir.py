@@ -398,7 +398,7 @@ class _LowerBuilder:
                     self.add_input(BufferSpec(ln, BufferDtype.I8 if is_i8 else BufferDtype.F32, StreamRole.LUT, expr.lut_entries * gd * (1 if is_i8 else 4)))
                 rv, dv = self.next_ssa(f"bits_s{st}" if expr.stages > 1 else "bits"), self.next_ssa(f"deq_s{st}" if expr.stages > 1 else "deq")
                 self.ops.extend([LoadBitsOp(rv, dn, b, pk, expr.block_size, signed=False, stratum=spfx.rstrip("_"), group_dim=gd), DequantAtomOp(dv, rv, MicroAtom.LUT_I8 if is_i8 else MicroAtom.LUT16, ln, 0, expr.lut_entries, cd, expr.stages, group_dim=gd)])
-                if use_static_lut and expr.stages > 1:
+                if (use_static_lut or (expr.native_i8_lookup and apply_scale)) and expr.stages > 1:
                     sb_st, sv_st = f"{spfx}scale", self.next_ssa(f"sc_s{st}")
                     self.add_input(BufferSpec(sb_st, BufferDtype.F16, StreamRole.SCALE, 2))
                     self.ops.append(ScaleApplyOp(sv_st, dv, sb_st, ScaleEncoding.FP16, expr.block_size))
@@ -407,7 +407,9 @@ class _LowerBuilder:
                     svals.append(dv)
             cur = self.next_ssa("rvq") if expr.stages > 1 else svals[0]
             if expr.stages > 1:
-                self.ops.append(CombineStrataOp(cur, tuple(svals), MicroOpKind.ADD, kind=CombineKind.DUAL_RVQ if expr.stages == 2 else CombineKind.RVQ, saturate_i8=(is_i8 and not use_static_lut)))
+                self.ops.append(CombineStrataOp(cur, tuple(svals), MicroOpKind.ADD, kind=CombineKind.DUAL_RVQ if expr.stages == 2 else CombineKind.RVQ, saturate_i8=(is_i8 and not use_static_lut and not expr.native_i8_lookup)))
+                if expr.native_i8_lookup and apply_scale:
+                    return cur
         if expr.lattice_coset in ("e8", "d8", "d4"):
             lat, cb, lv = expr.lattice_coset, f"{pfx}coset", self.next_ssa(f"lat_{expr.lattice_coset}")
             self.add_input(BufferSpec(cb, BufferDtype.U8, StreamRole.COSET, 8 if lat in ("e8", "d8") else 16))
@@ -705,7 +707,7 @@ class _LowerBuilder:
             for st_i, spfx in enumerate(pfxs):
                 ob = f"{spfx}data"; self.add_output(BufferSpec(ob, dt, StreamRole.OUTPUT, bb, read_only=False))
                 sb: str | None = None
-                if self.wire_page_mode and expr.stages > 1:
+                if (self.wire_page_mode or expr.native_i8_lookup) and expr.stages > 1:
                     sb, sfmt, sdt_o, sbb_o = f"{spfx}scale", ScaleEncoding.FP16, "f16", 2
                 elif self.wire_page_mode:
                     sb, sfmt, sdt_o, sbb_o = f"{pfx}scale", ScaleEncoding.F32, "f32", 4
@@ -3771,9 +3773,18 @@ class TransducerStratum:
             return ATOM_SPEC_BY_NAME[self.codec.kind.value].bitwidth
         return 8
 
+    @property
+    def weight_bits(self) -> int:
+        if self.stratum_kind == StratumKind.DIRECT_I8:
+            if isinstance(self.codec, StreamLutCode):
+                return self.codec.bits_per_index
+            if isinstance(self.codec, CodecAtom):
+                return ATOM_SPEC_BY_NAME[self.codec.kind.value].bitwidth
+        return 8
+
     def single_scale(self, width: int) -> bool:
         return (self.stratum_kind in (StratumKind.FP16, StratumKind.DIRECT_I8)
-                and self.scale_fmt is not None and self.residual_of is None
+                and self.scale_fmt is not None and self.residual_of is None and not self.sparse_count
                 and (not self.scale_block_k or self.scale_block_k >= width))
 
     def activation_scale_type(self, spec: CodecTransducerSpec) -> ExecCodomain:
@@ -3805,6 +3816,9 @@ class TransducerStratum:
     scale_fmt: ScaleFmt | None = None
     permutations: tuple[TransducerPermutation, ...] = ()
     residual_of: int | None = None
+    sparse_count: int = 0
+    sparse_path: str = ""
+    shared_activation: int | None = None
 
     @property
     def stream_prefix(self) -> str:
@@ -4161,8 +4175,11 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
             scale_block_k = ozaki_effective_block_size(k_eff, oz_s.block_size) if kl else oz_s.block_size
         elif isinstance(sc_u, CodecAtom) and sc_u.kind == AtomKind.FP16:
             kind, cds, direct_atoms = StratumKind.FP16, (ExecCodomain.F16,), (ExecCodomain.F16,)
-        elif isinstance(sc_u, CodecAtom) and sc_u.kind in (AtomKind.INT4, AtomKind.INT2) and residual_of is not None:
+        elif isinstance(sc_u, CodecAtom) and sc_u.kind in (AtomKind.INT4, AtomKind.INT2) and sc_u.scale_fmt is not None:
             kind, cds, direct_atoms = StratumKind.DIRECT_I8, (ExecCodomain.I8,), ()
+        elif isinstance(sc_u, StreamLutCode) and sc_u.native_i8_lookup and not sc_had:
+            kind, cds, direct_atoms = StratumKind.DIRECT_I8, (ExecCodomain.I8,), ()
+            scale_fmt, scale_block_k = sc_u.scale_fmt, sc_u.block_size
         elif pure_bf16:
             kind = StratumKind.BF16
         elif ExecCodomain.I8 in direct_atoms:
@@ -4217,6 +4234,17 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
                 sn = source.name
                 spfx = f"{pfx}s{si}_" if len(active) > 1 or ks_res is not None else pfx
                 _flatten(k0 + sk0, skl, sc, f"{s_nm}:{sn}" if s_nm else sn, spfx, stage, gain_s, perms)
+            return
+        if isinstance(ex_u, StreamLutCode) and ex_u.native_i8_lookup and ex_u.stages > 1 and ex is ex_u:
+            first = len(strata_list)
+            for i in range(ex_u.stages):
+                part = _build_stratum(k0, kl, replace(ex_u, stages=1), f"{s_nm}:rvq{i}", f"{pfx}s{i}_",
+                                      stage+i, gain_s, perms)
+                strata_list.append(replace(part, shared_activation=first if i else None))
+            return
+        if isinstance(ex_u, SparseOutlierSplit) and ex is ex_u and ex_u.native_i8_bulk:
+            part = _build_stratum(k0, kl, ex_u.bulk, s_nm, f"{pfx}bulk_", stage, gain_s, perms)
+            strata_list.append(replace(part, sparse_count=ex_u.k_outliers, sparse_path=pfx))
             return
         if isinstance(ex_u, ResidualCode) and ex_u.is_bilinear_i8:
             sub_gain = f"{pfx}mmse_gain" if ex_u.mmse_gauge else gain_s
@@ -4325,7 +4353,8 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
     terms = tuple(map(product_term, strata_list))
     residuals = tuple((st.residual_of, i) for i, st in enumerate(strata_list) if st.residual_of is not None)
     products = tuple(
-        TransducerProduct(p.a_idx, p.w_idx, p.radix_spec, p.a_coarse, p.w_coarse)
+        TransducerProduct(p.a_idx if strata_list[p.a_idx].shared_activation is None else strata_list[p.a_idx].shared_activation,
+                          p.w_idx, p.radix_spec, p.a_coarse, p.w_coarse)
         for p in enumerate_bilinear_products(terms, terms, a_residuals=residuals,
                                             w_residuals=residuals, matched_stages=True)
         if strata_list[p.a_idx].stratum_kind != StratumKind.ZERO and strata_list[p.w_idx].stratum_kind != StratumKind.ZERO

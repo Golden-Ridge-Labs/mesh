@@ -48,7 +48,7 @@ def block_major_data(spec, st, rows, cacheline_bytes):
     # worst alignment, a contiguous slab must use strictly fewer lines.
     bk = st.scale_block_k
     line = cacheline_bytes
-    if not (st.residual_bits == 8 and line and bk and st.stratum_kind == StratumKind.DIRECT_I8
+    if not (st.weight_bits == 8 and not st.sparse_count and line and bk and st.stratum_kind == StratumKind.DIRECT_I8
             and st.k_len >= line + bk and bk < line
             and (rows * bk + 2 * (line - 1)) // line < rows):
         return False
@@ -118,15 +118,19 @@ def activation_layout(spec: CodecTransducerSpec, rows: int):
     from math import prod
     streams = tuple(
         stream
-        for st in spec.strata if st.stratum_kind != StratumKind.ZERO
+        for st in spec.strata if st.stratum_kind != StratumKind.ZERO and st.shared_activation is None
         for stream in (*_streams(st, rows, spec), *_coarse_streams(spec, st, rows))
     )
 
-    if 2*len(streams) + 1 <= 31:
+    direct = [s for s in spec.strata if s.stratum_kind == StratumKind.DIRECT_I8
+              and s.shared_activation is None and s.residual_of is None]
+    shared = any(a.k_start + a.k_len == b.k_start and min(a.weight_bits, b.weight_bits) < 8
+                 for a, b in zip(direct, direct[1:]))
+    if 2*len(streams) + 1 <= 31 and not shared:
         return streams, ()
     offset = 0
     views = []
-    for key, ty, shape in streams:
+    for key, ty, shape in sorted(streams, key=lambda item: item[1].value):
         offset = (offset + 15) & -16
         views.extend((
             f"  %ptr_{key} = getelementptr inbounds i8, i8 addrspace(1)* %a_packed, i64 {offset}",
@@ -139,7 +143,7 @@ def activation_layout(spec: CodecTransducerSpec, rows: int):
 def _encoding_stages(spec: CodecTransducerSpec):
     # The residual encoder owns the base output as well as both packed cross terms.
     fused_bases = {st.residual_of for st in spec.strata if st.residual_of is not None}
-    return (st for index, st in enumerate(spec.strata) if index not in fused_bases and st.stratum_kind != StratumKind.ZERO)
+    return (st for index, st in enumerate(spec.strata) if index not in fused_bases and st.shared_activation is None and st.stratum_kind != StratumKind.ZERO)
 
 
 def _stage_groups(st: TransducerStratum, simd_width: int) -> int:

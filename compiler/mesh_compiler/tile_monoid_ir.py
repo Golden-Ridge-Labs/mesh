@@ -1559,7 +1559,7 @@ def _evaluate_candidate_plan(
             scratch_bytes = sum(w.scratch_bytes for w in products)
             t_smem_us = prog.batch * scratch_bytes / (_nax_sram_bytes_per_us(node) * chip_bw_frac * occ_eff)
             can_overlap = all(cu.mma_for(w.operand).concurrent_with_alu for w in products) and not any(
-                st.residual_bits < 8 for st in transducer.strata)
+                st.weight_bits < 8 for st in transducer.strata)
             t_comp = (max(t_mma, t_alu) if can_overlap else t_mma + t_alu) + t_sync_us
         elif is_offload:
             if transducer is None:
@@ -1822,7 +1822,7 @@ def _nax_products_work(ts: CodecTransducerSpec, node: NodeArch, m: int, n: int,
     elif results and not results[-1].exchange:
         last = ts.products[-1]
         a, w = ts.strata[last.a_stratum], ts.strata[last.w_stratum]
-        if results[-1].barriers and _nax_scale_planes(a) and min(a.residual_bits, w.residual_bits) >= 8:
+        if results[-1].barriers and _nax_scale_planes(a) and min(a.residual_bits, w.weight_bits) >= 8:
             results = (*results[:-1], replace(results[-1], barriers=results[-1].barriers - 1))
     return results
 
@@ -1836,19 +1836,29 @@ def _nax_product_work(
     a, w = ts.strata[product.a_stratum], ts.strata[product.w_stratum]
     operand = {StratumKind.BF16: HwOperand.BF16, StratumKind.FP16: HwOperand.F16}.get(a.stratum_kind, HwOperand.I8)
     k = a.k_len if length is None else length
-    return _product_cost(operand, node.primary_cu.mma_for(operand).tile_k, k,
+    work = _product_cost(operand, node.primary_cu.mma_for(operand).tile_k, k,
                          a.scale_block_k or w.scale_block_k or k, product.radix_spec,
                          a.ozaki_spec.moduli if a.ozaki_spec else (), bool(a.ozaki_spec),
                          bool(w.gain_stream), 1 if product.a_stratum != product.w_stratum else _nax_scale_planes(a),
                          _nax_scale_bytes(w, product.w_coarse), m, n, exchange, m_tiles, n_tiles, batch,
-                         a.residual_bits, w.residual_bits,
+                         a.residual_bits, w.weight_bits, w.residual_of is not None,
                          a.single_scale(k) and w.single_scale(k) and not residual_product_basis(ts),
                          2 if a.activation_scale_type(ts) is ExecCodomain.F16 else 4)
+    from .codec_algebra import StreamLutCode
+    if isinstance(w.codec, StreamLutCode):
+        work = replace(work, weight_bytes=work.weight_bytes + w.codec.lut_entries,
+                       int_ops=work.int_ops + n*k*m_tiles)
+    if w.sparse_count:
+        cells = m*n*work.windows
+        work = replace(work, weight_bytes=work.weight_bytes + n*work.windows*w.sparse_count*5,
+                       int_ops=work.int_ops + cells*(7 + 3*w.sparse_count),
+                       float_ops=work.float_ops + cells*4*w.sparse_count)
+    return work
 
 
 @lru_cache(maxsize=8192)
 def _product_cost(operand, tile_k, k, block_k, radix, moduli, ozaki, gain, planes, scale_bytes,
-                  m, n, exchange, m_tiles, n_tiles, batch, a_bits, w_bits, direct, a_scale_bytes) -> _NaxProductWork:
+                  m, n, exchange, m_tiles, n_tiles, batch, a_bits, w_bits, residual_weight, direct, a_scale_bytes) -> _NaxProductWork:
     from .air_stratum_gemm import reconstruction_op_counts, stratum_radix_window
 
     rp, cp = (radix.row_pack, radix.col_pack) if radix else (1, 1)
@@ -1887,11 +1897,11 @@ def _product_cost(operand, tile_k, k, block_k, radix, moduli, ozaki, gain, plane
         barriers = 2 * int(exchange)
         scratch_bytes = 8 * cells * exchange
     unpack_ops = 0
-    for bits, rows in ((a_bits, m*n_tiles), (w_bits, n*m_tiles)):
+    for bits, rows, residual in ((a_bits, m*n_tiles, True), (w_bits, n*m_tiles, residual_weight)):
         if bits < 8:
             # compiler/mesh_compiler/air_stratum_gemm.py#expand
             address_ops = 2 + 2 + 3
-            shift_ops = 3 + 2 + 2*(bits == 2)
+            shift_ops = 3 + 2 + 2*(bits == 2 and residual)
             unpack_ops += rows*k*(address_ops + shift_ops)
             scratch_bytes += rows*k*2
             barriers += windows
@@ -1997,7 +2007,7 @@ def nax_codec_roofline_us(
     alu_us = sum(w.int_ops for w in products) / (node.alu_int_tops * 1e6)
     alu_us += sum(w.float_ops for w in products) / (node.alu_f32_tflops * 1e6)
     overlap = all(cu.mma_for(w.operand).concurrent_with_alu for w in products) and not any(
-        st.residual_bits < 8 for st in ts.strata)
+        st.weight_bits < 8 for st in ts.strata)
     compute = max(mma_us, alu_us) if overlap else mma_us + alu_us
     sync_us = sum(w.barriers for w in products) * cu.barrier_latency_cycles / (cu.clock_ghz * 1e3)
     l2_bytes = sum(w.activation_bytes*nt + w.weight_bytes*mt for w in products)

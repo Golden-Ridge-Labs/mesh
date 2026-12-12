@@ -29,7 +29,7 @@ from .air_emitter import (
     _format_air_sig,
     _log2_exact,
 )
-from .codec_algebra import INT8_SCALE_LAYOUTS, RadixSpec
+from .codec_algebra import INT8_SCALE_LAYOUTS, RadixSpec, StreamLutCode
 
 if TYPE_CHECKING:
     from .air_emitter import AirModuleBuilder
@@ -182,8 +182,8 @@ def stratum_scale_workspace(ts, exchanges, bm, bn, sram_bytes):
         block = a.scale_block_k or w.scale_block_k or a.k_len
         blocks = (a.k_len + block - 1) // block
         scale_words = 0 if not fused and a.single_scale(a.k_len) and w.single_scale(w.k_len) else planes * (bm + bn) * (2 if fused else 1)
-        unpack_words = sum((tile * block + 3) // 4 for st, tile in ((a, bm), (w, bn))
-                           if st.residual_bits < 8) if not fused else (
+        unpack_words = sum((tile * block + 3) // 4 for bits, tile in ((a.residual_bits, bm), (w.weight_bits, bn))
+                           if bits < 8) if not fused else (
             (bm+bn)*block//4 if any(st.residual_bits < 8 for st in ts.strata) else 0)
         exchange_words += unpack_words
         available = (sram_bytes // 4 - exchange_words) if sram_bytes is not None else scale_words
@@ -527,7 +527,8 @@ def emit_stratum_gemm(
             unpacked = {}
             cursor = scale_base
             for key, (data, _, _, origin, extent) in operands.items():
-                bits = ts.strata[key[1]].residual_bits
+                st = ts.strata[key[1]]
+                bits = st.weight_bits if key[0] == OperandSide.W else st.residual_bits
                 if bits == 8:
                     continue
                 lanes = 8 // bits
@@ -549,8 +550,14 @@ def emit_stratum_gemm(
                     shift = b.value(f"sub nuw i32 {8-bits}, {shift}")
                     shift = b.value(f"trunc i32 {shift} to i8")
                     high = b.value(f"shl i8 {packed}, {shift}")
-                    digit = b.value(f"ashr i8 {high}, {8-bits}")
-                    if bits == 2:
+                    if isinstance(st.codec, StreamLutCode):
+                        lut = stream(st.stream_prefix + "lut", "i8", StreamBinding(OperandSide.W, st.stream_path + "lut"))
+                        code = b.value(f"lshr i8 {high}, {8-bits}")
+                        entry = b.value(f"zext i8 {code} to i32")
+                        digit = b.load("i8", 1, b.ptr("i8", 1, lut, entry))
+                    else:
+                        digit = b.value(f"ashr i8 {high}, {8-bits}")
+                    if bits == 2 and st.residual_of is not None:
                         digit = b.value(f"shl i8 {digit}, 1")
                         digit = b.value(f"or i8 {digit}, 1")
                     dest = b.ptr("i8", 3, buf, i)
@@ -592,7 +599,7 @@ def emit_stratum_gemm(
                 if native_accumulate:
                     b.emit(
                         _ct_run(
-                            _NAX_OP_RUN[(atom.value, atom.value)], "%acc_desc", "%tA_raw", "%tB_raw", "%acc_base", "%nt"
+                            run, "%acc_desc", "%tA_raw", "%tB_raw", "%acc_base", "%nt"
                         )
                     )
                     return width
@@ -655,6 +662,28 @@ def emit_stratum_gemm(
                                     pair = b.value(f"select i1 {first}, float {pair}, float 0.0")
                                 op = "fadd" if plane else "fmul"
                                 val = b.value(f"{op} float {val}, {pair}")
+                        if wst.sparse_count:
+                            path = wst.sparse_path
+                            indices = stream("w_" + path + "sp_idx", "i8", StreamBinding(OperandSide.W, path + "sp_idx"))
+                            values = stream("w_" + path + "sp_val", "float", StreamBinding(OperandSide.W, path + "sp_val"))
+                            wr = b.value(f"add nuw i32 {axes['w'][0]}, {lc}")
+                            wb = b.value(f"mul nuw i32 {wr}, {blocks}")
+                            wb = b.value(f"add nuw i32 {wb}, {bi}")
+                            start = b.value(f"mul nuw i32 {wb}, {wst.sparse_count}")
+                            ar = b.value(f"add nuw i32 {axes['a'][0]}, {lr}")
+                            ak = b.value(f"mul nuw i32 {ar}, {k}")
+                            ak = b.value(f"add nuw i32 {ak}, {offset}")
+                            for slot in range(wst.sparse_count):
+                                pos = b.value(f"add nuw i32 {start}, {slot}")
+                                idx = b.load("i8", 1, b.ptr("i8", 1, indices, pos))
+                                weight = b.load("float", 1, b.ptr("float", 1, values, pos))
+                                idx = b.value(f"zext i8 {idx} to i32")
+                                col_a = b.value(f"add nuw i32 {ak}, {idx}")
+                                q = b.load("i8", 1, b.ptr("i8", 1, operands[term_keys[0][0]][0], col_a))
+                                q = b.value(f"sitofp i8 {q} to float")
+                                act = b.value(f"fmul float {q}, {sa}")
+                                correction = b.value(f"fmul float {act}, {weight}")
+                                val = b.value(f"fadd float {val}, {correction}")
                         if gain is not None:
                             val = b.value(f"fmul float {val}, {gain}")
                         if same_owner:

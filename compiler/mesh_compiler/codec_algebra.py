@@ -23,7 +23,7 @@ _T = TypeVar("_T")
 from .abi_schema import (
     ATOM_SPECS, ATOM_SPEC_BY_NAME, CODEC_DESC_MAGIC, DYADIC_LUT2_I8, SPARSE_DTYPE_SPECS,
     AtomId, BasisKind, CodecDescriptor, LutKind, ScaleFmt, SparseDtype,
-    recover_walsh_row64, walsh_row_mask64,
+    align_up_bytes, recover_walsh_row64, walsh_row_mask64,
 )
 from .operation_types import CollectiveAlgebra, MonoidKind, PureMonoid
 from .algebra import (
@@ -250,6 +250,12 @@ class StreamLutCode(_MicroIRMixin):
         if self.codebook_codomain not in (ExecCodomain.I8, ExecCodomain.F32) or self.lattice_coset not in (None, "e8", "d8", "d4") or self.entropy_wrap not in (None, "mealy_rans", "rans"):
             raise ValueError(f"Invalid StreamLutCode options: {self}")
     @property
+    def native_i8_lookup(self) -> bool:
+        return (self.group_dim == 1 and self.bits_per_index in (2, 4) and self.codebook_codomain == ExecCodomain.I8
+                and not self.lattice_coset and not self.entropy_wrap and self.scale_fmt == ScaleFmt.BLK64_FP16
+                and self.block_size == INT8_SCALE_LAYOUTS[self.scale_fmt][0])
+
+    @property
     def lut_entries(self) -> int: return 1 << int(self.bits_per_index)
     @property
     def effective_rate_bpe(self) -> float:
@@ -318,6 +324,12 @@ class OrthoWrap(_MicroIRMixin):
 class SparseOutlierSplit(_MicroIRMixin):
     k_outliers: int; block_size: int; outlier: CodecExpr; bulk: CodecExpr; meta_bits_per_block: float | None = None
     def children(self) -> tuple[CodecExpr, ...]: return (self.outlier, self.bulk)
+    @property
+    def native_i8_bulk(self) -> bool:
+        return (self.k_outliers > 0 and self.outlier == ATOM_FP32 and isinstance(self.bulk, CodecAtom)
+                and self.bulk.kind in (AtomKind.INT2, AtomKind.INT4, AtomKind.INT8)
+                and self.bulk.scale_fmt == ScaleFmt.BLK64_FP16 and self.block_size == INT8_SCALE_LAYOUTS[self.bulk.scale_fmt][0])
+
     @property
     def effective_meta_bits_per_block(self) -> float:
         if self.meta_bits_per_block is not None: return float(self.meta_bits_per_block)
@@ -1061,7 +1073,7 @@ def _stratum_compact_block_bits(expr: CodecExpr, w_s: int) -> float:
         ak = core.kind
         if ak is AtomKind.ZERO: return 0.0
         if ak is AtomKind.FP32: return float(w_s * 32)
-        if ak in (AtomKind.FP16, AtomKind.INT2): return w_s * _bpe_of(core, False, w_s)
+        if ak in (AtomKind.FP16, AtomKind.INT2) or core.scale_fmt is not None: return w_s * _bpe_of(core, False, w_s)
         if ak is AtomKind.BF16: return float(w_s * 16)
         if ak is AtomKind.INT8:
             return float(w_s) * _bpe_of(core, False, w_s) if core.scale_fmt is not None else float(w_s * 8 + 16)
@@ -1073,7 +1085,7 @@ def _stratum_compact_block_bits(expr: CodecExpr, w_s: int) -> float:
         return float(w_s) * core.bpe
     if isinstance(core, StreamLutCode):
         pay = ((w_s * int(core.bits_per_index) + 7) // 8) * 8 * int(core.stages)
-        meta = 16 if core.scale_fmt == ScaleFmt.BLK64_FP16 else 0
+        meta = 16 * core.stages if core.scale_fmt == ScaleFmt.BLK64_FP16 else 0
         return float(pay + meta)
     if isinstance(core, OzakiCrtCode):
         return float(core.layout(w_s).row_bits)
@@ -1086,9 +1098,18 @@ def _bpe_of(expr: CodecExpr, bulk: bool, width: int | None = None, rows: int | N
             return expr.bpe
         block, _, nbytes = INT8_SCALE_LAYOUTS[expr.scale_fmt]
         scale_bpe = (8 * nbytes * math.ceil(width / (block or width)) / width) if width else (8 * nbytes / block if block else 0.0)
-        return ATOM_SPEC_BY_NAME[expr.kind.value].bitwidth + scale_bpe
+        bits = ATOM_SPEC_BY_NAME[expr.kind.value].bitwidth
+        if width and rows and not bulk:
+            data = align_up_bytes(rows * math.ceil(width * bits / 8))
+            scales = align_up_bytes(rows * math.ceil(width / (block or width)) * nbytes)
+            return 8 * (data + scales) / (rows * width)
+        return (8 * math.ceil(width * bits / 8) / width if width else bits) + scale_bpe
     if isinstance(expr, OzakiCrtCode):
         return _stratum_compact_block_bits(expr, width) / width if width else expr.effective_rate_bpe
+    if isinstance(expr, StreamLutCode) and expr.native_i8_lookup and rows and width and not bulk:
+        data = align_up_bytes(rows * math.ceil(width * expr.bits_per_index / 8))
+        scales = align_up_bytes(rows * math.ceil(width / expr.block_size) * INT8_SCALE_LAYOUTS[expr.scale_fmt][2])
+        return 8 * expr.stages * (data + scales + align_up_bytes(expr.lut_entries)) / (rows * width)
     if isinstance(expr, (StreamLutCode, LogRangeCode)): return expr.effective_rate_bpe
     if isinstance(expr, MixedRadixPack):
         if width and expr.carry_free_mma:
@@ -1102,7 +1123,14 @@ def _bpe_of(expr: CodecExpr, bulk: bool, width: int | None = None, rows: int | N
         scale_bpe = 0.0 if (bulk or expr.scale_fmt in (ScaleFmt.NONE, ScaleFmt.PER_ROW_FP32)) else (16.0 / 64.0)
         return ((float(expr.hw_w_bits) / float(expr.col_pack)) + scale_bpe) if expr.col_pack > 1 else (_bpe_of(expr.inner, bulk) + scale_bpe)
     if isinstance(expr, (DiagonalGauge, OrthoWrap)): return _bpe_of(expr.inner, bulk, width, rows)
-    if isinstance(expr, SparseOutlierSplit): return _bpe_of(expr.bulk, bulk) + (0.0 if bulk else expr.effective_meta_bits_per_block / max(1, expr.block_size))
+    if isinstance(expr, SparseOutlierSplit):
+        base = _bpe_of(expr.bulk, bulk, width, rows)
+        if bulk:
+            return base
+        if rows and width and expr.native_i8_bulk:
+            count = rows * math.ceil(width / expr.block_size) * expr.k_outliers
+            return base + 8 * (align_up_bytes(count) + align_up_bytes(count * 4)) / (rows * width)
+        return base + expr.effective_meta_bits_per_block / max(1, expr.block_size)
     if isinstance(expr, BlockSplitSum):
         active = [s for s in expr.strata if s.width > 0]
         if not active: return 0.0
@@ -1862,6 +1890,9 @@ def parse_codec_expr(name: str, bits_per_elem: float = -1.0, basis: str = "") ->
     elif "fp32" in key or "f32" in key or "float32" in key: core = ATOM_FP32; use_had = False
     elif "nvfp4" in key or "fp4" in key: core = ATOM_FP4_E2M1
     elif "fp8" in key or "mxfp8" in key: core = ATOM_FP8_E4M3
+    elif key in ("lut2", "lut2_g64", "lut4_16", "rvq2_2b", "rvq2_4b"):
+        core = StreamLutCode(4 if key in ("lut4_16", "rvq2_4b") else 2,
+                             stages=2 if key.startswith("rvq2") else 1, scale_fmt=ScaleFmt.BLK64_FP16)
     elif "slut" in key or "stream_lut" in key:
         bits = 4 if "4b" in key else (3 if "3b" in key else 2)
         st_n = 2 if "x2" in key else (3 if "x3" in key else 1)
@@ -3089,25 +3120,29 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
         (ScaleFmt.BLK64_FP16, ScaleFmt.BLK128_FP16, ScaleFmt.BLK64_FP32, ScaleFmt.BLK128_FP32)
     )
     block = INT8_SCALE_LAYOUTS[base.scale_fmt][0]
-    configs = synthesize_radix_configs(hw_a_bits=i8.bitwidth, hw_w_bits=i8.bitwidth,
-                                       acc_bits=mma.acc_bits, k_windows=(block,), pack=(1, 2))
-    # Keep the best window for each digit alphabet, which fixes quantization distortion.
-    by_digits: dict[tuple[int, int], RadixSpec] = {}
-    for rad in configs:
-        key = (rad.q_a_max, rad.q_w_max)
-        current = by_digits.get(key)
-        if current is None or (rad.k_window, rad.base_w) > (current.k_window, current.base_w):
-            by_digits[key] = rad
-    # Sum the two relative half-step bounds for symmetric uniform quantization.
-    def step_bound(rad: RadixSpec) -> float:
-        return 1 / rad.q_a_max + 1 / rad.q_w_max
+    def radix_frontier(pack):
+        configs = synthesize_radix_configs(hw_a_bits=i8.bitwidth, hw_w_bits=i8.bitwidth,
+                                           acc_bits=mma.acc_bits, k_windows=(block,), pack=pack)
+        by_digits = {}
+        for rad in configs:
+            key = rad.q_a_max, rad.q_w_max
+            current = by_digits.get(key)
+            if current is None or (rad.k_window, rad.base_w) > (current.k_window, current.base_w):
+                by_digits[key] = rad
+        return [_radix_codec(ATOM_INT8, rad) for rad in pareto_nondominated(
+            tuple(by_digits.values()), lambda r: (-r.k_window, 1/r.q_a_max + 1/r.q_w_max), eps=0.0)]
 
-    mrs = [_radix_codec(ATOM_INT8, rad) for rad in pareto_nondominated(
-        tuple(by_digits.values()), lambda r: (-r.k_window, step_bound(r)), eps=0.0,
-    )]
+    mrs = radix_frontier((1, 2))
     pool: list[CodecExpr] = [ATOM_ZERO, ATOM_WIRE_BF16, replace(ATOM_INT8, scale_fmt=ScaleFmt.PER_ROW_FP32), base, wide, base_f32, wide_f32,
                             ResidualCode(base, base, mmse_gauge=False), *_integer_crt_candidates(node, k)]
     pool.append(replace(ATOM_INT8, scale_fmt=ScaleFmt.BLK512_FP16))
+    pool.extend(replace(atom, scale_fmt=fmt) for atom in (ATOM_INT4, ATOM_INT2)
+                for fmt in (base.scale_fmt, wide.scale_fmt, ScaleFmt.BLK512_FP16))
+    if k % block == 0:
+        pool.extend(StreamLutCode(bits, stages=stages, scale_fmt=base.scale_fmt)
+                    for stages in (1, 2) for bits in (2, 4))
+        pool.extend(SparseOutlierSplit(count, block, ATOM_FP32, replace(atom, scale_fmt=base.scale_fmt))
+                    for atom in (ATOM_INT2, ATOM_INT4, ATOM_INT8) for count in (1, 2, 4))
     if node.supports_mma(HwOperand.F16):
         pool.append(replace(ATOM_FP16, scale_fmt=ScaleFmt.PER_ROW_FP32))
         pool.extend(replace(ATOM_FP16, scale_fmt=c.scale_fmt) for c in (base, wide, base_f32, wide_f32))
@@ -3117,6 +3152,11 @@ def native_nax_codec_pool(node: NodeArch, k: int) -> tuple[CodecExpr, ...]:
     pool.extend(ResidualCode(base, mr, mmse_gauge=False) for mr in mrs)
     if k % i8.scale_block_elems == 0:
         pool.extend(replace(mr, scale_fmt=ScaleFmt.BLK64_FP32) for mr in mrs)
+        from .hardware_model import air_capability_for_node
+        dims = air_capability_for_node(node).nax_matrix_extents
+        for pack in ((2, 2), (2, 3)):
+            if all(any(d * factor in dims for d in dims) for factor in pack):
+                pool.extend(replace(mr, scale_fmt=ScaleFmt.BLK64_FP32) for mr in radix_frontier(pack))
     if k % RAD_FWHT64_BASIS.block_size == 0:
         pool.append(OrthoWrap(RAD_FWHT64_BASIS, ATOM_LUT4_16))
     return tuple(pool)
@@ -3307,7 +3347,7 @@ def _solve_nax_contraction_frontier(
                       (node.mma_tflops(p.operand) * 1e6) for p in products)
         alu = sum(p.int_ops for p in products) / (node.alu_int_tops * 1e6)
         alu += sum(p.float_ops for p in products) / (node.alu_f32_tflops * 1e6)
-        serial = (any(st.residual_bits < 8 for st in ts.strata)
+        serial = (any(st.weight_bits < 8 for st in ts.strata)
                   or any(not cu.mma_for(p.operand).concurrent_with_alu for p in products))
         work = (compute + alu if serial else max(compute, alu)) * node.total_cus / parallel
         barriers = sum(2*p.windows for p in products if p.exchange)
@@ -3323,7 +3363,7 @@ def _solve_nax_contraction_frontier(
     def packed_minimum(ci, length):
         ts = lower_codec_to_transducer(strata[ci], k, node)
         return sum(math.ceil(m / (st.activation_radix_spec.row_pack if st.activation_radix_spec else 1))
-                   * math.ceil(length * (16 if st.stratum_kind in (StratumKind.BF16, StratumKind.FP16) else st.residual_bits) / 8) for st in ts.strata if st.stratum_kind != StratumKind.ZERO)
+                   * math.ceil(length * (16 if st.stratum_kind in (StratumKind.BF16, StratumKind.FP16) else st.residual_bits) / 8) for st in ts.strata if st.stratum_kind != StratumKind.ZERO and st.shared_activation is None)
 
     def pair_bound(hi, lo, width, compute):
         traffic = scratch[hi, width] + scratch[lo, k-width]

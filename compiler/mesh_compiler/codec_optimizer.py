@@ -687,6 +687,16 @@ def _quantize_symmetric_digits(
     return digits, stored
 
 
+def _pack_signed_digits(digits, bits):
+    if bits == 8:
+        return digits.to(torch.int8).contiguous()
+    lanes = 8 // bits
+    padded = torch.nn.functional.pad(digits, (0, -digits.shape[-1] % lanes))
+    groups = padded.reshape(len(digits), -1, lanes).int()
+    shifts = torch.arange(lanes, device=digits.device, dtype=torch.int32) * bits
+    return (((groups & ((1 << bits) - 1)) << shifts).sum(-1)).byte()
+
+
 def _quantize_atom_2d(
     wf: torch.Tensor, atom_id: AtomId, *, scale_fmt: ScaleFmt | None = None,
     hessian_64: torch.Tensor | None = None, codebook: Sequence[float] = SYM_UNIFORM_16,
@@ -717,7 +727,7 @@ def _quantize_atom_2d(
             else:
                 streams["scale"] = scale
         return (data.float()*step).reshape(n, -1)[:, :k], streams
-    if atom_id == AtomId.INT8_SYM and scale_fmt is not None:
+    if atom_id in (AtomId.INT8_SYM, AtomId.INT4_SYM, AtomId.INT2_SYM) and scale_fmt is not None:
         block_k, dtype, _ = ca.INT8_SCALE_LAYOUTS[scale_fmt]
         block_k = block_k or k
         nblocks = (k + block_k - 1) // block_k
@@ -729,7 +739,7 @@ def _quantize_atom_2d(
         scale_f32 = scales.float().unsqueeze(-1)
         data = digits.to(torch.int8)
         if emit_streams:
-            streams["data"] = data.reshape(n, -1)[:, :k].contiguous()
+            streams["data"] = _pack_signed_digits(data.reshape(n, -1)[:, :k], ca.ATOM_SPECS[atom_id].bitwidth)
             streams["rscale" if scale_fmt == ScaleFmt.PER_ROW_FP32 else "scale"] = (
                 scales[:, 0] if scale_fmt == ScaleFmt.PER_ROW_FP32 else scales
             ).contiguous()
@@ -844,10 +854,11 @@ def _quantize_stream_lut_2d(
             sc_st = bsc_st.to(torch.float32).reshape(n, nb, 1)
             if emit_streams:
                 streams[f"{spfx}scale"] = bsc_st.contiguous()
-                if st_n > 1 and st == 0: streams[f"{pfx}scale"] = bsc_st.contiguous()
         else:
             sc_st = torch.ones((n, 1, 1), dtype=torch.float32, device=wf.device)
-        idxs = ((wf_rem / sc_st).unsqueeze(-1) - lut.float()).abs().argmin(dim=-1)
+        normalized = wf_rem / torch.where(sc_st == 0, 1, sc_st)
+        idxs = torch.bucketize(normalized, (lut.float()[1:] + lut.float()[:-1]) / 2) if is_i8 else (
+            normalized.unsqueeze(-1) - lut.float()).abs().argmin(dim=-1)
         q_val = lut.float()[idxs] * sc_st
         wf_acc = wf_acc + q_val
         wf_rem = wf_rem - q_val
@@ -965,13 +976,8 @@ def _bilinear_components(values, expr, base, base_scale, streams=None, *, activa
     if streams is not None:
         streams[f"res_{scale_key}"] = res_scale
         streams["res_data"] = (
-            _pack_mr_digits(res_digits, radix.col_pack, radix.base_w) if radix else res_digits.to(torch.int8)
+            _pack_mr_digits(res_digits, radix.col_pack, radix.base_w) if radix else _pack_signed_digits(res_digits, packed_bits)
         )
-        if packed_bits < 8:
-            lanes = 8 // packed_bits
-            padded = torch.nn.functional.pad(res_digits, (0, -k % lanes)).reshape(len(values), -1, lanes)
-            shifts = torch.arange(lanes, device=values.device) * packed_bits
-            streams["res_data"] = (((padded & ((1 << packed_bits)-1)) << shifts).sum(-1)).byte()
     if radix is not None:
         coarse_scale = base_scale * qmax / radix.q_a_max
         coarse_digits, coarse = quantize(base, coarse_scale, radix.q_a_max)
@@ -1196,6 +1202,11 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
             out[f"{pfx}coset"] = torch.zeros((n, nb, 64 // g_sz), dtype=torch.uint8, device=wf.device)
         return w_hat
     if isinstance(expr, ca.SparseOutlierSplit):
+        if expr.native_i8_bulk:
+            bulk, idx, values = _separate_topk(wf, expr.block_size, expr.k_outliers)
+            out[f"{pfx}sp_idx"], out[f"{pfx}sp_val"] = idx.byte(), values
+            rec = _pack_streams_recursive(bulk, expr.bulk, f"{pfx}bulk_", out)
+            return rec.view(n, nb, expr.block_size).scatter_(-1, idx, values).view_as(wf)
         if (k_out := int(expr.k_outliers)) > 0:
             wb = wf.reshape(n, nb, 64)
             idx = torch.topk(wb.abs(), k=k_out, dim=-1, largest=True, sorted=True).indices
@@ -1631,14 +1642,16 @@ def _quant_sim_2d(wf: torch.Tensor, codec: ca.MeasurementSubject) -> torch.Tenso
     raise ValueError(f"Unsupported simulation codec: {codec!r}")
 
 
+def _separate_topk(wf, block, count):
+    values = wf.reshape(len(wf), -1, block)
+    indices = values.abs().argsort(dim=-1, descending=True, stable=True)[..., :count].contiguous()
+    return values.scatter(-1, indices, 0.0).view_as(wf), indices, values.gather(-1, indices)
+
+
 def _quant_sim_sparse_2d(wf: torch.Tensor, bulk_codec: CodecExpr, k_outliers: int, outlier_codec: ca.CodecAtom) -> torch.Tensor:
     """Literal 64-element-block sparse-outlier + bulk quantization simulation."""
     n, k = int(wf.shape[0]), int(wf.shape[1])
-    wb = wf.reshape(n, k // 64, 64)
-    _, top_idx = torch.topk(wb.abs(), k_outliers, dim=-1)
-    top_vals = torch.gather(wb, -1, top_idx)
-    bulk = wb.clone()
-    bulk.scatter_(-1, top_idx, 0.0)
+    bulk, top_idx, top_vals = _separate_topk(wf, 64, k_outliers)
     q_bulk = _quant_sim_2d(bulk.reshape(n, k), bulk_codec).reshape(n, k // 64, 64)
     if outlier_codec.kind is AtomKind.FP8_E4M3:
         sc_o = (top_vals.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / 448.0)
@@ -2026,6 +2039,8 @@ def measure_nax_contraction_moments(
             _, scales, reconstructed = _quantize_block_mr(x, limit, width, affine=affine)
             if affine:
                 centered = x - scales[1].repeat_interleave(width, -1)[:, :x.shape[1]]
+        elif isinstance(codec, (ca.StreamLutCode, ca.SparseOutlierSplit)):
+            reconstructed = _quant_sim_2d(x, codec)
         elif isinstance(codec, ca.OrthoWrap):
             centered = x = fwht64_antithetic_torch(x, depth_idx=0, inverse=False)
             reconstructed = x if activation else _quantize_atom_2d(
@@ -2070,6 +2085,14 @@ def measure_nax_contraction_moments(
     strata = tuple(c for c in pool if not row_scaled(c) and not isinstance(c, ca.OrthoWrap)
                    and (not isinstance(c, ca.MixedRadixPack) or c.scale_fmt == ScaleFmt.BLK64_FP32))
 
+    @cache
+    def activation_codec(codec):
+        leaf = codec.bulk if isinstance(codec, ca.SparseOutlierSplit) else codec
+        if isinstance(leaf, ca.StreamLutCode) or (isinstance(leaf, ca.CodecAtom)
+                and leaf.kind in (AtomKind.INT2, AtomKind.INT4, AtomKind.INT8) and leaf.scale_fmt):
+            return replace(ca.ATOM_INT8, scale_fmt=leaf.scale_fmt)
+        return codec
+
     def covariance(left, right, sorted_k, region=None, requests=None):
         start = time.perf_counter()
         try:
@@ -2107,6 +2130,8 @@ def measure_nax_contraction_moments(
         full = same and bounds[0] == (0, k)
 
         def panels(side, codec, span, count, width, step):
+            if side == 0:
+                codec = activation_codec(codec)
             size = sizes[side]
             batch = max(1, workspace // (16 * count * width))
             if resident or (snapshots and size*count*width <= workspace):

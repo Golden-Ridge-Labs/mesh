@@ -2323,9 +2323,6 @@ def _weight_codec_candidates_for_node(
             pareto_axes=("time", "bpe"), max_rel_rmse=max_rmse_op, max_kl=max_kl_op / hessian_trace, output_codec=output_codec or (ATOM_FP32 if sp.out_is_f32 else None),
             temperature=error_budget.temperature,
         )
-        sparse = [pt for pt in pts if any(part == ATOM_ZERO for part in pt.expr.walk())]
-        if sparse:
-            return (min(sparse, key=lambda pt: (pt.bpe, pt.time_us)).expr,), ()
         # The GPU frontier cannot dominate a different engine's schedule.
         options = dict.fromkeys(pt.expr for pt in pts)
         if any(node.engine_spec(e) for e in ("ane", "sme2")):
@@ -2756,6 +2753,9 @@ def solve_graph_lowering_plan(
     dram_bw_dp = _eff_dram_bytes_per_us(node)
     for step, u in enumerate(topo):
         sp_u, inc, ein, eout = specs[u], in_by_dst[u], ext_in_map.get(u), ext_out_map.get(u)
+        compression_first = (len(topo) == 1 and error_budget is not None
+                             and _nax_contraction_moments(sp_u, ir_graph, node) is not None)
+        best_bits = math.inf
         nstate: dict[FrontierKey, FrontierCost] = {}
         sbp: dict[FrontierKey, Backpointer] = {}
         for fkey, (cur_ms, cur_work, eng_avail, pred_times) in dp_state.items():
@@ -2773,6 +2773,15 @@ def solve_graph_lowering_plan(
                 total = spent if charge is identity or shared else spent.compose(charge)
                 if error_budget is not None and total is not spent and not total.is_within_budget(error_budget):
                     continue
+                if compression_first and chu.weight_codec is not None:
+                    rows = chu.output_row_support.n_active if chu.output_row_support else sp_u.n
+                    bits = rows * effective_bpe(chu.weight_codec, k_dim=sp_u.k, rows=rows)
+                    if bits > best_bits:
+                        continue
+                    if bits < best_bits:
+                        best_bits = bits
+                        nstate.clear()
+                        sbp.clear()
                 u_eng, t_dur = ("dma_nhi" if isinstance(sp_u.op, TransferOp) else isa_engine_id(chu.isa)), float(chu.node_est_us)
                 t_start, ssum, pipelined_end = float(eng_avail.get(u_eng, 0.0)), 0.0, None
                 next_encoded, activation_savings, fused_duration = still_encoded, 0.0, None

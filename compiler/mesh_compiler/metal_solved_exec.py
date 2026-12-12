@@ -1300,6 +1300,11 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
         other = self._phase.alternate if self._phase is not None else None
         return self._resident_weight_bytes + (other.resident_weight_bytes if other else 0)
 
+    @property
+    def packed_stream_bytes(self) -> int:
+        other = self._phase.alternate if self._phase is not None else None
+        return self._packed_stream_bytes + (other.packed_stream_bytes if other else 0)
+
     def _compile_runtime(self) -> None:
         solved, edges = self.solved_tile_graph, self.solved_tile_graph.edges
         layout = prepare_graph_memory_layout(solved, param_tensors=self.param_tensors, packed_weights=self.packed_weights, page_table_plan=self.page_table_plan, program_id=self.program_id, min_edge_bytes=16)
@@ -1347,6 +1352,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                             layouts.setdefault((weight, ref.stream), set()).add(ref if ref.block_shape else "canonical")
         transformed = {}
         self._resident_weight_bytes = 0
+        self._packed_stream_bytes = 0
         self.extra_weight_layout_bytes = 0
         for nm in (*solved.weight_edges, *self.param_tensors.keys()):
             if nm not in edge_b and nm in self.param_tensors and nm in edges:
@@ -1366,6 +1372,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
                 self._resident_weight_bytes += wb.nbytes
                 entry = getattr(self.packed_weights, "entries", {}).get(nm)
                 for stream, offset, size in getattr(entry, "stream_offsets", ()):
+                    self._packed_stream_bytes += size
                     requested = layouts.get((nm, stream), set())
                     names = sorted(requested - {"canonical"}, key=lambda ref: ref.block_shape)
                     in_primary = nm not in whole_weight_reads and "canonical" not in requested and not edges[nm].is_output
