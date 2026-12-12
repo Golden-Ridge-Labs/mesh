@@ -591,6 +591,11 @@ def _emit_contract_dot_f32(
         av = em.load_elem_f32(lhs_buf, em.i64_offset(lhs_base64, k_phi, lhs_stride_k, f"{pfx}_a"), lhs_atom, f"{pfx}_al")
         bv = em.load_elem_f32(rhs_buf, em.i64_offset(rhs_base64, k_phi, rhs_stride_k, f"{pfx}_b"), rhs_atom, f"{pfx}_bl")
         return (em.f32_fma(carried[0], av, bv, f"{pfx}_f"),)
+    if cooperative_simd and isinstance(k_extent, int) and k_extent % 32 == 0:
+        acc = _F32_ZERO
+        for offset in range(0, k_extent, 32):
+            acc, = _step(em.i32_add(lane_var, offset), (acc,))
+        return em.air_f32("simd_sum", acc, attr="#15", pfx=f"{pfx}_sum")
     (acc,) = em.emit_for_loop(init_k, k_extent, 32 if cooperative_simd else 1, _step, carried=(("acc", "float", _F32_ZERO),), pfx=pfx)
     return em.air_f32("simd_sum", acc, attr="#15", pfx=f"{pfx}_sum") if cooperative_simd else acc
 
@@ -694,7 +699,7 @@ def _emit_online_softmax_inv_l(em: _AirFuncEmitter, l_val: str, pfx: str = "inv"
 
 def _emit_lse_value_f32(em: _AirFuncEmitter, m_val: str, l_safe: str, row_ok: str, pfx: str = "lse") -> str:
     lse_v = em.f32_add(m_val, em.air_f32("fast_log", l_safe, pfx=f"{pfx}_lg"), f"{pfx}_v")
-    return em.f32_sel(row_ok, lse_v, _NEG_SENTINEL_F32, f"{pfx}_out")
+    return em.f32_sel(row_ok, lse_v, "0xFFF0000000000000", f"{pfx}_out")
 
 
 def _emit_lse_lane0_store(
@@ -1040,8 +1045,49 @@ def _emit_c1_online_softmax_streaming(
     return em.finish_kernel(dyn_args, ret_blk)
 
 
+def _dual_key_pair(em, dv, wk_atom, d0_64, d1_64, k0, k1, inv_rms, k_pos_f, pv, neg_log2_theta_over_d, i):
+    if dv.apply_k_norm and inv_rms is not None:
+        k0 = em.f32_mul(em.f32_mul(k0, inv_rms, f"kn0_{i}"), em.load_elem_f32("%W_K", d0_64, wk_atom, f"wk0_{i}"), f"kw0_{i}")
+        k1 = em.f32_mul(em.f32_mul(k1, inv_rms, f"kn1_{i}"), em.load_elem_f32("%W_K", d1_64, wk_atom, f"wk1_{i}"), f"kw1_{i}")
+    if dv.apply_k_rope and k_pos_f is not None:
+        ang = em.f32_mul(k_pos_f, em.air_f32("fast_exp2", em.f32_mul(em.op(f"pf_{i}", f"uitofp i32 {pv} to float"), neg_log2_theta_over_d, f"ea_{i}"), pfx=f"if_{i}"), f"ang_{i}")
+        cos_a, sin_a = _emit_fast_sincos_f32(em, em.f32_neg(ang, f"nang_{i}") if dv.rope_inverse else ang, f"rp{i}")
+        k0, k1 = em.f32_sub(em.f32_mul(k0, cos_a, f"k0c_{i}"), em.f32_mul(k1, sin_a, f"k1s_{i}"), f"rk0_{i}"), em.f32_add(em.f32_mul(k0, sin_a, f"k0s_{i}"), em.f32_mul(k1, cos_a, f"k1c_{i}"), f"rk1_{i}")
+    return k0, k1
+
+
+def _paged_query_bounds(em: _AirFuncEmitter, prog: TileMonoidProgram, bh: str) -> tuple[str, str, str, str, int]:
+    ind = prog.indirect_domain
+    meta = dict(prog.metadata)
+    B = int(meta.get("batch_seqs", ind.group_count))
+    Hq = int(meta.get("num_q_heads", max(1, int(prog.batch) // max(1, B))))
+    Hkv = int(meta.get("num_kv_heads", Hq))
+    gqa_ratio = max(1, Hq // Hkv)
+    Q_len, S_max, P = int(prog.m), int(meta.get("max_seq_len", prog.k)), int(ind.page_size)
+    max_pages = int(meta.get("max_pages_per_seq", (S_max + P - 1) // P))
+    causal, window_size = bool(meta.get("causal", True)), int(meta.get("window_size", 0))
+    b_seq, hq_idx = _emit_udiv_urem_const(em, bh, Hq, "bh")
+    hkv_idx = _emit_udiv_urem_const(em, hq_idx, gqa_ratio, "gqa")[0] if gqa_ratio > 1 else hq_idx
+    pt_b_base = em.linear_offset_i64([(b_seq, max_pages)], "ptb")
+
+    sl_raw = em.load_uniform_g_i32("%SEQ_LENS", em.zext32(b_seq, "b64"), ind.ragged_extent.counts_buf, "slraw")
+    sl_p0 = em.i32_sel(em.i32_cmp("sgt", sl_raw, 0, "slpos"), sl_raw, 0, "slp0")
+    seq_len = em.i32_sel(em.i32_cmp("ule", sl_p0, S_max, "slle"), sl_p0, S_max, "seqlen")
+    q_abs = em.i32_add("%q_idx", em.i32_sel(em.i32_cmp("uge", seq_len, Q_len, "geq"), em.i32_sub(seq_len, Q_len, "slsq", flags=""), 0, "bpos"), "qabs")
+    k_end = em.i32_sel(em.i32_cmp("ult", (qa_p1 := em.i32_add(q_abs, 1, "qap1")), seq_len, "ltsl"), qa_p1, seq_len, "kend") if causal else seq_len
+    if window_size > 0:
+        k_start = em.i32_sel(em.i32_cmp("ugt", q_abs, window_size, "gtw"), em.i32_sub(q_abs, window_size, "qamw", flags=""), 0, "kstart")
+        if not causal:
+            qa_pw = em.i32_add(q_abs, window_size + 1, "qapw")
+            k_end = em.i32_sel(em.i32_cmp("ult", qa_pw, k_end, "ltw"), qa_pw, k_end, "kendw")
+    else:
+        k_start = "0"
+
+    return k_start, k_end, pt_b_base, hkv_idx, Hkv
+
+
 def _lower_c1_online_softmax_dual_view_kernel(
-    prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None,
+    prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan | None, *, tile_plan: ParetoTilePlan | None = None,
 ) -> tuple[AirKernelSpec, str]:
     """Lower Gemma-4 ``DualViewPayloadMorphism`` FlashAttention over ONE shared pool ``U``."""
     dv = prog.dual_view_kv
@@ -1058,10 +1104,23 @@ def _lower_c1_online_softmax_dual_view_kernel(
     dyn_l: list[tuple[str, str, str]] = [("buf_r", _atom_llvm_ty(q_atom)[1], "Q"), ("buf_r", _atom_llvm_ty(u_atom)[1], "U")]
     if dv.apply_k_norm:
         dyn_l.append(("buf_r", _atom_llvm_ty(wk_atom)[1], "W_K"))
-    dyn_l.append(("buf_w", _atom_llvm_ty(o_atom)[1], "O"))
+    ind = prog.indirect_domain
+    if ind is not None:
+        dyn_l.extend((("buf_r", "i32", "BLOCK_TABLES"), ("buf_r", "i32", "SEQ_LENS")))
+    partial = prog.split_stage == SplitStage.PARTIAL
+    splits = prog.fold.split_factor if partial else 1
+    axes = [("q_idx", Q_len)]
+    rows = [("%b_idx", splits * Q_len), ("%q_idx", 1)]
+    if partial:
+        axes.append(("s_idx", splits))
+        rows.append(("%s_idx", Q_len))
+        save_lse, o_atom = True, TensorAtom.FP32
+    axes.append(("b_idx", B))
+    out_name, lse_name = ("PARTIAL_O", "PARTIAL_LSE") if partial else ("O", "LSE")
+    dyn_l.append(("buf_w", _atom_llvm_ty(o_atom)[1], out_name))
     if save_lse:
-        dyn_l.append(("buf_w", "float", "LSE"))
-    dyn_args = tuple(dyn_l + [("lane", "", "lane"), ("group_u2", "", "group")])
+        dyn_l.append(("buf_w", "float", lse_name))
+    dyn_args = tuple(dyn_l + [("lane", "", "lane"), (f"group_u{len(axes)}", "", "group")])
 
     sram_u_layout: LayoutMorphism | None = None
     for sname, lm in prog.sram_layouts:
@@ -1077,8 +1136,8 @@ def _lower_c1_online_softmax_dual_view_kernel(
 
     em = _AirFuncEmitter(kernel_name)
     tg_u_sym = em.add_tg_array("dv_u", D, "float") if sram_u_layout is not None else None
-    ret_blk = em.extract_group_and_guard(2, (("q_idx", Q_len), ("b_idx", B)), do_pfx="do_q")
-    q_base, u_b_base, o_base = em.linear_offset_i64([("%b_idx", Q_len * D), ("%q_idx", D)], "qb"), em.linear_offset_i64([("%b_idx", KV_len * D)], "ub"), em.linear_offset_i64([("%b_idx", Q_len * D), ("%q_idx", D)], "ob")
+    ret_blk = em.extract_group_and_guard(len(axes), tuple(axes), do_pfx="do_q")
+    q_base, u_b_base, o_base = em.linear_offset_i64([("%b_idx", Q_len * D), ("%q_idx", D)], "qb"), em.linear_offset_i64([("%b_idx", KV_len * D)], "ub"), em.linear_offset_i64([(idx, stride * D) for idx, stride in rows], "ob")
     o_slots_0, o_slots_1 = em.alloc_f32_slots(n_pair_iters, "o0_reg"), em.alloc_f32_slots(n_pair_iters, "o1_reg")
     neg_log2_theta_over_d = _f32_llvm_hex(-2.0 * math.log2(float(dv.rope_theta)) / float(D))
 
@@ -1088,11 +1147,22 @@ def _lower_c1_online_softmax_dual_view_kernel(
         d0 = em.i32_shl(p_var, 1, f"{pfx}_d0")
         return d0, em.i32_or(d0, 1, f"{pfx}_d1")
 
+    start, end = _emit_split_chunk_bounds(em, "%s_idx", math.ceil(KV_len / splits), KV_len, "kv") if partial else (0, KV_len)
+    if ind is not None:
+        lo, hi, table, head, heads = _paged_query_bounds(em, prog, "%b_idx")
+        start = em.i32_sel(em.i32_cmp("ugt", lo, start), lo, start)
+        end = em.i32_sel(em.i32_cmp("ult", hi, end), hi, end)
+
     def _kv_step(k_phi: str, carried: tuple[str, ...]) -> tuple[str, str]:
         m_cur, l_cur = carried
-        guard_ok = _emit_affine_guard_i1(em, score_map.guard, "%q_idx", k_phi, "dv_g", interior_unmasked=_prog_interior_unmasked(prog), k_bound_known=KV_len) if score_map else "true"
+        guard_ok = _emit_affine_guard_i1(em, score_map.guard, "%q_idx", k_phi, "dv_g", interior_unmasked=_prog_interior_unmasked(prog), k_bound_known=KV_len) if score_map and ind is None else "true"
         def _do_kv() -> tuple[str, str]:
-            u_row = em.i64_offset(u_b_base, k_phi, D, "ur")
+            if ind is not None:
+                page, off = _emit_udiv_urem_const(em, k_phi, ind.page_size, "pg")
+                phys = em.load_uniform_g_i32("%BLOCK_TABLES", em.i64_offset(table, page), ind.page_table_buf, "phys")
+                u_row = em.linear_offset_i64([(phys, heads * ind.page_size * D), (head, ind.page_size * D), (off, D)], "ur")
+            else:
+                u_row = em.i64_offset(u_b_base, k_phi, D, "ur")
             pairs: list[tuple[str, str, str, str, str, str]] = []
             sq_acc = _F32_ZERO
             for pi in range(n_pair_iters):
@@ -1118,13 +1188,7 @@ def _lower_c1_online_softmax_dual_view_kernel(
             for pi, (p_var, p_ok, d0_v, d1_v, u0_v, u1_v) in enumerate(pairs):
                 def _dot_pair(pv: str = p_var, d0: str = d0_v, d1: str = d1_v, u0: str = u0_v, u1: str = u1_v, i: int = pi) -> str:
                     d0_64, d1_64, k0, k1 = em.zext32(d0, f"kd0_{i}"), em.zext32(d1, f"kd1_{i}"), u0, u1
-                    if dv.apply_k_norm and inv_rms is not None:
-                        k0 = em.f32_mul(em.f32_mul(k0, inv_rms, f"kn0_{i}"), em.load_elem_f32("%W_K", d0_64, wk_atom, f"wk0_{i}"), f"kw0_{i}")
-                        k1 = em.f32_mul(em.f32_mul(k1, inv_rms, f"kn1_{i}"), em.load_elem_f32("%W_K", d1_64, wk_atom, f"wk1_{i}"), f"kw1_{i}")
-                    if dv.apply_k_rope and k_pos_f is not None:
-                        ang = em.f32_mul(k_pos_f, em.air_f32("fast_exp2", em.f32_mul(em.op(f"pf_{i}", f"uitofp i32 {pv} to float"), neg_log2_theta_over_d, f"ea_{i}"), pfx=f"if_{i}"), f"ang_{i}")
-                        cos_a, sin_a = _emit_fast_sincos_f32(em, em.f32_neg(ang, f"nang_{i}") if dv.rope_inverse else ang, f"rp{i}")
-                        k0, k1 = em.f32_sub(em.f32_mul(k0, cos_a, f"k0c_{i}"), em.f32_mul(k1, sin_a, f"k1s_{i}"), f"rk0_{i}"), em.f32_add(em.f32_mul(k0, sin_a, f"k0s_{i}"), em.f32_mul(k1, cos_a, f"k1c_{i}"), f"rk1_{i}")
+                    k0, k1 = _dual_key_pair(em, dv, wk_atom, d0_64, d1_64, k0, k1, inv_rms, k_pos_f, pv, neg_log2_theta_over_d, i)
                     q0, q1 = em.load_elem_f32("%Q", em.i64_add(q_base, d0_64, f"qi0_{i}"), q_atom, f"q0_{i}"), em.load_elem_f32("%Q", em.i64_add(q_base, d1_64, f"qi1_{i}"), q_atom, f"q1_{i}")
                     return em.f32_add(em.f32_mul(q0, k0, f"dp0_{i}"), em.f32_mul(q1, k1, f"dp1_{i}"), f"dpp_{i}")
                 dp_v = em.emit_if_val(p_ok, _dot_pair, _F32_ZERO, pfx=f"dvp{pi}")
@@ -1141,18 +1205,20 @@ def _lower_c1_online_softmax_dual_view_kernel(
         res = em.emit_if_vals(guard_ok, _do_kv, (("float", m_cur), ("float", l_cur)), pfx="kvg")
         return res[0], res[1]
 
-    m_fin, l_fin = em.emit_for_loop(0, KV_len, 1, _kv_step, carried=(("m", "float", _NEG_SENTINEL_F32), ("l", "float", _F32_ZERO)), pfx="kv")
+    m_fin, l_fin = em.emit_for_loop(start, end, 1, _kv_step, carried=(("m", "float", _NEG_SENTINEL_F32), ("l", "float", _F32_ZERO)), pfx="kv")
     row_ok, l_safe, inv_l = _emit_online_softmax_inv_l(em, l_fin, "inv")
     for pi in range(n_pair_iters):
         p_var = "%lane" if pi == 0 else em.i32_add("%lane", pi * 32, f"op_{pi}")
         def _store_pair(pv: str = p_var, i: int = pi) -> None:
             sd0, sd1 = _pair_dims(pv, f"osd{i}")
             for slot, dv_var, tag in ((o_slots_0[i], sd0, f"0_{i}"), (o_slots_1[i], sd1, f"1_{i}")):
-                on = _emit_fused_epilogue_f32(em, em.f32_mul(em.load_slot(slot, f"ov_{tag}"), inv_l, f"on_{tag}"), plan, pfx=f"oep{tag}")
-                em.store_elem_f32("%O", em.i64_offset(o_base, dv_var, 1, f"oi_{tag}"), on, o_atom, f"sto{tag}")
+                on = em.f32_mul(em.load_slot(slot, f"ov_{tag}"), inv_l, f"on_{tag}")
+                if not partial:
+                    on = _emit_fused_epilogue_f32(em, on, plan, pfx=f"oep{tag}")
+                em.store_elem_f32(f"%{out_name}", em.i64_offset(o_base, dv_var, 1, f"oi_{tag}"), on, o_atom, f"sto{tag}")
         em.emit_if(em.i32_cmp("ult", p_var, half_d, f"opok_{pi}"), _store_pair, pfx=f"stop{pi}")
     if save_lse:
-        _emit_lse_lane0_store(em, "%LSE", lambda: em.linear_offset_i64([("%b_idx", Q_len), ("%q_idx", 1)], "lsei"), m_fin, l_fin, ret_blk, row_ok=row_ok, l_safe=l_safe, pfx="stlse")
+        _emit_lse_lane0_store(em, f"%{lse_name}", lambda: em.linear_offset_i64(rows, "lsei"), m_fin, l_fin, ret_blk, row_ok=row_ok, l_safe=l_safe, pfx="stlse")
     else:
         em.br(ret_blk)
     return em.finish_kernel(dyn_args, ret_blk)
@@ -1311,50 +1377,122 @@ def _lower_c2_matrix_scan_kernel(prog: TileMonoidProgram, kernel_name: str, plan
 
 
 # ---------------------------------------------------------------------------
+def emit_attention_cache_tile(
+    name: str, operand: str, width: int, capacity: int,
+    prog: TileMonoidProgram, micro: CodecMicroProgram | None, threads: int,
+) -> str:
+    """Stage a logical tile into the shared K/V workspace, one SIMD group per codec block."""
+    em = _AirFuncEmitter(name)
+    tag = operand.lower()
+    em.cur_block = "do_qk" if operand == "K" else "do_pv"
+    ind = prog.indirect_domain
+    meta = dict(prog.metadata)
+    dual = prog.dual_view_kv if micro is None else None
+    key_view = dual is not None and operand == "K"
+    vec = width // 32 if key_view else (2 if micro else 8)
+    stride = width // vec
+    def copy(i: str, _: tuple[str, ...]) -> None:
+        row, col = _emit_udiv_urem_const(em, i, stride, tag + "rc")
+        token = em.i32_add("%k0", row, tag + "tok")
+        if ind is not None:
+            page, off = _emit_udiv_urem_const(em, token, ind.page_size, tag + "pg")
+            idx = em.i64_offset("%table_base", page, 1, tag + "idx")
+            ptr = em.op(tag + "ptr", f"getelementptr inbounds i32, i32 addrspace(1)* %BLOCK_TABLES, i64 {idx}")
+            physical = em.op(tag + "phys", f"load i32, i32 addrspace(1)* {ptr}, align 4")
+            slot = em.linear_offset_i64([(physical, meta["num_kv_heads"] * ind.page_size), ("%kv_head", ind.page_size), (off, 1)], tag + "slot")
+        else:
+            slot = em.linear_offset_i64([("%bh", prog.k), (token, 1)], tag + "slot")
+        vt = f"<{vec} x bfloat>"
+        if key_view:
+            base = em.i64_mul(slot, width, "ubase")
+            sq = _F32_ZERO
+            pairs = []
+            for j in range(width // 64):
+                pi = em.i32_add("%lane", j * 32)
+                d0 = pi if dual.rope_layout == "half" else em.i32_mul(pi, 2)
+                d1 = em.i32_add(d0, width // 2 if dual.rope_layout == "half" else 1)
+                a, b = (em.load_elem_f32("%U", em.i64_offset(base, d, 1), prog.inputs[1].primary_atom, "u") for d in (d0, d1))
+                pairs.append((pi, d0, d1, a, b))
+                if dual.apply_k_norm:
+                    sq = em.f32_fma(em.f32_fma(sq, a, a), b, b)
+            inv = None
+            if dual.apply_k_norm:
+                total = em.air_f32("simd_sum", sq, attr="#15", pfx="rsq")
+                ms = em.f32_mul(total, _f32_llvm_hex(1.0 / width))
+                inv = em.air_f32("fast_rsqrt", em.f32_add(ms, _f32_llvm_hex(dual.norm_eps)), pfx="irms")
+            pos = em.op("pos", f"uitofp i32 {token} to float")
+            theta = _f32_llvm_hex(-2.0 * math.log2(dual.rope_theta) / width)
+            for j, (pi, d0, d1, a, b) in enumerate(pairs):
+                keys = _dual_key_pair(em, dual, prog.inputs[2].primary_atom, em.zext32(d0), em.zext32(d1), a, b, inv, pos, pi, theta, j)
+                for dim, key in zip((d0, d1), keys):
+                    dst = em.i32_add(em.i32_mul(row, width), dim)
+                    dp = em.op("keyptr", f"getelementptr inbounds [{capacity} x bfloat], [{capacity} x bfloat] addrspace(3)* @_fa_cache_{name}, i64 0, i32 {dst}")
+                    bf = em.op("key", f"fptrunc float {key} to bfloat")
+                    em.emit(f"  store bfloat {bf}, bfloat addrspace(3)* {dp}, align 2")
+            return
+        if micro is None:
+            buf = "U" if dual else operand
+            src = em.i64_offset(em.i64_mul(slot, width, tag + "base"), col, vec, tag + "src")
+            ptr = em.op(tag + "srcp", f"getelementptr inbounds bfloat, bfloat addrspace(1)* %{buf}, i64 {src}")
+            vp = em.op(tag + "vecp", f"bitcast bfloat addrspace(1)* {ptr} to {vt} addrspace(1)*")
+            value = em.op(tag + "vec", f"load {vt}, {vt} addrspace(1)* {vp}, align 16")
+        else:
+            block = em.zext32(em.i32_lshr(col, 5, tag + "block"), tag + "block64")
+            addr = em.i64_add(em.i64_mul(slot, width // 64, tag + "base"), block, tag + "addr")
+            pair = _splice_codec_air_decode_block(em, micro, operand + "_", addr, block, tag + "decode")
+            value = "undef"
+            for j, x in enumerate(pair):
+                bf = em.op(tag + "bf", f"fptrunc float {x} to bfloat")
+                value = em.op(tag + "pair", f"insertelement {vt} {value}, bfloat {bf}, i32 {j}")
+        dst = em.i32_mul(i, vec, tag + "dst")
+        dp = em.op(tag + "dp", f"getelementptr inbounds [{capacity} x bfloat], [{capacity} x bfloat] addrspace(3)* @_fa_cache_{name}, i64 0, i32 {dst}")
+        dv = em.op(tag + "dv", f"bitcast bfloat addrspace(3)* {dp} to {vt} addrspace(3)*")
+        em.emit(f"  store {vt} {value}, {vt} addrspace(3)* {dv}, align {vec * 2}")
+    em.emit_for_loop("%tid", em.i32_mul("%k_len", stride, tag + "count"), threads, copy, pfx=tag + "copy")
+    em.barrier()
+    em.emit(f"  %{tag}_i8 = bitcast [{capacity} x bfloat] addrspace(3)* @_fa_cache_{name} to i8 addrspace(3)*")
+    return "\n".join(em.lines)
+
+
 def _lower_indirect_paged_kv_kernel(
-    prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, kv_micro: CodecMicroProgram | None = None, tile_plan: ParetoTilePlan | None = None,
+    prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan | None, *, kv_micro: CodecMicroProgram | None = None, tile_plan: ParetoTilePlan | None = None,
+    is_split_stage1: bool = False,
 ) -> tuple[AirKernelSpec, str]:
     ind = prog.indirect_domain
     if ind is None or ind.mode != IndirectMode.PAGED_KV:
         raise ValueError(f"Expected IndirectTileDomain(mode='paged_kv'), got {ind!r}")
     qk_node, pv_node, score_map = _extract_attn_contracts(prog, "paged_kv")
     meta = dict(prog.metadata)
-    B = int(meta.get("batch_seqs", ind.group_count))
-    Hq = int(meta.get("num_q_heads", max(1, int(prog.batch) // max(1, B))))
-    Hkv = int(meta.get("num_kv_heads", Hq))
-    gqa_ratio, total_bh = max(1, Hq // max(1, Hkv)), B * Hq
-    Q_len, S_max, P = int(qk_node.m), int(meta.get("max_seq_len", qk_node.n)), int(ind.page_size)
-    max_pages = int(meta.get("max_pages_per_seq", (S_max + P - 1) // P))
+    if prog.dual_view_kv is not None and kv_micro is None:
+        return _lower_c1_online_softmax_dual_view_kernel(prog, kernel_name, plan, tile_plan=tile_plan)
+    Q_len, P = prog.m, ind.page_size
     D_k, D_v = int(meta.get("D_k", qk_node.k)), int(meta.get("D_v", pv_node.n))
-    causal, window_size, save_lse = bool(meta.get("causal", True)), int(meta.get("window_size", 0)), _save_lse_flag(prog)
+    save_lse = _save_lse_flag(prog)
 
     q_atom, k_atom, v_atom, o_atom = qk_node.lhs.primary_atom, qk_node.rhs.primary_atom, pv_node.rhs.primary_atom, _out_atom(prog)
+    splits = prog.fold.split_factor if is_split_stage1 else 1
+    axes = [("q_idx", Q_len)]
+    rows = [("%bh_idx", splits * Q_len)]
+    o_name, lse_name = "O", "LSE"
+    if is_split_stage1:
+        axes.append(("split_idx", splits))
+        rows.append(("%split_idx", Q_len))
+        o_name, lse_name = "PARTIAL_O", "PARTIAL_LSE"
+        o_atom, save_lse = TensorAtom.FP32, True
+    axes.append(("bh_idx", prog.batch))
+    rows.append(("%q_idx", 1))
     kv_args = ([*_codec_air_dyn_args(kv_micro, "K_"), *_codec_air_dyn_args(kv_micro, "V_")] if kv_micro is not None
                else [("buf_r", _atom_llvm_ty(k_atom)[1], "K_CACHE"), ("buf_r", _atom_llvm_ty(v_atom)[1], "V_CACHE")])
-    dyn_l: list[tuple[str, str, str]] = [("buf_r", _atom_llvm_ty(q_atom)[1], "Q"), *kv_args, ("buf_r", "i32", "BLOCK_TABLES"), ("buf_r", "i32", "SEQ_LENS"), ("buf_w", _atom_llvm_ty(o_atom)[1], "O")]
+    dyn_l: list[tuple[str, str, str]] = [("buf_r", _atom_llvm_ty(q_atom)[1], "Q"), *kv_args, ("buf_r", "i32", "BLOCK_TABLES"), ("buf_r", "i32", "SEQ_LENS"), ("buf_w", _atom_llvm_ty(o_atom)[1], o_name)]
     if save_lse:
-        dyn_l.append(("buf_w", "float", "LSE"))
-    dyn_args = tuple(dyn_l + [("lane", "", "lane"), ("group_u2", "", "group")])
+        dyn_l.append(("buf_w", "float", lse_name))
+    dyn_args = tuple(dyn_l + [("lane", "", "lane"), (f"group_u{len(axes)}", "", "group")])
 
     em = _AirFuncEmitter(kernel_name)
-    ret_blk = em.extract_group_and_guard(2, (("q_idx", Q_len), ("bh_idx", total_bh)), do_pfx="do_q")
-    b_seq, hq_idx = _emit_udiv_urem_const(em, "%bh_idx", Hq, "bh")
-    hkv_idx = _emit_udiv_urem_const(em, hq_idx, gqa_ratio, "gqa")[0] if gqa_ratio > 1 else hq_idx
-    q_base, o_base, pt_b_base = em.linear_offset_i64([("%bh_idx", Q_len * D_k), ("%q_idx", D_k)], "qb"), em.linear_offset_i64([("%bh_idx", Q_len * D_v), ("%q_idx", D_v)], "ob"), em.linear_offset_i64([(b_seq, max_pages)], "ptb")
-
-    sl_raw = em.load_uniform_g_i32("%SEQ_LENS", em.zext32(b_seq, "b64"), ind.ragged_extent.counts_buf, "slraw")
-    sl_p0 = em.i32_sel(em.i32_cmp("sgt", sl_raw, 0, "slpos"), sl_raw, 0, "slp0")
-    seq_len = em.i32_sel(em.i32_cmp("ule", sl_p0, S_max, "slle"), sl_p0, S_max, "seqlen")
-    q_abs = em.i32_add("%q_idx", em.i32_sel(em.i32_cmp("uge", seq_len, Q_len, "geq"), em.i32_sub(seq_len, Q_len, "slsq", flags=""), 0, "bpos"), "qabs")
-    k_end = em.i32_sel(em.i32_cmp("ult", (qa_p1 := em.i32_add(q_abs, 1, "qap1")), seq_len, "ltsl"), qa_p1, seq_len, "kend") if causal else seq_len
-    if window_size > 0:
-        k_start = em.i32_sel(em.i32_cmp("ugt", q_abs, window_size, "gtw"), em.i32_sub(q_abs, window_size, "qamw", flags=""), 0, "kstart")
-        if not causal:
-            qa_pw = em.i32_add(q_abs, window_size + 1, "qapw")
-            k_end = em.i32_sel(em.i32_cmp("ult", qa_pw, k_end, "ltw"), qa_pw, k_end, "kendw")
-    else:
-        k_start = "0"
-
+    ret_blk = em.extract_group_and_guard(len(axes), tuple(axes), do_pfx="do_q")
+    k_start, k_end, pt_b_base, hkv_idx, Hkv = _paged_query_bounds(em, prog, "%bh_idx")
+    q_base = em.linear_offset_i64([("%bh_idx", Q_len * D_k), ("%q_idx", D_k)], "qb")
+    o_base = em.linear_offset_i64([(idx, stride * D_v) for idx, stride in rows], "ob")
     m_slot, l_slot = em.alloca_f32(_NEG_SENTINEL_F32, "m_slot"), em.alloca_f32(_F32_ZERO, "l_slot")
     dk_b, dv_b, l2, l21, o_slots, oa, ob, klut, vlut = _init_kv_attn_state(em, kv_micro, D_k, D_v, tile_plan, "pg")
     k_str, v_str = (dk_b, dv_b) if kv_micro is not None else (D_k, D_v)
@@ -1362,6 +1500,13 @@ def _lower_indirect_paged_kv_kernel(
     pg_has = em.i32_cmp("ugt", k_end, k_start, "pghas")
     pg_last, _ = _emit_udiv_urem_const(em, em.i32_sel(pg_has, em.i32_sub(k_end, 1, "kem1", flags=""), 0, "kes"), P, "pgl")
     pg_end = em.i32_sel(pg_has, em.i32_add(pg_last, 1, "pgp1"), pg_start, "pgend")
+
+    if is_split_stage1:
+        pages = em.i32_sub(pg_end, pg_start, "pages")
+        def boundary(idx: str) -> str:
+            count = _emit_udiv_urem_const(em, em.i32_mul(pages, idx, "pgmul"), splits, "pgdiv")[0]
+            return em.i32_add(pg_start, count, "pgbound")
+        pg_start, pg_end = boundary("%split_idx"), boundary(em.i32_add("%split_idx", 1, "nextsplit"))
 
     def _page_step(pg_phi: str, _: tuple[str, ...]) -> None:
         phys_pg = em.load_uniform_g_i32("%BLOCK_TABLES", em.i64_offset(pt_b_base, pg_phi, 1, "pti"), ind.page_table_buf or "", "physpg")
@@ -1386,7 +1531,7 @@ def _lower_indirect_paged_kv_kernel(
         em.emit_for_loop(0, P, 1, _slot_step, pfx="po")
 
     em.emit_for_loop(pg_start, pg_end, 1, _page_step, pfx="pg")
-    _emit_softmax_finalize(em, em.load_slot(m_slot, "mfin"), em.load_slot(l_slot, "lfin"), "%O", o_base, o_atom, D_v, save_lse, "%LSE", lambda: em.linear_offset_i64([("%bh_idx", Q_len), ("%q_idx", 1)], "plsei"), ret_blk, plan, o_slots=None if kv_micro is not None else o_slots, o_slots_ab=(oa, ob, dv_b, l2, l21) if kv_micro is not None else None, pfx="post")
+    _emit_softmax_finalize(em, em.load_slot(m_slot, "mfin"), em.load_slot(l_slot, "lfin"), f"%{o_name}", o_base, o_atom, D_v, save_lse, f"%{lse_name}", lambda: em.linear_offset_i64(rows, "plsei"), ret_blk, plan, o_slots=None if kv_micro is not None else o_slots, o_slots_ab=(oa, ob, dv_b, l2, l21) if kv_micro is not None else None, pfx="post")
     return em.finish_kernel(dyn_args, ret_blk)
 
 
@@ -2822,7 +2967,12 @@ def _lower_program_into_builder(
         ind = prog.indirect_domain
         if split_stage == SplitStage.PARTIAL:
             if cir.is_standard_online_softmax():
-                spec, fn_ir = _emit_c1_online_softmax_streaming(prog, kname, None, kv_micro=kv_micro, is_split_stage1=True, tile_plan=eff_plan)
+                if ind is not None and ind.mode == IndirectMode.PAGED_KV:
+                    spec, fn_ir = _lower_indirect_paged_kv_kernel(prog, kname, None, kv_micro=kv_micro, tile_plan=eff_plan, is_split_stage1=True)
+                elif prog.dual_view_kv is not None and kv_micro is None:
+                    spec, fn_ir = _lower_c1_online_softmax_dual_view_kernel(prog, kname, ep_plan, tile_plan=eff_plan)
+                else:
+                    spec, fn_ir = _emit_c1_online_softmax_streaming(prog, kname, None, kv_micro=kv_micro, is_split_stage1=True, tile_plan=eff_plan)
             elif cir == ONLINE_LSE_COMBINE_IR:
                 spec, fn_ir = _lower_split_c1_lse_stage1_kernel(prog, kname)
             else:

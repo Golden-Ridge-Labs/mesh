@@ -23,7 +23,7 @@ from .algebra import (
     ScalarBinary, ScalarConst, ScalarExpr, ScalarSelect, ScalarUnary, ScalarVar, ScanOp,
     eval_scalar_expr, scalar_expr_from_op, scalar_expr_unary_activation,
 )
-from .basis_gauge_types import type_check_program
+from .basis_gauge_types import IndirectMode, type_check_program
 from .codec_micro_ir import lift_domain_to_codec_expr, lower_codec_to_transducer
 from .contract_ir import EpilogueSpec, TensorAtom
 from .graph_lowering_dp import SolvedTileGraph, SolvedTileOp
@@ -69,7 +69,7 @@ def extract_indirect_grid_spec(op_attrs: NodeAnnotations | None, tile_program: T
     raw_off = (attrs.indirect_offset_bytes if attrs.indirect_offset_bytes is not None else attrs.offset_bytes if attrs.offset_bytes is not None else meta.get('indirect_offset_bytes', 0))
     raw_max = attrs.indirect_max_grid or attrs.max_grid or meta.get("indirect_max_grid")
     default_max = (1, 1, 1)
-    if (ind_dom := tile_program.indirect_domain if tile_program is not None else None) is not None:
+    if (ind_dom := tile_program.indirect_domain if tile_program is not None else None) is not None and ind_dom.mode != IndirectMode.PAGED_KV:
         raw_rag, raw_ind = raw_rag or ind_dom.ragged_extent.offsets_buf, raw_ind or ind_dom.ragged_extent.counts_buf
         default_max = (max(1, int(ind_dom.group_count)), max(1, int(ind_dom.ragged_extent.max_extent)), 1)
     if not raw_ind or not str(raw_ind).strip(): return None
@@ -388,8 +388,6 @@ def _transduce_attn_layout(tensor: Any, default_bs: int, default_row_s: int, def
 def _emit_apple_nax_2c_stream(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
     from .air_emitter import AirModuleBuilder, compile_air_metallib
     from .contract_ir import StreamingSoftmaxContract, StreamingSoftmaxSchedule
-    if prog.kv_codec is not None or prog.indirect_domain is not None or prog.dual_view_kv is not None:
-        raise ValueError(f"APPLE_NAX 2-contract stream cannot emit kv_codec/indirect/dual_view program {prog.name!r}; AOT solver must route to APPLE_SIMT")
     isa, cap, meta = LoweringISA.APPLE_NAX, _require_air_cap(node), dict(prog.metadata)
     sram_b, b_dim, q_len, kv_len = int(node.primary_cu.usable_sram_bytes), max(1, int(prog.batch)), int(prog.m), int(prog.k)
     d_k, d_v, causal = int(meta.get("D_k", 128)), int(meta.get("D_v", int(prog.n))), bool(meta.get("causal", False))
@@ -402,7 +400,7 @@ def _emit_apple_nax_2c_stream(prog: TileMonoidProgram, plan: ParetoTilePlan, nod
             if "scale" in pd or "causal_diag" in pd:
                 scale, causal_diag = float(pd.get("scale", scale)), int(pd.get("causal_diag", causal_diag))
     qd, kd, vd = prog.inputs[0].domain, prog.inputs[1].domain, prog.inputs[2].domain
-    p_quant_atom = _parse_p_quant_atom(meta.get("p_quant_atom", meta.get("p_atom")), vd)
+    p_quant_atom = TensorAtom.BF16 if prog.kv_codec else _parse_p_quant_atom(meta.get("p_quant_atom", meta.get("p_atom")), vd)
     bs_q, sq_m, sq_d = _transduce_attn_layout(prog.inputs[0], q_len * d_k, d_k, 1)
     bs_k, sk_l, sk_d = _transduce_attn_layout(prog.inputs[1], kv_len * d_k, d_k, 1)
     bs_v, sv_l, sv_d = _transduce_attn_layout(prog.inputs[2], kv_len * d_v, d_v, 1)
@@ -422,9 +420,16 @@ def _emit_apple_nax_2c_stream(prog: TileMonoidProgram, plan: ParetoTilePlan, nod
     gq, gv, sram_plan = cdiv(q_len, bq), cdiv(d_v, bv), max(0, int(plan.sram_bytes))
     s1_spec = mb.emit_streaming_softmax(kname, sc, num_splits=splits, bv_tile=bv, sram_budget_bytes=sram_b, plan=plan)
     if splits > 1:
-        s2_spec = mb.emit_monoid_split_combine(f"{kname}_combine", total_batch=b_dim, Q_len=q_len, D_v=d_v, num_splits=splits)
-        s1_schema = tuple([*(("buf_r", "bfloat", f"IN{i}") for i in range(len(prog.inputs))), ("buf_w", "float", "PARTIAL_O"), ("buf_w", "float", "PARTIAL_LSE")])
-        s2_schema = (("buf_r", "float", "PARTIAL_O"), ("buf_r", "float", "PARTIAL_LSE"), ("buf_w", "bfloat", "O"))
+        if prog.indirect_domain or prog.kv_codec or prog.dual_view_kv:
+            from .tile_air_lowering import _lower_split_c1_softmax_stage2_kernel
+            final = pass_split_reduction_axis(prog, splits=splits).stage2_combine_prog
+            s2_spec = mb._register(*_lower_split_c1_softmax_stage2_kernel(final, f"{kname}_combine", resolve_canonical_epilogue(final)))
+        else:
+            s2_spec = mb.emit_monoid_split_combine(f"{kname}_combine", total_batch=b_dim, Q_len=q_len, D_v=d_v, num_splits=splits)
+        s1_schema = tuple((kind, ty, {"O": "PARTIAL_O", "LSE": "PARTIAL_LSE"}.get(arg, arg))
+                          for kind, ty, arg in s1_spec.dyn_args)
+        s2_schema = tuple((kind, ty, {"O_part": "PARTIAL_O", "LSE": "PARTIAL_LSE"}.get(arg, arg) if kind == "buf_r" else arg)
+                          for kind, ty, arg in s2_spec.dyn_args)
         sc_ov = (("PARTIAL_O", "splitkv_partial", b_dim * splits * q_len * d_v * 4), ("PARTIAL_LSE", "splitkv_lse", b_dim * splits * q_len * 4))
         specs = [s1_spec, s2_spec]
         contracts = [

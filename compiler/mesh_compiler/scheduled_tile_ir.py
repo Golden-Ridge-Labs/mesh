@@ -27,6 +27,22 @@ def persistent_sram(frame, grid, nsg, worksteal, probe):
     return frame + 4 * (1 + 2 * (grid == 1) + (nsg > 1) * (int(worksteal) + 3 * probe))
 
 
+@dataclass(frozen=True)
+class StreamingSoftmaxWorkspace:
+    """FP32 scores, BF16 probabilities, row state and aliased BF16 cache tile."""
+    bq: int
+    bkv: int
+    cache_width: int
+
+    @property
+    def cache_elements(self) -> int:
+        return self.bkv * self.cache_width
+
+    @property
+    def sram_bytes(self) -> int:
+        return 6 * self.bq * self.bkv + 12 * self.bq + 8 + 2 * self.cache_elements
+
+
 def sm120_warp_grid(bm: int, bn: int, n_warps: int, mma_m: int, mma_n: int) -> tuple[int, int] | None:
     """Minimize replicated A and B fragment rows over integral MMA grids."""
     grids = ((wm, n_warps // wm) for wm in range(1, n_warps + 1) if n_warps % wm == 0)

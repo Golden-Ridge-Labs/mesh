@@ -922,22 +922,23 @@ def lift_transfer_to_tile_ir(
 def lift_paged_attention_to_tile_ir(
     batch: int, num_q_heads: int, num_kv_heads: int, head_dim: int, max_seq_len: int, page_size: int = 16, *,
     causal: bool = True, softcap: float = 0.0, q_len: int = 1, window_size: int = 0, save_lse: bool = False,
-    scale: float | None = None, atom: TensorAtom = TensorAtom.BF16, kv_atom: TensorAtom | None = None,
+    d_v: int | None = None, scale: float | None = None, atom: TensorAtom = TensorAtom.BF16, kv_atom: TensorAtom | None = None,
     fp_contract: FpContract = FpContract.FMA_FUSED, offsets_buf: str = "kv_cu_seqlens",
     counts_buf: str = "kv_seq_lens", page_table_buf: str = "block_tables", name: str | None = None,
 ) -> TileMonoidProgram:
     B, Hq, Hkv, D, S, P, Q = max(1, int(batch)), max(1, int(num_q_heads)), max(1, int(num_kv_heads)), max(1, int(head_dim)), max(1, int(max_seq_len)), max(1, int(page_size)), max(1, int(q_len))
+    V = int(d_v or D)
     tb, kva, sc = B * Hq, (kv_atom if kv_atom is not None else atom), (float(scale) if scale is not None else 1.0 / math.sqrt(float(D)))
     pa = kva if kva in (TensorAtom.FP8_E4M3, TensorAtom.INT8_SYM, TensorAtom.NVFP4_E2M1, TensorAtom.INT4_SYM) else TensorAtom.BF16
-    tQ, tK, tV, tP, tO = _uniform_tensor("Q", (tb, Q, D), atom), _uniform_tensor("K_paged", (tb, S, D), kva), _uniform_tensor("V_paged", (tb, S, D), kva), _uniform_tensor("P", (tb, Q, S), pa), _uniform_tensor("O", (tb, Q, D), TensorAtom.BF16)
+    tQ, tK, tV, tP, tO = _uniform_tensor("Q", (tb, Q, D), atom), _uniform_tensor("K_paged", (tb, S, D), kva), _uniform_tensor("V_paged", (tb, S, V), kva), _uniform_tensor("P", (tb, Q, S), pa), _uniform_tensor("O", (tb, Q, V), TensorAtom.BF16)
     cd = (S - Q + 1) if Q < S else 1
     g = AffineGuard.combine(AffineGuard.bounds(S), *([AffineGuard.causal(cd)] if causal else ()), *([AffineGuard.window(int(window_size))] if int(window_size) > 0 else ()))
     smod = MapCoordNode("S_mod_paged", "S_qk_paged", ("q_idx", "kv_page_idx", "page_off"), "score_mod", (("scale", sc), ("softcap", float(softcap)), ("causal", bool(causal)), ("causal_diag", int(cd)), ("window_size", int(window_size)), ("page_size", P)), g, fp_contract)
-    fold = MonoidFoldNode("paged_kv_fold", "kv_page_blk", S, max(P, 64), online_softmax_monoid(Q, D), (ContractNode("S_qk_paged", tQ, tK, Q, S, D, fp_contract=fp_contract), smod, ContractNode("O_pv_paged", tP, tV, Q, D, S, fp_contract=fp_contract)))
+    fold = MonoidFoldNode("paged_kv_fold", "kv_page_blk", S, max(P, 64), online_softmax_monoid(Q, V), (ContractNode("S_qk_paged", tQ, tK, Q, S, D, fp_contract=fp_contract), smod, ContractNode("O_pv_paged", tP, tV, Q, V, S, fp_contract=fp_contract)))
     ep = EpilogueNode("paged_norm_lse", ("acc_o", "row_max", "row_sum"), "normalize_lse", (("save_lse", bool(save_lse)), ("paged_kv", True), ("page_size", P)), tO)
     ind = IndirectTileDomain("paged_kv", B, RaggedExtent(offsets_buf, counts_buf, S, B * S), page_table_buf, P, page_table_buf, "", "forward")
-    meta = (("batch_seqs", B), ("num_q_heads", Hq), ("num_kv_heads", Hkv), ("gqa_ratio", max(1, Hq // Hkv)), ("D_k", D), ("D_v", D), ("max_seq_len", S), ("page_size", P), ("max_pages_per_seq", math.ceil(S / P)), ("causal", bool(causal)), ("window_size", int(window_size)), ("softcap", float(softcap)), ("save_lse", bool(save_lse)), ("p_atom", int(pa)))
-    return TileMonoidProgram(name or f"paged_attn_b{B}_hq{Hq}_hkv{Hkv}_d{D}_s{S}_p{P}", "paged_attention", tb, Q, D, S, (tQ, tK, tV), fold, ep, Stream2COp(combine=ONLINE_SOFTMAX_COMBINE_IR, has_index_gather=True), metadata=meta, indirect_domain=ind)
+    meta = (("batch_seqs", B), ("num_q_heads", Hq), ("num_kv_heads", Hkv), ("gqa_ratio", max(1, Hq // Hkv)), ("D_k", D), ("D_v", V), ("max_seq_len", S), ("page_size", P), ("max_pages_per_seq", math.ceil(S / P)), ("causal", bool(causal)), ("window_size", int(window_size)), ("softcap", float(softcap)), ("save_lse", bool(save_lse)), ("p_atom", int(pa)))
+    return TileMonoidProgram(name or f"paged_attn_b{B}_hq{Hq}_hkv{Hkv}_d{D}_s{S}_p{P}", "paged_attention", tb, Q, V, S, (tQ, tK, tV), fold, ep, Stream2COp(combine=ONLINE_SOFTMAX_COMBINE_IR, has_index_gather=True), metadata=meta, indirect_domain=ind)
 
 # 4. IR -> IR Elaboration Passes (Strata, Split-Reduce, Affine, Swizzle, Tokens)
 
@@ -1250,7 +1251,7 @@ def reject_dense_int8_materialization(prog: TileMonoidProgram) -> None:
     if wc is not None and is_forbidden_dense_int8_codec(wc):
         raise ValueError(f"Forbidden dense INT8 weight_codec materialization on {prog.name!r}: {wc.label()} (compose via MixedRadixPack, BlockSplitSum, SparseOutlierSplit, StreamLutCode, or ResidualCode)")
     kc = prog.kv_codec
-    if kc is not None and is_forbidden_dense_int8_codec(kc):
+    if kc is not None and not prog.is_two_contract_stream and is_forbidden_dense_int8_codec(kc):
         raise ValueError(f"Forbidden dense INT8 kv_codec materialization on {prog.name!r}: {kc.label()}")
     if has_c and wc is None and kc is None:
         for inp in prog.inputs:
@@ -1417,6 +1418,12 @@ def _evaluate_candidate_plan(
         sram_b = (bm * bk * 6 + bm * ar + 256 + lut_b) if (not cu.explicit_smem_staging) else ((0 if q_in_regs else int(math.ceil(bm * dk * qb))) + int(math.ceil(stages * bk * (dk * kb + dv * vb))) + bm * ar + stages * 8 + lut_b)
         est_regs = min(cu.max_regs_per_thread + 64, math.ceil((bm * dv) / threads) + math.ceil((bm * bk) / threads) + (math.ceil((bm * dk * qb / 4.0) / threads) if q_in_regs else 0) + abi_frame_regs + 2 * carrier_regs + 8)
         swz_row = max(32, int(math.ceil(dk * max(0.25, kb))))
+        if lowering_isa == LoweringISA.APPLE_SIMT:
+            sram_b = lut_b + (dk * 4 if prog.dual_view_kv else 0)
+        elif lowering_isa == LoweringISA.APPLE_NAX:
+            from .scheduled_tile_ir import StreamingSoftmaxWorkspace
+            width = max(dk, dv) if prog.indirect_domain or prog.kv_codec or prog.dual_view_kv else 0
+            sram_b = StreamingSoftmaxWorkspace(bm, bk, width).sram_bytes
         full_dv_resident = (bn >= dv) and (dv <= 128) and (sram_b <= cu.usable_sram_bytes)
     elif is_c2:
         sram_b, est_regs, swz_row = lut_b, abi_frame_regs + 2 * carrier_regs, 64
@@ -1513,6 +1520,7 @@ def _evaluate_candidate_plan(
         occ_eff = 1.0 if is_offload else min(1.0, eff_mma_warps / max(1.0, comp_req_warps))
     mem_occ_eff = 1.0 if is_offload else min(1.0, actual_warps / max(1.0, mem_req_warps))
     t_dep_us = 0.0
+    ab_eff = _domain_avg_bpe(prog.inputs[0].domain) if prog.inputs else 2.0
     if is_2c:
         m = dict(prog.metadata); dk, dv = int(m.get("D_k", cnodes[0].k if cnodes else 128)), int(m.get("D_v", prog.n))
         cm = 0.5 * (1.0 + float(bk) / max(1.0, float(prog.k))) if bool(m.get("causal", False) and prog.m == prog.k) else 1.0
@@ -1521,16 +1529,38 @@ def _evaluate_candidate_plan(
         pv_op, pv_mma = (pvs[0].hw_operand, pvs[0].mma_spec is not None and lowering_isa in (LoweringISA.APPLE_NAX, LoweringISA.SM120_TC)) if pvs else (HwOperand.BF16, lowering_isa in (LoweringISA.APPLE_NAX, LoweringISA.SM120_TC) and cu.mma_for(HwOperand.BF16) is not None)
         t_pv = (2.0 * prog.batch * prog.m * prog.k * dv * cm) / (max(0.1, node.mma_tflops(pv_op) if pv_mma else alu_tf) * occ_eff * wave_eff * 1e6)
         t_smax = (prog.batch * prog.m * prog.k * cm) / (sfu_tf * occ_eff * wave_eff * 1e6)
-        t_comp = t_qk + t_pv + t_smax
-        if transducer and c_dec_ops > 0.0: t_comp = max(t_comp, prog.batch * prog.k * (dk + dv) * c_dec_ops / (alu_tf * 1e6))
+        issued_rows = math.ceil(prog.m / bm) * bm if apple_nax else prog.m
+        t_comp = (t_qk + t_pv + t_smax) * issued_rows / prog.m
+        if transducer and c_dec_ops > 0.0:
+            decoded_rows = prog.batch * math.ceil(prog.m / bm) * prog.k
+            t_comp = max(t_comp, decoded_rows * (dk + dv) * c_dec_ops / (alu_tf * 1e6))
         qb, kb, vb = _domain_avg_bpe(prog.inputs[0].domain), (c_bpe if transducer else _domain_avg_bpe(prog.inputs[1].domain)), (c_bpe if transducer else _domain_avg_bpe(prog.inputs[2].domain))
+        ab_eff = qb
         kv_bytes = float(prog.k) * (dk * kb + dv * vb)
         kv_reuse = 1.0 + max(0, max(1, math.ceil(prog.m / bm)) - 1) * (1.0 - min(1.0, float(max(1, node.total_l2_bytes)) / max(1.0, float(prog.batch) * kv_bytes)))
         t_dep_us = cu_waves * float(max(1, math.ceil(prog.k / max(1, sp * bk)))) * float(cu.barrier_latency_cycles) / (max(0.5, float(cu.clock_ghz)) * 1e3)
+        if prog.indirect_domain is not None and prog.indirect_domain.mode == IndirectMode.PAGED_KV and (apple_nax or lowering_isa == LoweringISA.APPLE_SIMT):
+            q_tiles = math.ceil(prog.m / bm)
+            kv_groups = int(m["batch_seqs"]) * int(m["num_kv_heads"])
+            # Sibling query heads walk the same page in parallel. Only the
+            # concurrently live page tiles compete for that reuse in L2.
+            page_tokens = max(bk, prog.indirect_domain.page_size)
+            working_set = kv_groups * sp * page_tokens * (dk * kb + dv * vb)
+            hit = min(1.0, node.total_l2_bytes / max(1.0, working_set))
+            kv_reuse = hit * kv_groups / prog.batch + (1.0 - hit) * q_tiles
+            l2_us = prog.batch * kv_bytes * q_tiles / (sum(d.l2_bw_gbs for d in node.dies) * chip_bw_frac * 1e3)
+            if apple_nax:
+                stage_cycles = 2 * bk * (dk + dv) / cu.sram_bw_bytes_per_cycle
+                cycles = 5 * cu.barrier_latency_cycles + 2 * cu.mma_latency_cycles + stage_cycles
+            else:
+                cycles = cu.l1_latency_ns * cu.clock_ghz + cu.barrier_latency_cycles
+            serial_steps = math.ceil(prog.k / (sp * bk))
+            t_dep_us = max(l2_us, cu_waves * serial_steps * cycles / (cu.clock_ghz * 1e3))
         ai, tot_b = (2.0 * bm * bk * (dk + dv)) / max(1.0, bm * dk * qb + bk * dk * kb + bk * dv * vb), prog.batch * (prog.m * dk * qb + kv_bytes * kv_reuse + prog.m * dv * 2.0)
     elif is_c2:
         L_ext, D_ext = max(1, int(prog.fold.domain_extent)), max(1, int(prog.n))
         ab, bb = (_domain_avg_bpe(prog.inputs[0].domain) if prog.inputs else 4.0), (_domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else 2.0)
+        ab_eff = ab
         ob, in_eff = (_domain_avg_bpe(prog.epilogue.out_type.domain) if prog.epilogue.out_type else bb), ((ab / max(1, D_ext) if mon.is_block_scalar_gain else ab) + bb)
         in_p, sum_b = (2.0 - 1.0 / sp, float(prog.batch * sp * D_ext) * 16.0) if sp > 1 else (1.0, 0.0)
         tot_b, fl = float(prog.batch * L_ext * D_ext) * (in_p * in_eff + ob) + sum_b, 4.0 * float(prog.batch * L_ext * D_ext) * (2.0 if sp > 1 else 1.0)
@@ -1549,7 +1579,7 @@ def _evaluate_candidate_plan(
         ai = fl / max(1.0, tot_b)
     else:
         m_eff, n_eff = math.ceil(prog.m / bm) * bm, math.ceil(prog.n / bn) * bn
-        in0_bpe = _domain_avg_bpe(prog.inputs[0].domain) if prog.inputs else 2.0
+        in0_bpe = ab_eff
         tm_c, tn_c, l2_b = math.ceil(prog.m / bm), math.ceil(prog.n / bn), float(max(1, node.total_l2_bytes))
         ab_eff = (1.0 if exec_cd == ExecCodomain.I8 else (0.5 if exec_cd == ExecCodomain.FP4 else (1.0 if exec_cd == ExecCodomain.FP8 else in0_bpe)))
         t_comp, ab_tot, l2_tot, t_smem_us = 0.0, 0.0, 0.0, 0.0
@@ -1779,7 +1809,9 @@ def _isa_2c_context(prog: TileMonoidProgram, node: NodeArch) -> tuple[int, int, 
     std_sm = prog.monoid.resolved_combine_ir.is_standard_online_softmax()
     ep_2c = resolve_canonical_epilogue(prog)
     mma_2c_ok = (
-        std_sm and prog.indirect_domain is None and prog.dual_view_kv is None and prog.kv_codec is None and len(prog.inputs) >= 3
+        std_sm and len(prog.inputs) >= 3
+        and prog.inputs[0].primary_atom == TensorAtom.BF16
+        and (prog.kv_codec is not None or (prog.inputs[1].primary_atom == TensorAtom.BF16 and (prog.dual_view_kv is not None or prog.inputs[2].primary_atom == TensorAtom.BF16)))
         and dk in (64, 128) and dv in (64, 128) and ep_2c.is_identity
         and node.supports_mma(_stratum_pair_hw_operand(prog.inputs[0].primary_atom, prog.inputs[1].primary_atom)) and node.supports_mma(HwOperand.BF16)
     )
@@ -2066,8 +2098,8 @@ def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTr
             for bq in (32, 64):
                 for bkv in (32, 64):
                     for sp in ((1, 2, 4, 8, 16) if bkv <= max(64, prog.k) else ()):
-                        if sp == 1 or (prog.k >= sp * bkv and (prog.k % sp) == 0):
-                            add(bq, dv, bkv, 2, 4, False, sp, ExecutionMode.MMA, LoweringISA.APPLE_NAX)
+                        if sp == 1 or prog.k >= sp * bkv:
+                            add(bq, dv, bkv, 2, 4, False, sp, ExecutionMode.MMA, LoweringISA.APPLE_NAX, cd=ExecCodomain.BF16)
         return
     if not prog.has_contraction or prog.is_interval_scan or tspec is None:
         return
@@ -2181,23 +2213,10 @@ def _gen_apple_simt_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecT
     _ = (tspec, exec_codomain)
     meta = dict(prog.metadata)
     if prog.is_two_contract_stream:
-        _, dv, std_sm, mma_2c_ok = _isa_2c_context(prog, node)
-        if node.supports_isa(LoweringISA.APPLE_NAX) and mma_2c_ok:
-            return
-        bqs: tuple[int, ...] = (32, 64, 128)
-        bkvs: tuple[int, ...] = (32, 64, 128)
-        if prog.indirect_domain is not None and prog.indirect_domain.mode is IndirectMode.PAGED_KV:
-            ps = max(1, int(prog.indirect_domain.page_size))
-            bkvs = tuple(b for b in bkvs if (b % ps) == 0 or (ps % b) == 0) or ((ps, ps * 2) if ps >= 16 else bkvs)
-        sp_cands = (1,) if not std_sm else (1, 2, 4, 8)
-        for bq in bqs:
-            for bkv in (b for b in bkvs if b <= max(64, prog.k)):
-                for st in (2, 3):
-                    for nsg in (4, 8):
-                        for qr in (False, True):
-                            for sp in sp_cands:
-                                if sp == 1 or prog.k >= sp * bkv:
-                                    add(bq, dv, bkv, st, nsg, qr, sp, ExecutionMode.VECTOR, LoweringISA.APPLE_SIMT)
+        _, dv, std_sm, _ = _isa_2c_context(prog, node)
+        for sp in ((1, 2, 4, 8, 16, 32, 64, 128) if std_sm else (1,)):
+            if sp <= math.ceil(prog.k / (prog.indirect_domain.page_size if prog.indirect_domain else 1)):
+                add(1, dv, 1, 1, 1, False, sp, ExecutionMode.VECTOR, LoweringISA.APPLE_SIMT, cd=ExecCodomain.F32)
     elif prog.is_interval_scan:
         L_ext = max(1, int(prog.fold.domain_extent))
         for sp in (1, 2, 4, 8, 16, 32):

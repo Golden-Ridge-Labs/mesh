@@ -76,11 +76,11 @@ from .contract_ir import ATOM_STORAGE, CODOMAIN_TO_ATOM, codec_carrier, Epilogue
 from .numerics_ir import (
     COLLECTIVE_ALIASES as _COLL_KIND_MAP,
     IRNode, IRValue, SOURCE_DTYPE, SourceCall, MG_BUF_ARENA, MG_BUF_WEIGHT, MG_DTYPE_BF16, MG_DTYPE_F16, MG_DTYPE_F32, MG_DTYPE_I32,
-    MG_DTYPE_U32, MG_EW_ADD, MG_OP_ELEMENTWISE, MG_OP_LINEAR, MeshIRGraph,
+    MG_DTYPE_U32, MG_EW_ADD, MG_OP_ELEMENTWISE, MG_OP_LINEAR, MG_OP_PAGED_MIXED_ATTENTION, MeshIRGraph,
 )
 from .solver_ledger import EMPTY_SOLVER_LEDGER, SCOPE_EXECUTION_BACKEND, SCOPE_LOWERING, SCOPE_VERIFICATION, SolverLedger, require_solver_ledger
 from .tile_monoid_ir import (
-    AffineGuard, ClusterCollectiveSpec, DualViewPayloadMorphism, EpilogueNode, IndirectTileDomain,
+    AffineGuard, ClusterCollectiveSpec, ContractNode, DualViewPayloadMorphism, EpilogueNode, IndirectTileDomain,
     LayoutMorphism, LoweringISA, MapCoordNode, MonoidFoldNode, MonoidSpec, ParetoTilePlan,
     TensorType, TileMonoidProgram, lift_affine_scan_to_tile_ir,
     lift_contract_to_tile_ir, lift_matrix_scan_to_tile_ir, lift_pointwise_to_tile_ir,
@@ -1107,6 +1107,9 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
     is_aff_scan = isinstance(op, ScanOp) and not op.is_matrix_scan and not is_rec_carry
     is_contraction = isinstance(op, ContractOp)
     is_stream2c = isinstance(op, Stream2COp)
+    if is_stream2c and tp is None and (ad.page_size is not None or ir_node.kind == MG_OP_PAGED_MIXED_ATTENTION):
+        from .fx_lower import lift_ir_node_to_tile_program
+        _, tp = lift_ir_node_to_tile_program(ir_node, values)
     fin = _c2_data_input(ir_node, values) if is_aff_scan else next((values[nm] for nm in ir_node.inputs if nm is not None and nm in values), None)
     fout = next((values[nm] for nm in ir_node.outputs if nm is not None and nm in values), None)
     batch, m_dim, n_dim, k_dim = int((ad.B if ad.B is not None else ad.batch if ad.batch is not None else 1)), int((ad.M if ad.M is not None else ad.seq_len if ad.seq_len is not None else 0)), int((ad.N if ad.N is not None else ad.d_state if ad.d_state is not None else 0)), int((ad.K if ad.K is not None else 0))
@@ -1449,6 +1452,13 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
     if isinstance(op, Stream2COp):
         ib = "fwht64" if in_state.is_fwht64 else "id"
         qd, vd = MixedTensorDomain.uniform(spec.d_k, ia, basis=ib), MixedTensorDomain.uniform(spec.d_v, ia, basis=ib)
+        tp = spec.attached_program
+        if tp is not None and tp.indirect_domain is not None:
+            q = dc_replace(tp.inputs[0], domain=qd)
+            fold = dc_replace(tp.fold, body=tuple(
+                dc_replace(item, lhs=q) if isinstance(item, ContractNode) and item.lhs == tp.inputs[0] else item
+                for item in tp.fold.body))
+            return _apply_preserved_program_fields(dc_replace(tp, inputs=(q, *tp.inputs[1:]), fold=fold), spec, in_state)
         if spec.attached_softmax is not None:
             sc_eff = dc_replace(spec.attached_softmax, q_domain=qd, k_domain=spec.attached_softmax.k_domain or qd, v_domain=spec.attached_softmax.v_domain or vd)
         else:
@@ -3105,6 +3115,8 @@ def lower_split_reduction_to_solved_ops(
     is_c2_scan = isinstance(sop_op, ScanOp) and not sop_op.is_single_step and not sop_op.is_matrix_scan
     is_s2c = isinstance(sop_op, Stream2COp)
     base_in_cnt = 3 if is_s2c else (2 if isinstance(sop_op, (ContractOp, ScanOp)) else 1)
+    if is_s2c and (orig_prog.indirect_domain or orig_prog.kv_codec or orig_prog.dual_view_kv):
+        base_in_cnt = len(sop.in_edges) - len(sop.attrs.epilogue_in_edges or ())
     base_in_edges = tuple(sop.in_edges[:base_in_cnt])
     ep_in_edges = tuple(sop.in_edges[base_in_cnt:])
 
@@ -5280,6 +5292,12 @@ def _lower_physical_graph(
     def _reg_edge(nm: str, sh: tuple[int, ...], el: int, st: PhysicalEdgeRepr, prod: str | None, pus: float, is_w: bool = False) -> None:
         eshape[nm], eelems[nm], estate[nm], eprod[nm], eprod_us[nm], eis_w[nm] = sh, el, st, prod, pus, is_w
 
+    def _operand_state(program: TileMonoidProgram | None, idx: int, name: str, default: PhysicalEdgeRepr) -> PhysicalEdgeRepr:
+        if idx > 0 and program is not None and program.is_two_contract_stream and (program.indirect_domain or program.kv_codec or program.dual_view_kv):
+            if name in mg.values:
+                return declared_edge_state(mg.values[name])
+        return default
+
     def _skip_edge_state_check(op: TileOp, idx: int, n_in: int, st: PhysicalEdgeRepr) -> bool:
         is_aff = isinstance(op, ScanOp) and not op.is_matrix_scan and not op.is_single_step
         is_tx_aux = isinstance(op, TransferOp) and idx >= 1 and st == STD_F32_STATE
@@ -5510,6 +5528,7 @@ def _lower_physical_graph(
                 _reg_edge(inp, ish, iel, declared_edge_state(val) if val is not None else STD_BF16_STATE, None, 0.0)
             cur_st = estate[inp]
             tgt_st = _had_bf16_state_from_codec(sp.eff_weight_codec) if (ii == 1 and _is_had_act_act_ta(sp.op, sp.eff_weight_codec)) else ch.input_state
+            tgt_st = _operand_state(ch.tile_program, ii, inp, tgt_st)
             if cur_st == tgt_st or _skip_edge_state_check(sp.op, ii, len(nd.inputs), cur_st):
                 rewired_in.append(inp); continue
             is_remat_nd = nd.attrs.ad_phase == ADPhase.REMATERIALIZE
@@ -6053,6 +6072,7 @@ def _lower_physical_graph(
             if ed.is_weight or enm in activation_inputs or _skip_edge_state_check(op_t, ei, len(op.in_edges), ed.state): continue
             if is_split_s2 and enm not in s2_partials: continue
             exp_in_st = _had_bf16_state_from_codec(op.tile_program.weight_codec) if (ei == 1 and op.tile_program is not None and _is_had_act_act_ta(op_t, op.tile_program.weight_codec)) else op.in_state
+            exp_in_st = _operand_state(op.tile_program, ei, enm, exp_in_st)
             if ed.state != exp_in_st: raise RuntimeError(f"Representation mismatch at {op.op_id!r} ({op.op_kind}): {enm!r} {ed.state.pretty()} != {exp_in_st.pretty()}")
     raw_reps = mg.metadata.get("coded_edge_reps")
     raw_reps_m = raw_reps if isinstance(raw_reps, Mapping) else None

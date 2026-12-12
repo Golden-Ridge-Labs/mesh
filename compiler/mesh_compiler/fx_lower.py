@@ -1260,7 +1260,23 @@ def lift_ir_node_to_tile_program(node: Any, values: Mapping[str, Any]) -> tuple[
         if kind == _a.MG_OP_PAGED_MIXED_ATTENTION or attrs.page_size is not None:
             qs = _vsh(in0, values)
             B, Hq, scv = max(1, int((attrs.batch if attrs.batch is not None else _nu(node, 0) or (qs[0] if len(qs) >= 4 else 1)))), max(1, int((attrs.num_q_heads if attrs.num_q_heads is not None else _nu(node, 1) or (qs[-3] if len(qs) >= 3 else 1)))), float((attrs.scale if attrs.scale is not None else _nf(node, 0)))
-            prog = lift_paged_attention_to_tile_ir(B, Hq, max(1, int((attrs.num_kv_heads if attrs.num_kv_heads is not None else _nu(node, 2) or Hq))), max(1, int((attrs.head_dim if attrs.head_dim is not None else _nu(node, 3) or (qs[-1] if qs else 128)))), max(1, int((attrs.max_seq_len if attrs.max_seq_len is not None else attrs.kv_len if attrs.kv_len is not None else _nu(node, 4) or 128))), page_size=max(1, int((attrs.page_size if attrs.page_size is not None else _nu(node, 5) or 16))), causal=bool((attrs.causal if attrs.causal is not None else attrs.is_causal if attrs.is_causal is not None else True)), softcap=float((attrs.softcap if attrs.softcap is not None else _nf(node, 1))), q_len=max(1, int((attrs.q_len if attrs.q_len is not None else qs[-2] if len(qs) >= 2 else 1))), window_size=max(0, int((attrs.window_size if attrs.window_size is not None else attrs.sliding_window if attrs.sliding_window is not None else _nu(node, 6) or 0) or 0)), save_lse=bool((attrs.save_lse if attrs.save_lse is not None else False)), scale=scv if scv > 0.0 else None, atom=attrs.atom if isinstance(attrs.atom, TensorAtom) else _vatom(in0, values, dt), kv_atom=attrs.kv_atom if isinstance(attrs.kv_atom, TensorAtom) else (_vatom(in1, values, dt) if (in1 and in1 in values) else None), offsets_buf=str((attrs.offsets_buf if attrs.offsets_buf is not None else 'kv_cu_seqlens') or "kv_cu_seqlens"), counts_buf=str((attrs.counts_buf if attrs.counts_buf is not None else 'kv_seq_lens') or "kv_seq_lens"), page_table_buf=str((attrs.page_table_buf if attrs.page_table_buf is not None else 'block_tables') or "block_tables"))
+            kv_atom = attrs.kv_atom
+            if not isinstance(kv_atom, TensorAtom):
+                kv_atom = TensorAtom.BF16 if _resolve_kv_codec(attrs, in1, in2, values) is not None else _vatom(in1, values, dt)
+            prog = lift_paged_attention_to_tile_ir(
+                B, Hq, max(1, int((attrs.num_kv_heads if attrs.num_kv_heads is not None else _nu(node, 2) or Hq))),
+                max(1, int((attrs.head_dim if attrs.head_dim is not None else _nu(node, 3) or (qs[-1] if qs else 128)))),
+                max(1, int((attrs.max_seq_len if attrs.max_seq_len is not None else attrs.kv_len if attrs.kv_len is not None else _nu(node, 4) or 128))),
+                d_v=attrs.D_v or attrs.d_v or (_vsh(out0, values) or (None,))[-1],
+                page_size=max(1, int((attrs.page_size if attrs.page_size is not None else _nu(node, 5) or 16))),
+                causal=bool((attrs.causal if attrs.causal is not None else attrs.is_causal if attrs.is_causal is not None else True)), softcap=float((attrs.softcap if attrs.softcap is not None else _nf(node, 1))),
+                q_len=max(1, int((attrs.q_len if attrs.q_len is not None else qs[-2] if len(qs) >= 2 else 1))),
+                window_size=max(0, int((attrs.window_size if attrs.window_size is not None else attrs.sliding_window if attrs.sliding_window is not None else _nu(node, 6) or 0) or 0)),
+                save_lse=bool((attrs.save_lse if attrs.save_lse is not None else False)), scale=scv if scv > 0.0 else None,
+                atom=attrs.atom if isinstance(attrs.atom, TensorAtom) else _vatom(in0, values, dt), kv_atom=kv_atom,
+                offsets_buf=str((attrs.offsets_buf if attrs.offsets_buf is not None else 'kv_cu_seqlens') or "kv_cu_seqlens"),
+                counts_buf=str((attrs.counts_buf if attrs.counts_buf is not None else 'kv_seq_lens') or "kv_seq_lens"),
+                page_table_buf=str((attrs.page_table_buf if attrs.page_table_buf is not None else 'block_tables') or "block_tables"))
             doms: list[MixedTensorDomain | None] = [dom if isinstance(dom, MixedTensorDomain) else (values[nm].mixed_domain if (nm and nm in values and isinstance(getattr(values[nm], "mixed_domain", None), MixedTensorDomain)) else None) for dom, nm in ((attrs.q_domain, in0), (attrs.k_domain, in1), (attrs.v_domain, in2))]
             if len(prog.inputs) >= 3 and any(d is not None for d in doms):
                 new_in = tuple(replace(prog.inputs[i], domain=dm_i) if (dm_i := doms[i]) is not None else prog.inputs[i] for i in range(3)) + prog.inputs[3:]
