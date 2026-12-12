@@ -4380,6 +4380,42 @@ def _transducer(fingerprint, codec, k_dim, skip_fwht, hw_i4_ok, supports_i8_micr
     )
 
 
+def sm120_raw_payload(micro: CodecMicroProgram):
+    return next((sp for sp in micro.inputs if not sp.is_scalar and sp.role == StreamRole.PAYLOAD
+                 and sp.block_bytes > 0 and sp.block_bytes % 16 == 0), None)
+
+
+def sm120_stage_bytes(bm: int, bn: int, bk: int, operand: ExecCodomain,
+                      raw_bytes_per_block: int = 0) -> tuple[int, int, int]:
+    """Return bytes for a pipelined stage, shared decode tile and scale words."""
+    width = {ExecCodomain.FP4: 4, ExecCodomain.FP8: 8, ExecCodomain.I8: 8}.get(operand, 16)
+    row = bk * width // 8
+    payload = raw_bytes_per_block * (bk // 64)
+    words = (bm + bn) * (bk // (64 if width == 4 else 32)) if operand in (ExecCodomain.FP4, ExecCodomain.FP8) else 0
+    scales = ((words + 3) // 4) * 16
+    return bm * row + bn * (payload or row) + scales, bn * row if payload else 0, scales
+
+
+def sm120_staged_workspace(spec: CodecTransducerSpec, bm: int, bn: int, bk: int,
+                           stages: int, ec: ExecCodomain, lut_bytes: int) -> int:
+    multi = len(spec.strata) > 1
+    peak_stage = scratch = tail = 0
+    for st in spec.strata:
+        nv = (st.is_pure_nvfp4 and st.k_len % 64 == 0) if multi else (st.is_pure_nvfp4 or st.sparse_nvfp4 is not None)
+        mx = not multi and (st.is_pure_fp8 or ec == ExecCodomain.FP8)
+        operand = ExecCodomain.FP4 if nv else (ExecCodomain.FP8 if mx else ExecCodomain.BF16)
+        depth = (bk if nv and bk in (64, 128) else 64) if multi else bk
+        direct = nv or (st.is_pure_bf16 if multi else (st.is_pure_fp8 or spec.is_direct_bf16 or spec.is_direct_f32))
+        packed = isinstance(st.codec, MixedRadixPack) and st.codec.col_pack > 1 and not multi
+        payload = None if direct or packed else sm120_raw_payload(st.micro)
+        stage, decoded, _ = sm120_stage_bytes(bm, bn, depth, operand, payload.block_bytes if payload else 0)
+        peak_stage, scratch = max(peak_stage, stage), max(scratch, decoded)
+        if nv and st.sparse_nvfp4 is not None:
+            count = bn * st.sparse_nvfp4[0]
+            tail = bm * 128 + ((count + 15) // 16 + (4 * count + 15) // 16) * 16
+    return max(peak_stage * stages + scratch + lut_bytes, tail)
+
+
 def describe_transducer_footprint(
     spec: CodecTransducerSpec,
     *,
@@ -4481,17 +4517,10 @@ def describe_transducer_footprint(
             sram_b = int(stages * bn * min(bk, 64) * max(1.0, min(2.0, wb_bpe)) + (bm + bn) * 4) + lut_b
             est_regs = min(cu.max_regs_per_thread + 64, (bm * bn + threads - 1) // threads + frame_regs + decode_vregs)
     else:
-        if ec == ExecCodomain.FP4:
-            sram_b = stages * (bm + bn) * (bk // 2 + (bk // 64) * 4) + stages * 8 + lut_b
-        elif ec == ExecCodomain.FP8 and is_codec_fp8:
-            sram_b = stages * (bm * bk + int(bn * bk * min(1.0, max(0.5, wb_bpe))) + (bm + bn) * (bk // 32) * 4) + (bn * bk) + stages * 8 + lut_b
-        elif ec == ExecCodomain.FP8:
-            sram_b = stages * (bm + bn) * (bk + (bk // 32) * 4) + stages * 8 + lut_b
-        elif mr is not None and ec == ExecCodomain.I8:
+        if oz is not None or (mr is not None and ec == ExecCodomain.I8):
             sram_b = stages * (bm + bn) * bk + lut_b
         else:
-            sb_scratch = (bn * bk * 2) if uses_tg else 0
-            sram_b = int(stages * (bm * bk * ab_bpe + bn * bk * min(2.0, max(0.5, wb_bpe)))) + sb_scratch + stages * 8 + lut_b
+            sram_b = sm120_staged_workspace(spec, bm, bn, bk, stages, ec, lut_b)
         wm_r = max(1, int(math.isqrt(nsg)))
         while wm_r > 1 and (nsg % wm_r) != 0:
             wm_r -= 1

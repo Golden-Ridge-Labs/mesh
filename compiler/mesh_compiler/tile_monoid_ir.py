@@ -1602,6 +1602,11 @@ def _evaluate_candidate_plan(
             online_q_a = bool(exec_mode == ExecutionMode.MMA and ms_q is not None and ms_q.supports_online_input_quant and prog.inputs and prog.inputs[0].primary_atom is TensorAtom.BF16)
             oz_slices = int(round(1.0 / max(1e-6, float(transducer.macs_per_hw_op)))) if (transducer.ozaki_spec is not None and exec_cd == ExecCodomain.I8) else 0
             k_passes = max(1.0, float(sum(int(s.k_len) for s in transducer.strata)) / float(max(1, prog.k)))
+            wide_products = 1
+            if lowering_isa == LoweringISA.SM120_TC and len(transducer.strata) == 1 and exec_cd == ExecCodomain.BF16:
+                wide_products = (2 if prog.inputs[0].primary_atom == TensorAtom.FP32 else 1) * (2 if transducer.is_direct_f32 else 1)
+                k_passes *= wide_products
+                t_sync_us *= wide_products
             eff_ab = float(oz_slices) if oz_slices > 0 else (in0_bpe if online_q_a else (ab_eff / float(rp)))
             wb_c, ab_c = float(prog.n * prog.k) * bb_eff, float(prog.m * prog.k) * eff_ab * k_passes; ew, ea = l2p(wb_c, ab_c)
             ab_tot, l2_tot = prog.batch * (ab_c * ea + wb_c * ew), prog.batch * (ab_c * tn_c + wb_c * tm_c)
@@ -1626,6 +1631,9 @@ def _evaluate_candidate_plan(
             else:
                 compute_scale = max(1e-6, float(transducer.macs_per_hw_op)) / max(1e-6, float(transducer.active_fraction))
                 t_mma = (2.0 * prog.batch * m_eff * n_eff * prog.k) / (max(0.1, raw_tf * compute_scale) * occ_eff * wave_eff * 1e6)
+            if wide_products > 1:
+                t_mma *= wide_products
+                l2_tot += prog.batch * wb_c * tm_c * (wide_products - 1)
             t_dec = (prog.batch * tm_c * n_eff * k_lo_c * (2.0 * c_dec_ops)) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
             t_online_q = 0.0
             if online_q_a and ms_q is not None and ms_q.online_input_quant_ops > 0.0:
