@@ -686,11 +686,6 @@ def _plan_compatible_with_node(prog: TileMonoidProgram, plan: ParetoTilePlan, no
     if not node.supports_isa(plan.lowering_isa): return False
     return not (prog.arch_name and str(prog.arch_name).strip().lower() != str(node.sku_id).strip().lower())
 
-def _replace_plan_in_frontier(frontier: tuple[ParetoTilePlan, ...], old_plan: ParetoTilePlan, new_plan: ParetoTilePlan) -> tuple[ParetoTilePlan, ...]:
-    if not frontier: return (new_plan,)
-    out = [new_plan if p == old_plan else p for p in frontier]
-    return tuple(out) if any(p == old_plan for p in frontier) else tuple(out) + (new_plan,)
-
 def _merge_epilogue_op_kinds(prog: TileMonoidProgram, extra_ops: Sequence[Any]) -> TileMonoidProgram:
     if not extra_ops: return prog
     raw_ex = prog.epilogue_op_kinds
@@ -739,11 +734,11 @@ def _emit_with_split_stage(
     return EMITTERS[plan.lowering_isa](prog, plan, node)
 
 
-def solve_and_lower(prog: TileMonoidProgram, node: NodeArch, *, measure_fn: Callable[[ParetoTilePlan], float] | None = None, force_resolve: bool = False) -> LoweredDispatchArtifact:
+def solve_and_lower(prog: TileMonoidProgram, node: NodeArch, *, force_resolve: bool = False) -> LoweredDispatchArtifact:
     if prog.split_stage is not None and isinstance(orig_prog := prog.split_original_prog, TileMonoidProgram):
         eff_plan = prog.selected_plan or orig_prog.selected_plan
         if force_resolve or eff_plan is None or not _plan_compatible_with_node(orig_prog, eff_plan, node):
-            solved_orig = pass_select_pareto_tile_plans(pass_elaborate_multi_stratum_domains(orig_prog, node), node, measure_fn=measure_fn)
+            solved_orig = pass_select_pareto_tile_plans(pass_elaborate_multi_stratum_domains(orig_prog, node), node)
             eff_plan = solved_orig.selected_plan
         if eff_plan is None:
             raise RuntimeError(f"No feasible lowering plan for split stage of {prog.name!r} on {node.sku_id!r}")
@@ -752,12 +747,9 @@ def solve_and_lower(prog: TileMonoidProgram, node: NodeArch, *, measure_fn: Call
     existing = prog.selected_plan
     if not force_resolve and existing is not None and _plan_compatible_with_node(prog, existing, node):
         solved = prog
-        plan: ParetoTilePlan | None = replace(existing, est_us=round(float(measure_fn(existing)), 3)) if measure_fn is not None else existing
-        if plan is not existing:
-            assert plan is not None
-            solved = replace(solved, selected_plan=plan, pareto_frontier=_replace_plan_in_frontier(solved.pareto_frontier, existing, plan))
+        plan: ParetoTilePlan | None = existing
     else:
-        solved = pass_select_pareto_tile_plans(pass_elaborate_multi_stratum_domains(prog, node), node, measure_fn=measure_fn)
+        solved = pass_select_pareto_tile_plans(pass_elaborate_multi_stratum_domains(prog, node), node)
         plan = solved.selected_plan
     if plan is None: raise RuntimeError(f"No feasible lowering plan for {prog.name!r} on {node.sku_id!r}")
     return EMITTERS[plan.lowering_isa](solved, plan, node)
@@ -784,7 +776,7 @@ class LoweredSolvedGraph:
     def recover_source(self) -> Any: return self.solved_graph.recover_source()
 
 
-def lower_solved_tile_graph(solved: SolvedTileGraph, node: NodeArch, *, measure_fn: Callable[[Any], float] | None = None) -> LoweredSolvedGraph:
+def lower_solved_tile_graph(solved: SolvedTileGraph, node: NodeArch) -> LoweredSolvedGraph:
     lowered: list[tuple[str, LoweredDispatchArtifact]] = []; updated_ops: list[SolvedTileOp] = []
     for op in solved.ops:
         if (prog := op.tile_program) is None: raise ValueError(f"SolvedTileOp {op.op_id!r} missing pre-lifted TileMonoidProgram")
@@ -794,19 +786,10 @@ def lower_solved_tile_graph(solved: SolvedTileGraph, node: NodeArch, *, measure_
             raise ValueError(f"SolvedTileOp {op.op_id!r} missing or mismatched ParetoTilePlan")
         if prog.split_stage is None:
             type_check_program(prog, weight_codec=prog.weight_codec, kv_codec=prog.kv_codec)
-        plan = orig_plan
-        if measure_fn is not None:
-            plan = replace(orig_plan, est_us=round(float(measure_fn(orig_plan)), 3))
-            prog = replace(prog, selected_plan=plan, pareto_frontier=_replace_plan_in_frontier(prog.pareto_frontier, orig_plan, plan))
-            updated_ops.append(replace(op, plan=plan, est_us=float(plan.est_us), tile_program=prog))
-        else: updated_ops.append(op if prog is op.tile_program else replace(op, tile_program=prog))
-        lowered.append((op.op_id, _emit_with_split_stage(prog, plan, node)))
-    if measure_fn is not None:
-        total_est_us = round(sum(float(art.est_us) for _, art in lowered), 3)
-        out_solved = replace(solved, ops=tuple(updated_ops), dp_plan=replace(solved.dp_plan, total_est_us=total_est_us))
-    else:
-        total_est_us = float(solved.dp_plan.total_est_us)
-        out_solved = solved if all(u is o for u, o in zip(updated_ops, solved.ops)) else replace(solved, ops=tuple(updated_ops))
+        updated_ops.append(op if prog is op.tile_program else replace(op, tile_program=prog))
+        lowered.append((op.op_id, _emit_with_split_stage(prog, orig_plan, node)))
+    total_est_us = float(solved.dp_plan.total_est_us)
+    out_solved = solved if all(u is o for u, o in zip(updated_ops, solved.ops)) else replace(solved, ops=tuple(updated_ops))
     return LoweredSolvedGraph(out_solved, tuple(lowered), total_est_us, solver_ledger=out_solved.solver_ledger)
 
 

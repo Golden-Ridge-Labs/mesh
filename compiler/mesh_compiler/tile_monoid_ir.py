@@ -2319,38 +2319,32 @@ assert set(_ISA_CANDIDATE_GENERATORS.keys()) == set(LoweringISA), "Incomplete _I
 
 def pass_select_pareto_tile_plans(
     prog: TileMonoidProgram, node: NodeArch, *, max_frontier: int = 8,
-    measure_fn: Callable[[ParetoTilePlan], float] | None = None,
     engine_id: str | None = None, exec_codomain: ExecCodomain | None = None,
 ) -> TileMonoidProgram:
-    priced = pass_price_tile_plans(prog, node, max_frontier=max_frontier, measure_fn=measure_fn,
+    priced = pass_price_tile_plans(prog, node, max_frontier=max_frontier,
                                    engine_id=engine_id, exec_codomain=exec_codomain)
     return replace(priced, selected_plan=priced.pareto_frontier[0] if priced.pareto_frontier else None)
 
 
 def pass_price_tile_plans(
     prog: TileMonoidProgram, node: NodeArch, *, max_frontier: int | None = None,
-    measure_fn: Callable[[ParetoTilePlan], float] | None = None,
     engine_id: str | None = None, exec_codomain: ExecCodomain | None = None,
 ) -> TileMonoidProgram:
     """Single hardware-polytope tile & target solver driven by ``node.supported_isas`` + ``prog.fold``."""
     args = prog, node, max_frontier, engine_id, exec_codomain
-    if measure_fn is None:
-        try:
-            hash(args)
-        except TypeError:
-            pass
-        else:
-            frontier = _cached_tile_frontier(*args)
-            return replace(prog, pareto_frontier=frontier, selected_plan=None)
-    return _price_tile_candidates(*args, measure_fn)
+    try:
+        hash(args)
+    except TypeError:
+        return _price_tile_candidates(*args)
+    return replace(prog, pareto_frontier=_cached_tile_frontier(*args), selected_plan=None)
 
 
 @air_cache(512, 1)
 def _cached_tile_frontier(*args):
-    return _price_tile_candidates(*args, None).pareto_frontier
+    return _price_tile_candidates(*args).pareto_frontier
 
 
-def _price_tile_candidates(prog, node, max_frontier, engine_id, exec_codomain, measure_fn):
+def _price_tile_candidates(prog, node, max_frontier, engine_id, exec_codomain):
     reject_dense_int8_materialization(prog)
     meta = dict(prog.metadata)
     ac, skip_fwht = _effective_contraction_codec(prog, prog.is_two_contract_stream), bool(meta.get("skip_fwht", False))
@@ -2382,14 +2376,12 @@ def _price_tile_candidates(prog, node, max_frontier, engine_id, exec_codomain, m
         c_warps = c.active_tgs_per_cu * c.num_subgroups
         if not any((f.exec_codomain == c.exec_codomain and f.exec_mode == c.exec_mode and f.est_us <= c.est_us and f.active_tgs_per_cu >= c.active_tgs_per_cu and (f.active_tgs_per_cu * f.num_subgroups) >= c_warps and f.arithmetic_intensity >= c.arithmetic_intensity and f.split_factor <= c.split_factor) and (f.est_us < c.est_us or f.active_tgs_per_cu > c.active_tgs_per_cu or (f.active_tgs_per_cu * f.num_subgroups) > c_warps or f.arithmetic_intensity > c.arithmetic_intensity or f.split_factor < c.split_factor) for f in frontier):
             frontier.append(c)
-    if measure_fn is not None and frontier:
-        frontier = sorted((replace(c, est_us=round(float(measure_fn(c)), 3)) for c in frontier), key=_plan_key)
     return replace(prog, pareto_frontier=tuple(frontier), selected_plan=None)
 
 # 6. Collectives, Pipeline Driver, Adjoint Functor, & Machine Backends
 
-def compile_tile_monoid_program(prog: TileMonoidProgram, node: NodeArch, *, measure_fn: Callable[[ParetoTilePlan], float] | None = None, collective: ClusterCollectiveSpec | None = None, fabric: InterconnectFabric | None = None, participants: Sequence[Placement] | None = None, engine_id: str | None = None, exec_codomain: ExecCodomain | None = None) -> TileMonoidProgram:
-    p = pass_elaborate_uniformity_and_lifetimes(pass_solve_sram_swizzle(pass_split_affine_domains(pass_select_pareto_tile_plans(pass_elaborate_multi_stratum_domains(prog, node), node, measure_fn=measure_fn, engine_id=engine_id, exec_codomain=exec_codomain), node), node), node)
+def compile_tile_monoid_program(prog: TileMonoidProgram, node: NodeArch, *, collective: ClusterCollectiveSpec | None = None, fabric: InterconnectFabric | None = None, participants: Sequence[Placement] | None = None, engine_id: str | None = None, exec_codomain: ExecCodomain | None = None) -> TileMonoidProgram:
+    p = pass_elaborate_uniformity_and_lifetimes(pass_solve_sram_swizzle(pass_split_affine_domains(pass_select_pareto_tile_plans(pass_elaborate_multi_stratum_domains(prog, node), node, engine_id=engine_id, exec_codomain=exec_codomain), node), node), node)
     return replace(p, arch_name=p.arch_name or node.sku_id, collective_spec=collective or p.collective_spec)
 
 def _flip_params(params: tuple[tuple[str, Any], ...], flips: dict[str, dict[Any, Any]]) -> tuple[tuple[str, Any], ...]:
