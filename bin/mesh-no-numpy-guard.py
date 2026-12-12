@@ -1,139 +1,69 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Higher-level PreToolUse & CLI gate forbidding `numpy` across `mesh` and `metal-microbench`.
-
-Modes:
-  --hook            Claude Code / agent PreToolUse hook (reads JSON on stdin, exits 2 to block).
-  --check <paths>   Static AST audit over Python files/directories (exits 1 on violation).
-"""
+"""PreToolUse and launch checks for NumPy, Torch dtypes and tensor operations."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
-import os
 from pathlib import Path
 import sys
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-_GUARD_PATH = _REPO_ROOT / "compiler" / "mesh_compiler" / "no_numpy_guard.py"
-_SPEC = importlib.util.spec_from_file_location("_mesh_no_numpy_guard", str(_GUARD_PATH))
-assert _SPEC is not None and _SPEC.loader is not None
-_GUARD_MOD = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(_GUARD_MOD)
-
-lint_no_numpy_paths = _GUARD_MOD.lint_no_numpy_paths
-lint_no_numpy_source = _GUARD_MOD.lint_no_numpy_source
-lint_shell_command_no_numpy = _GUARD_MOD.lint_shell_command_no_numpy
+_ROOT = Path(__file__).resolve().parents[1]
+_SPEC = importlib.util.spec_from_file_location("_mesh_no_numpy_guard", _ROOT / "compiler/mesh_compiler/no_numpy_guard.py")
+guard = sys.modules.get(_SPEC.name)
+if guard is None:
+    guard = importlib.util.module_from_spec(_SPEC)
+    _SPEC.loader.exec_module(guard)
 
 
-def _block_message(context: str, details: list[str]) -> None:
-    lines = [
-        f"BLOCKED by mesh/metal-microbench no-numpy guard ({context}):",
-        "",
-        "numpy is a dynamic-allocation host DSL prohibited anywhere in the `mesh` or",
-        "`metal-microbench` namespaces (including ephemeral /tmp scripts, measurements,",
-        "benchmarks, verifiers, and deployments). Do not route around this by writing",
-        "numpy scripts in another directory or inline via `python -c`.",
-        "",
-        "Use instead:",
-        "  - Cross-language zero-copy tensor exchange: DLPack (`__dlpack__` / `__dlpack_device__`)",
-        "  - Native hardware benchmarks / verifiers: C/Metal/RDMA (`libmesh-graph.dylib`) or",
-        "    Python stdlib (`ctypes`, `array`, `struct`, `memoryview`).",
-        "",
-        "Violations:",
-    ]
-    lines.extend(f"  - {d}" for d in details[:12])
-    sys.stderr.write("\n".join(lines) + "\n")
-
-
-def _handle_hook() -> int:
-    raw = sys.stdin.read()
-    if not raw.strip():
-        return 0
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        return 0
-
-    tool_name = str(payload.get("tool_name", "") or "")
-    tool_input = payload.get("tool_input") or {}
-    if not isinstance(tool_input, dict):
-        return 0
-
-    if tool_name in ("Bash", "run_command"):
-        cmd = str(tool_input.get("command") or tool_input.get("CommandLine") or "")
-        hits = lint_shell_command_no_numpy(cmd)
-        if hits:
-            _block_message(tool_name, [f"[{k}] {snippet}" for k, snippet in hits])
-            return 2
-        return 0
-
-    if tool_name in ("Write", "Edit", "MultiEdit", "write_file", "edit_file"):
-        path = str(
-            tool_input.get("file_path")
-            or tool_input.get("path")
-            or tool_input.get("Path")
-            or "<edited>"
-        )
-        if os.path.basename(path) in (
-            "no_numpy_guard.py",
-            "mesh-no-numpy-guard.py",
-            "dtype_lint.py",
-            "eager_guard.py",
-        ):
-            return 0
-        texts: list[str] = []
+def _hook(payload: dict) -> list[tuple[str, str]]:
+    name = payload.get("tool_name")
+    data = payload.get("tool_input") or {}
+    if name in ("Bash", "run_command"):
+        return guard.lint_shell_command(data.get("command") or data.get("CommandLine") or "")
+    if name not in ("Write", "Edit", "MultiEdit", "write_file", "edit_file"):
+        return []
+    path = data.get("file_path") or data.get("path") or data.get("Path") or "<edited>"
+    if Path(path).name in guard._SELF_GUARD_BASENAMES:
+        return []
+    hits = []
+    for edit in [data, *(data.get("edits") or data.get("Edits") or [])]:
         for key in ("content", "Content", "new_string", "Replacement"):
-            val = tool_input.get(key)
-            if isinstance(val, str) and val:
-                texts.append(val)
-        for edits_key in ("edits", "Edits"):
-            edits = tool_input.get(edits_key)
-            if isinstance(edits, list):
-                for item in edits:
-                    if isinstance(item, dict):
-                        for k in ("new_string", "Replacement"):
-                            v = item.get(k)
-                            if isinstance(v, str) and v:
-                                texts.append(v)
-
-        details: list[str] = []
-        is_py = path.endswith(".py")
-        for text in texts:
-            if is_py:
-                ast_hits = lint_no_numpy_source(text, path)
-                if ast_hits:
-                    for line, col, kind, _ in ast_hits:
-                        details.append(f"{path}:{line}:{col} [{kind}]")
-                    continue
-            # Also catch partial-file Edit fragments and shell scripts
-            shell_hits = lint_shell_command_no_numpy(text)
-            for kind, snip in shell_hits:
-                details.append(f"{path} [{kind}] {snip}")
-
-        if details:
-            _block_message(f"{tool_name} -> {path}", details)
-            return 2
-    return 0
+            text = edit.get(key)
+            if not isinstance(text, str) or not text:
+                continue
+            if path.endswith(".py"):
+                lint = guard.lint_inline_python if key in ("new_string", "Replacement") else guard.lint_mesh_source
+                hits.extend((rule, f"{path}:{line}:{col} {msg}") for line, col, rule, msg in lint(text))
+            else:
+                hits.extend(guard.lint_shell_command(text))
+    return hits
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    if args and args[0] == "--hook":
-        return _handle_hook()
-    if args and args[0] == "--check":
-        targets = args[1:] or [str(_REPO_ROOT / "compiler")]
-        findings = lint_no_numpy_paths(targets)
-        for fn, line, col, kind, _ in findings:
-            sys.stderr.write(f"{fn}:{line}:{col}: [{kind}] forbidden numpy usage\n")
+def main(argv: list[str]) -> int:
+    mode, *args = argv or [""]
+    if mode in ("--hook", "--match"):
+        if mode == "--hook":
+            hits = _hook(json.loads(sys.stdin.read().strip() or "{}"))
+        else:
+            hits = guard.lint_shell_command(" ".join(args))
+        for rule, detail in hits:
+            print(f"BLOCKED by mesh guard [{rule}] {detail}", file=sys.stderr)
+        return 2 * bool(hits) if mode == "--hook" else int(not hits)
+    if mode in ("--check", "--check-argv"):
+        if mode == "--check":
+            findings = guard.lint_mesh_paths(args or [_ROOT / "compiler"])
+        else:
+            findings = guard.lint_python_argv(args)
+        for fn, line, col, rule, detail in findings:
+            print(f"{fn}:{line}:{col} [{rule}] {detail}", file=sys.stderr)
         if findings:
-            sys.stderr.write(f"mesh-no-numpy-guard: {len(findings)} violation(s) found.\n")
-            return 1
-        return 0
-    sys.stderr.write("usage: mesh-no-numpy-guard.py [--hook | --check <paths...>]\n")
+            print(f"mesh-no-numpy-guard: {len(findings)} violation(s) found.", file=sys.stderr)
+        return int(bool(findings))
+    print("usage: mesh-no-numpy-guard.py --hook | --match command | --check paths... | --check-argv args...", file=sys.stderr)
     return 2
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

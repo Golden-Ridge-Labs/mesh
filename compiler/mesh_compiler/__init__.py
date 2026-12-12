@@ -48,7 +48,7 @@ from .hardware_model import (
 from .metal_solved_exec import CompiledMetalSolvedGraph
 from .no_numpy_guard import (
     NumpyForbiddenError, install_no_numpy_guard, lint_no_numpy_paths,
-    lint_no_numpy_source, lint_shell_command_no_numpy,
+    lint_mesh_paths, lint_mesh_source, lint_shell_command, lint_no_numpy_source, lint_shell_command_no_numpy,
 )
 from .numerics_ir import IRNode, IRValue, MeshIRGraph
 from .sm120_backend import CompiledSM120MeshGraph
@@ -102,6 +102,7 @@ __all__ = [
     "effective_bpe", "ensure_thread_eager_guard", "evaluate_codec_expr", "evaluate_operator_moments",
     "fwht64_antithetic_torch", "get_node_arch",
     "install_eager_pytorch_guard", "install_no_numpy_guard", "install_numpy_tensor_guard",
+    "lint_mesh_paths", "lint_mesh_source", "lint_shell_command",
     "lint_no_numpy_paths", "lint_no_numpy_source",
     "lint_shell_command_no_numpy", "load_node_registry_json",
     "lower_solved_tile_graph", "optimize_network_codecs",

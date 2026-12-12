@@ -1,0 +1,16 @@
+#!/bin/sh
+MESH_GUARD_ROOT=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd)
+guard=$MESH_GUARD_ROOT/bin/guard
+next_python() {
+  local IFS=:
+  set -f
+  for d in $PATH; do
+    [ -x "${d:-.}/$1" ] && [ ! "${d:-.}/$1" -ef "$0" ] && { printf '%s\n' "${d:-.}/$1"; return; }
+  done
+  return 1
+}
+real=$(next_python "${0##*/}" || next_python python3) || exit 127
+"$real" -S "$MESH_GUARD_ROOT/bin/mesh-no-numpy-guard.py" --check-argv "$@" || exit $?
+case ${PYTHONPATH-}: in "$guard":*) ;; *) export PYTHONPATH="$guard${PYTHONPATH:+:$PYTHONPATH}" ;; esac
+export MESH_NO_NUMPY_ENFORCE=1
+exec "$real" "$@"

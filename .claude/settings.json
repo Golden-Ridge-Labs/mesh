@@ -21,7 +21,7 @@
           {
             "type": "command",
             "timeout": 10,
-            "command": "/opt/homebrew/bin/python3 /Users/mdot/dox/mesh/bin/mesh-no-numpy-guard.py --hook"
+            "command": "/opt/homebrew/bin/python3 \"${CLAUDE_PROJECT_DIR:-.}/bin/mesh-no-numpy-guard.py\" --hook"
           }
         ]
       },
