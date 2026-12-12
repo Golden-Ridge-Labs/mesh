@@ -1624,11 +1624,13 @@ def _evaluate_candidate_plan(
                 return None
             ms_q = cu.mma_for(chw)
             online_q_a = bool(exec_mode == ExecutionMode.MMA and ms_q is not None and ms_q.supports_online_input_quant and prog.inputs and prog.inputs[0].primary_atom is TensorAtom.BF16)
-            oz_slices = int(round(1.0 / max(1e-6, float(transducer.macs_per_hw_op)))) if (transducer.ozaki_spec is not None and exec_cd == ExecCodomain.I8) else 0
+            from .scheduled_tile_ir import schedule_stratum_contraction, sm120_product_passes
+            activation_f32 = bool(prog.inputs and prog.inputs[0].primary_atom == TensorAtom.FP32)
+            oz_slices = transducer.ozaki_spec.total_slices if transducer.ozaki_spec and exec_cd == ExecCodomain.I8 else 0
             k_passes = max(1.0, float(sum(int(s.k_len) for s in transducer.strata)) / float(max(1, prog.k)))
             wide_products = 1
-            if lowering_isa == LoweringISA.SM120_TC and len(transducer.strata) == 1 and exec_cd == ExecCodomain.BF16:
-                wide_products = (2 if prog.inputs[0].primary_atom == TensorAtom.FP32 else 1) * (2 if transducer.is_direct_f32 else 1)
+            if lowering_isa == LoweringISA.SM120_TC and not transducer.ozaki_spec:
+                wide_products = sm120_product_passes(transducer, activation_f32)
                 k_passes *= wide_products
                 t_sync_us *= wide_products
             eff_ab = float(oz_slices) if oz_slices > 0 else (in0_bpe if online_q_a else (ab_eff / float(rp)))
@@ -1642,11 +1644,11 @@ def _evaluate_candidate_plan(
             raw_tf = node.mma_tflops(chw)
             k_hi_c = fp_contract.k_hi
             k_lo_c = max(0, prog.k - k_hi_c)
-            if lowering_isa == LoweringISA.SM120_TC and any(p.radix_spec for p in transducer.products):
-                from .scheduled_tile_ir import schedule_stratum_contraction
+            if lowering_isa == LoweringISA.SM120_TC:
                 schedule = schedule_stratum_contraction(
                     transducer, m=prog.m, n=prog.n, bm=bm, bn=bn, bk=bk, split_k=sp,
-                    node=node, is_sm120=True, codomain=exec_cd, mma_k=ms_q.tile_k, sram_bytes=sram_b, stages=stages)
+                    node=node, is_sm120=True, codomain=exec_cd, mma_k=ms_q.tile_k, sram_bytes=sram_b, stages=stages,
+                    activation_f32=activation_f32, lut_bytes=lut_b)
                 t_mma = sum(2 * prog.batch * p.physical_mma_macs() /
                             (node.mma_tflops(p.operand) * occ_eff * wave_eff * 1e6)
                             for p in schedule.products)
@@ -1658,7 +1660,6 @@ def _evaluate_candidate_plan(
                 compute_scale = max(1e-6, float(transducer.macs_per_hw_op)) / max(1e-6, float(transducer.active_fraction))
                 t_mma = (2.0 * prog.batch * m_eff * n_eff * prog.k) / (max(0.1, raw_tf * compute_scale) * occ_eff * wave_eff * 1e6)
             if wide_products > 1:
-                t_mma *= wide_products
                 l2_tot += prog.batch * wb_c * tm_c * (wide_products - 1)
             t_dec = (prog.batch * tm_c * n_eff * k_lo_c * (2.0 * c_dec_ops)) / (max(1e-3, alu_tf) * occ_eff * wave_eff * 1e6)
             t_online_q = 0.0
@@ -2220,6 +2221,8 @@ def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTra
         return
     if not prog.has_contraction or prog.is_interval_scan or tspec is None:
         return
+    from .scheduled_tile_ir import sm120_radix
+    mr_p_sm = sm120_radix(tspec)
     cand_cds = _isa_contract_codomains(prog, node, tspec, exec_codomain)
     if not cand_cds:
         return
@@ -2235,7 +2238,6 @@ def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTra
         cand_cds = (ExecCodomain.BF16,)
     for cd in cand_cds:
         is_oz_sm = (cd == ExecCodomain.I8 and tspec.ozaki_spec is not None)
-        mr_p_sm = tspec.radix_spec if cd in (ExecCodomain.I8, ExecCodomain.FP4) else None
         min_bk = 32 if (tspec.is_direct_bf16 or tspec.is_direct_f32 or mr_p_sm is not None or is_oz_sm) else node.fwht_quantum
         max_bk_sm = 128
         if is_oz_sm and tspec.ozaki_spec is not None:
