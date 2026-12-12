@@ -69,7 +69,6 @@ from mesh_pareto_stats import (  # noqa: E402
 DOMAIN_SPEC_VERSION = 12
 DEFAULT_ROLLING_SEED = 0x20261208
 DEFAULT_LEDGER_REL = Path("etc/pareto-certificates/ledger.jsonl")
-REMOTE_STAGE_REL = "mesh-pareto-stage"
 
 # Fleet pool specifications: full hardware inventory (never shrink available_cluster_ranks)
 @dataclass(frozen=True)
@@ -2423,17 +2422,18 @@ def _run_target_cert(
         cmd = [target.python_bin, str(local_stage / "bin" / "mesh-pareto-certify.py"), *loc_flags]
         return _collect_target(cmd, target, progress, env)
 
-    remote_dir = f"{checkout_stage}/repo" if checkout_stage else f"~/{REMOTE_STAGE_REL}"
+    stage_name = f"mesh-pareto-worker-{uuid4().hex}"
+    remote_dir = f"{checkout_stage}/repo" if checkout_stage else f"~/{stage_name}"
     try:
         if not checkout_stage:
             mk = subprocess.run(
-                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target.ssh_host, f"rm -rf {remote_dir} && mkdir -p {remote_dir}"],
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target.ssh_host, f"mkdir {remote_dir}"],
                 capture_output=True, text=True, check=False,
             )
             if mk.returncode != 0:
                 return target, None, f"ssh mkdir failed on {target.ssh_host}: {mk.stderr.strip()}"
             rs = subprocess.run(
-                ["rsync", "-az", "--delete", "--exclude", "__pycache__", "--exclude", "*.pyc", f"{local_stage}/", f"{target.ssh_host}:{REMOTE_STAGE_REL}/"],
+                ["rsync", "-az", "--delete", "--exclude", "__pycache__", "--exclude", "*.pyc", f"{local_stage}/", f"{target.ssh_host}:{stage_name}/"],
                 capture_output=True, text=True, check=False,
             )
             if rs.returncode != 0:
@@ -2753,6 +2753,8 @@ def cmd_fleet(args: argparse.Namespace) -> int:
                     failures.append(f"{p} distributed suite: {exc}")
                     _checkpoint(progress_dir / f"{p}-distributed.jsonl", {"phase": "failure", "error": str(exc)})
     finally:
+        from mesh_pareto_dist import cleanup_dist_stages
+        cleanup_dist_stages()
         if checkout_hosts:
             def remove_checkout(host: str) -> None:
                 subprocess.run(

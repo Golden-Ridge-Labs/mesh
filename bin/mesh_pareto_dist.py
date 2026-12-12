@@ -27,6 +27,7 @@ import struct
 import subprocess
 import sys
 import time
+from uuid import uuid4
 from typing import Any, Callable, Mapping, Sequence
 
 _BIN_DIR = Path(__file__).resolve().parent
@@ -1529,9 +1530,27 @@ def _discover_live_rdma_clique(pool: PoolKind, live_fabric_data: Mapping[str, An
     return [(nid, host_by_nid[nid][0], host_by_nid[nid][1]) for nid in best_comp]
 
 
+_DIST_STAGE = f"~/mesh-pareto-dist-{uuid4().hex}"
+_DIST_HOSTS: set[str] = set()
+
+
+def cleanup_dist_stages() -> None:
+    def cleanup(host: str) -> None:
+        result = subprocess.run(["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                                 host, f"rm -rf {_DIST_STAGE}"], capture_output=True, text=True)
+        if result.returncode:
+            print(f"Stage cleanup on {host} failed {result.stderr}", file=sys.stderr)
+
+    if _DIST_HOSTS:
+        with ThreadPoolExecutor(max_workers=len(_DIST_HOSTS)) as workers:
+            list(workers.map(cleanup, _DIST_HOSTS))
+        _DIST_HOSTS.clear()
+
+
 def _sync_stage_to_host(local_stage: Path, ssh_host: str) -> None:
+    _DIST_HOSTS.add(ssh_host)
     subprocess.run(
-        ["rsync", "-az", "--delete", "--exclude", "__pycache__", "--exclude", "*.pyc", f"{local_stage}/", f"{ssh_host}:~/mesh-pareto-stage/"],
+        ["rsync", "-az", "--delete", "--exclude", "__pycache__", "--exclude", "*.pyc", f"{local_stage}/", f"{ssh_host}:{_DIST_STAGE}/"],
         capture_output=True, text=True, check=True, timeout=30,
     )
 
@@ -1802,7 +1821,7 @@ def run_live_metal_tp_suite(
         }))
         comm_id = f"tp_{uuid4().hex}"
         cmd = (
-            f"cd {remote_checkout or '~/mesh-pareto-stage'} && "
+            f"cd {remote_checkout or _DIST_STAGE} && "
             "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=compiler:bin ~/.venv-mesh-uv/bin/python "
             f"bin/mesh-pareto-certify.py dist-worker --backend metal --mode tp_linear --tp-plan {payload} "
             f"--comm-id {comm_id} --trials {trials}"
@@ -1864,7 +1883,7 @@ def _run_ssh_metal_collective(
 
     def _run_one(rank_i: int, ssh_host: str) -> dict[str, Any]:
         cmd = (
-            f"cd {remote_checkout or '~/mesh-pareto-stage'} && "
+            f"cd {remote_checkout or _DIST_STAGE} && "
             "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=compiler:bin ~/.venv-mesh-uv/bin/python "
             f"bin/mesh-pareto-certify.py dist-worker --backend metal --mode {shlex.quote(mode)} "
             f"--rank {rank_i} --world-size {ws} --comm-id {shlex.quote(comm_id)} "
@@ -1929,7 +1948,7 @@ def _run_ssh_metal_tcp_collective(
 
     def _run_one(rank_i: int, ssh_host: str) -> dict[str, Any]:
         cmd = (
-            "cd ~/mesh-pareto-stage && PYTHONPATH=compiler:bin ~/.venv-mesh-uv/bin/python "
+            f"cd {_DIST_STAGE} && PYTHONPATH=compiler:bin ~/.venv-mesh-uv/bin/python "
             f"bin/mesh-pareto-certify.py dist-worker --backend metal_tcp --mode {shlex.quote(mode)} "
             f"--rank {rank_i} --world-size {ws} --rows {int(rows)} --cols {int(cols)} "
             f"--shard-rows {shlex.quote(sh_csv)} --relay-ranks {shlex.quote(rel_csv)} "
@@ -2044,7 +2063,7 @@ def run_live_distributed_suite(
                 list(sex.map(lambda h: _sync_stage_to_host(local_stage, h), (h0, h1)))
             # Copy compiled libsm120_*.so into stage on h0, and stream from h0 -> h1 via controller SSH
             subprocess.run(
-                ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", h0, "cp -f ~/mesh/compiler/mesh_compiler/csrc/libsm120_*.so ~/mesh-pareto-stage/compiler/mesh_compiler/csrc/"],
+                ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", h0, f"cp -f ~/mesh/compiler/mesh_compiler/csrc/libsm120_*.so {_DIST_STAGE}/compiler/mesh_compiler/csrc/"],
                 capture_output=True, text=True, check=False, timeout=15,
             )
             tar_pull = subprocess.run(
@@ -2053,7 +2072,7 @@ def run_live_distributed_suite(
             )
             if tar_pull.returncode == 0 and tar_pull.stdout:
                 subprocess.run(
-                    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", h1, "mkdir -p ~/mesh-pareto-stage/compiler/mesh_compiler/csrc && tar -C ~/mesh-pareto-stage/compiler/mesh_compiler/csrc -xf -"],
+                    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", h1, f"mkdir -p {_DIST_STAGE}/compiler/mesh_compiler/csrc && tar -C {_DIST_STAGE}/compiler/mesh_compiler/csrc -xf -"],
                     input=tar_pull.stdout, capture_output=True, check=False, timeout=20,
                 )
             loc_ips_h0 = ",".join(str(r["local_ip"]) for r in nic_rails)
@@ -2070,7 +2089,7 @@ def run_live_distributed_suite(
 
                 def _run_sm_host(h_idx: int, ssh_h: str, l_ips: str, p_ips: str) -> dict[str, Any]:
                     cmd = (
-                        f"cd ~/mesh-pareto-stage && PYTHONPATH=compiler:bin {shlex.quote(sm120_python)} "
+                        f"cd {_DIST_STAGE} && PYTHONPATH=compiler:bin {shlex.quote(sm120_python)} "
                         f"bin/mesh-pareto-certify.py dist-worker --backend sm120_4gpu --host-idx {h_idx} "
                         f"--mode {shlex.quote(mode)} --rows {rows} --cols {cols} "
                         f"--shard-rows {shlex.quote(sh_csv)} --relay-ranks {shlex.quote(rel_csv)} "
@@ -2109,7 +2128,7 @@ def run_live_distributed_suite(
 
         _sync_stage_to_host(local_stage, sm120_ssh_host)
         subprocess.run(
-            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", sm120_ssh_host, "cp -f ~/mesh/compiler/mesh_compiler/csrc/libsm120_*.so ~/mesh-pareto-stage/compiler/mesh_compiler/csrc/"],
+            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", sm120_ssh_host, f"cp -f ~/mesh/compiler/mesh_compiler/csrc/libsm120_*.so {_DIST_STAGE}/compiler/mesh_compiler/csrc/"],
             capture_output=True, text=True, check=False, timeout=15,
         )
         for pid, mode, rows, cols, sh_rows, rels in (
@@ -2119,7 +2138,7 @@ def run_live_distributed_suite(
         ):
             sh_csv = ",".join(str(x) for x in sh_rows)
             cmd = (
-                f"cd ~/mesh-pareto-stage && PYTHONPATH=compiler:bin {shlex.quote(sm120_python)} "
+                f"cd {_DIST_STAGE} && PYTHONPATH=compiler:bin {shlex.quote(sm120_python)} "
                 f"bin/mesh-pareto-certify.py dist-worker --backend sm120 --mode {shlex.quote(mode)} "
                 f"--rows {rows} --cols {cols} --shard-rows {shlex.quote(sh_csv)} --trials {int(trials)}"
             )
