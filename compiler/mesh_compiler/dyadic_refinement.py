@@ -153,12 +153,25 @@ class Ball:
         return Ball(_run("sigmoid", self.q.shape, self.q)[0], 320 + (self.r + 3)//4)
 
     def rms(self, eps):
-        if self.r:
-            raise ArithmeticError("RMS requires an exact input lattice")
         p, d = eps.as_integer_ratio()
         k = self.q.shape[1]
-        scales = [math.isqrt((k*d*U**4) // (d*_energy(row) + k*p*U**2)) for row in self.q]
-        return self * Ball(torch.tensor(scales, dtype=torch.int64)[:, None], 1)
+
+        def scale(energy):
+            return math.isqrt((k*d*U**4) // (d*energy + k*p*U**2))
+
+        scales, radius = [], 1
+        for row in self.q:
+            energy = _energy(row)
+            center = scale(energy)
+            scales.append(center)
+            if self.r:
+                # |<q, error>| <= r sqrt(k E). The inverse scale decreases
+                # with energy. Include one lattice unit for the floor at each end.
+                cross = 2 * self.r * (math.isqrt(k * energy) + 1)
+                low = max(0, energy - cross)
+                high = energy + cross + k * self.r**2
+                radius = max(radius, scale(low) + 1 - center, center - scale(high))
+        return self * Ball(torch.tensor(scales, dtype=torch.int64)[:, None], radius)
 
     def hadamard(self):
         from .codec_algebra import RAD_FWHT64_BASIS
