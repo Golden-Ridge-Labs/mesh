@@ -986,12 +986,12 @@ def _resolve_weight_codec_and_domain(
     is_act_act_ta = isinstance(ir_node.op, ContractOp) and bool(ir_node.op.trans_a) and not _is_weight_value(w_val)
     if is_act_act_ta:
         w_f32_ta = w_val is not None and int(w_val.mg_dtype) == 2
-        if w_f32_ta:
-            return False, True, False, None, ATOM_FP32, raw_b_dom
         had_b = _extract_hadamard_ortho_basis(eff_wc, wc, ir_node.attrs, w_val, w_cd, raw_b_dom, ec)
         if had_b is not None:
             had_wc: CodecExpr = OrthoWrap(had_b, ATOM_WIRE_BF16)
-            return False, False, False, had_wc, had_wc, raw_b_dom
+            return False, False, False, had_wc, had_wc, None
+        if w_f32_ta:
+            return False, True, False, None, ATOM_FP32, raw_b_dom
         return False, False, False, None, ATOM_WIRE_BF16, raw_b_dom
     w_had = bool(
         (w_val is not None and getattr(w_val, "in_hadamard_basis", False))
@@ -2592,9 +2592,21 @@ def solve_graph_lowering_plan(
         joint_moments = _nax_contraction_moments(sp, ir_graph, node) if budget_active_u else None
         row_supports = {}
         input_pools: dict[bool, list[PhysicalEdgeRepr]] = {}
-        for wc_cand in w_cands_by_node[u]:
+        # Activation-activation contractions share the selected input state.
+        # Keep the codomain tied through pricing, error accounting and binding.
+        shared_rhs = (isinstance(sp.op, ContractOp) and sp.op.trans_a and not sp.op.trans_b
+                      and sp.weight_codec is None and not sp.w_is_zero and sp.ir_node is not None
+                      and len(sp.ir_node.inputs) > 1
+                      and not _is_weight_value(ir_graph.values.get(sp.ir_node.inputs[1]))
+                      and not (edge_codec_constraints or {}).get(sp.ir_node.inputs[1]))
+        weight_options = w_cands_by_node[u]
+        if shared_rhs:
+            pool = _op_input_pool(sp, cand_tuple, p_in)
+            paired = _node_legal_input_states(sp, pool, node, pinned_in=p_in)
+            weight_options = tuple(dict.fromkeys([*weight_options, *(st.codec for st in paired)]))
+        for wc_cand in weight_options:
             if joint_moments and wc_cand is not None and wc_cand in joint_moments.unrepresentable_scale_codecs:
-                if len(w_cands_by_node[u]) == 1:
+                if len(weight_options) == 1:
                     raise ValueError(f"Unrepresentable block scales for {sp.node_id}:{wc_cand.label()} on calibration operands")
                 continue
             sp_w = _spec_with_weight_codec(sp, wc_cand, node)
@@ -2603,8 +2615,10 @@ def solve_graph_lowering_plan(
                 if needs_f32 not in input_pools:
                     input_pools[needs_f32] = _op_input_pool(sp_w, cand_tuple, p_in)
                 in_sts = _node_legal_input_states(sp_w, input_pools[needs_f32], node, pinned_in=p_in)
+                if shared_rhs:
+                    in_sts = [st for st in in_sts if st.codec == wc_cand]
             except BasisGaugeTypeError:
-                if len(w_cands_by_node[u]) > 1:
+                if len(weight_options) > 1:
                     continue
                 raise
             if joint_moments is not None and wc_cand is not None and joint_moments.covers_contraction(wc_cand):
