@@ -12,7 +12,7 @@
   3. **Z3 no heuristic radix proxy (`codec_algebra.py`):** Delete `lambda r: (-r.k_window, 1/r.q_a_max + 1/r.q_w_max)` pre-measurement elimination; replace with mathematically lossless universal dominance over `(>= k_window, >= q_a_max, >= q_w_max, <= storage_bpe)` within identical `(row_pack, col_pack, unsigned_intra_block, phase_bits)`.
   4. **Z3 multi-op coupling interface preservation (`codec_algebra.py`, `graph_lowering_dp.py`):** Preserve the full observable coupling interface `(time_us, weight_bpe, error_upper_bound, compact_interface)` across multi-op DP frontier extraction — never projecting onto 2D `(time, bpe)` when downstream ops consume remaining error budget, and never unconditionally dropping noncompact interfaces whenever a compact interface exists.
 
-- [\] **T2 (Shared Hardware-Independent Scheduled Tile IR Trunk `scheduled_tile_ir.py` + `Z1` SM120 Carry-Window Physical MMA + `Z4` `K_chunk` SRAM Staging & Vectorized Sub-Byte Unpack):**
+- [X] **T2 (Shared Hardware-Independent Scheduled Tile IR Trunk `scheduled_tile_ir.py` + `Z1` SM120 Carry-Window Physical MMA + `Z4` `K_chunk` SRAM Staging & Vectorized Sub-Byte Unpack):**
   1. Create `compiler/mesh_compiler/scheduled_tile_ir.py` implementing the hardware-independent `ScheduledTileProgram` trunk (`grid -> k_block -> k_chunk -> mma_atom`) parameterized strictly by `NodeArch` / capabilitiesfiles (AS4/AS5/AS6, SM120/SM103, ANE/SME2, universal baseline), providing the single source of truth for `sram_bytes()`, `physical_mma_ops()` (including SM120 `ceil(mma_k / k_window)` carry-window fragments and `ATOM_ZERO` zero products), `barrier_count()`, `fold_ops()`, `unpack_ops()`, and `dram_bytes()`.
   2. Wire `bin/mesh_pareto_stats.py` to derive `physical_mma_util` directly from `ScheduledTileProgram.physical_mma_ops()`, closing Review #10's `Z1` SM120 carry-window MMA undercount structurally (verifying `k_window=5` counts `7` native MMA fragments per 32-element tile, matching `sm120_tc_jit.py:988-1004`).
   3. Wire `air_stratum_gemm.py` and `tile_monoid_ir.py` to consume `ScheduledTileProgram`:
@@ -33,13 +33,15 @@
 - [ ] **T4 (Independent `gpt-6.3-astra` Review #11 & `[X]` Sign-Offs):**
   - Fresh read-only independent `gpt-6.3-astra` review (`author != reviewer`) reproducing the Review #10 counterexamples, SM120 carry-window MMA count, multi-op coupling frontier, `ScheduledTileProgram` single-source accounting, and live M5 Ultra silicon results, promoting `T1`–`T3` and Checklist 13 `Z1`–`Z4` to `[X]`.
 
-- [\] **T6 (Independent Review #11, session `01a26c2d` on `03746077d`)** Unify mixed SM120 staging (B1), admit cancelling K runs (B2), preserve compact N supports (B3) and size row activation against register residency (B4).
+- [X] **T6 (Independent Review #11, session `01a26c2d` on `03746077d`)** Unify mixed SM120 staging (B1), admit cancelling K runs (B2), preserve compact N supports (B3) and size row activation against register residency (B4).
 
 - [X] **T7 (Review #12)** Skip ZERO staging and CUDA pipelines (R12-1) and discover arbitrary cancelling K-block sets for joint codec assignment (R12-2).
 
-- [\] **T8 (Review #13)** Share SM120 product passes (R13-1) and staging across planning, scheduling and CUDA emission (R13-2).
+- [X] **T8 (Review #13)** Share SM120 product passes (R13-1) and staging across planning, scheduling and CUDA emission (R13-2).
 
-Independent Review #13 signed off T1 (telemetry, cancellation and coupling) and T7 (ZERO staging and cancelling sets) (Codex gpt-6.3-astra session 01a26c4b, fdc4b0d4b, 2026-12-12).
+Independent Review #14 signed off Z1, T2, T6, and T8 (Codex gpt-6.3-astra session 01a26c56, 93b5123aa, 2026-12-12, 16/16 SM120 MAC/SRAM 0% discrepancy across planner, schedule, certificate, and emitted CUDA; 7× carry-window; 512/512 warp-grid; 10/10 telemetry; 26/26 BufferRole; 60/60 alpha-renaming).
+
+Independent Review #13 signed off Z3, T1 (telemetry, cancellation and coupling) and T7 (ZERO staging and cancelling sets) (Codex gpt-6.3-astra session 01a26c4b, fdc4b0d4b, 2026-12-12).
 
 Independent Review #12 signed off T5 (Codex gpt-6.3-astra session 01a26c3e, b5a7ea29a, 2026-12-12, register accounting, native I4 lowering and row activation).
 

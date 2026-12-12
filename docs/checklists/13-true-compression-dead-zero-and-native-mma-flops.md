@@ -14,7 +14,7 @@
 
 ## Checklist Items (Committed `[ ]` A Priori)
 
-- [\] **Z1 (Honest Certificate Metrics: Primary `weight_bpe`, Native Peak MMA `flops%` & Dead-Neuron/Outlier Reference Anchors — `gpt-6.3-astra`):**
+- [X] **Z1 (Honest Certificate Metrics: Primary `weight_bpe`, Native Peak MMA `flops%` & Dead-Neuron/Outlier Reference Anchors — `gpt-6.3-astra`):**
   1. In `bin/mesh-pareto-certify.py` and `bin/mesh_pareto_stats.py`: promote true `weight_bpe` (actual compressed weight storage bits per logical weight element, never diluted by uncoded FP32 host inputs) to the primary compression axis; separately report `encoded_act_bpe`, `host_io_bpe`, `output_bpe`, and legacy `graph_bpe`.
   2. Replace `neg_pct_bf16_roof` as the primary utilization axis with **`neg_pct_native_mma_roof`** denominated against each node's actual peak native MMA engine from `etc/node-capabilities.json` (`node.peak_native_mma_tflops()`, e.g., `209.72 TOP/s` `INT8` on M5 Ultra, `24.58 TOP/s` ANE `INT8` on M4 Pro, `839.07 TF/s` `FP4` / `419.53 TOP/s` `INT8` on SM120), alongside `physical_mma_util` (actual executed MMA products vs native engine peak) and retaining legacy BF16-relative reporting only as a secondary diagnostic! Bump `DOMAIN_SPEC_VERSION` cleanly.
   3. Add deterministic non-Gaussian dead-neuron and outlier-weight/activation reference anchors (e.g., `50% dead K + 5% outliers`, `50% dead N rows + outliers`, `50% 1e-5 near-dead bulk + outliers`) to `generate_certified_domain` so dead-neuron and outlier compression are permanently measured and certified.
@@ -33,7 +33,7 @@
 
 ## Z1 and Z2 evidence
 
-Independent Review #11 signed off Z2 (Codex gpt-6.3-astra session 01a26c2d, 03746077d, 2026-12-12, structural zero elimination). Independent Review #13 signed off Z3 (Codex gpt-6.3-astra session 01a26c4b, fdc4b0d4b, 2026-12-12, unified bulk and outlier codecs). Z1 awaits independent review of the T8 accounting changes in Checklist 15.
+Independent Review #14 signed off Z1 (Codex gpt-6.3-astra session 01a26c56, 93b5123aa, 2026-12-12, 16/16 SM120 physical MAC/SRAM 0% discrepancy and 10/10 telemetry validation). Independent Review #11 signed off Z2 (Codex gpt-6.3-astra session 01a26c2d, 03746077d, 2026-12-12, structural zero elimination). Independent Review #13 signed off Z3 (Codex gpt-6.3-astra session 01a26c4b, fdc4b0d4b, 2026-12-12, unified bulk and outlier codecs). Z4 live 5-node TB5 fleet certification remains pending.
 
 Implementation `65f6ab0c8332daa165d8ebb32373840aa4e121b6`, 2026-12-12. The measurements below used an Apple M5 Max and nine Metal trials per program. Both native percentages divide mean logical throughput by the GPU INT8 peak of 131.072 TOP/s. Physical utilization counts scheduled products including packing, padding, windows and correction passes against the selected engine. These are schedule-derived counts. The host input was 32 bpe and the output was 16 bpe. Domain v12 records resident weight rate on the Pareto axis. The legacy graph rates were 19.200000 for BF16 and 14.568303 for HT.
 
