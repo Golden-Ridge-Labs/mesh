@@ -1,6 +1,7 @@
 """Closed domains shared by physical representations, micro-IR and target lowerings."""
 
 from enum import Enum, StrEnum
+from typing import NamedTuple
 
 
 class _Token(Enum):
@@ -168,9 +169,33 @@ class BufferDtype(StrEnum):
 
     @property
     def byte_width(self) -> int:
-        if self in (BufferDtype.F32, BufferDtype.I32, BufferDtype.U32, BufferDtype.U32_SCALAR):
-            return 4
-        return 2 if self in (BufferDtype.F16, BufferDtype.BF16, BufferDtype.U16) else 1
+        return BUFFER_ABI[self].width
+
+
+class BufferABI(NamedTuple):
+    width: int
+    llvm: str
+    cuda: str
+    air: str
+    air_cast: str | None = None
+
+    @property
+    def air_binding(self):
+        return self.air, self.air if self.air_cast else self.llvm, self.width, self.air_cast
+
+
+BUFFER_ABI = {
+    BufferDtype.U8: BufferABI(1, "i8", "uint8_t", "u8"),
+    BufferDtype.I8: BufferABI(1, "i8", "int8_t", "i8"),
+    BufferDtype.FP8: BufferABI(1, "i8", "uint8_t", "i8"),
+    BufferDtype.U16: BufferABI(2, "i16", "uint16_t", "half", "i16"),
+    BufferDtype.F16: BufferABI(2, "half", "uint16_t", "half"),
+    BufferDtype.BF16: BufferABI(2, "bfloat", "uint16_t", "bfloat", "i16"),
+    BufferDtype.F32: BufferABI(4, "float", "float", "float"),
+    BufferDtype.I32: BufferABI(4, "i32", "int32_t", "i32"),
+    BufferDtype.U32: BufferABI(4, "i32", "uint32_t", "i32"),
+    BufferDtype.U32_SCALAR: BufferABI(4, "i32", "uint32_t", "i32"),
+}
 
 
 class SparseValDtype(StrEnum):

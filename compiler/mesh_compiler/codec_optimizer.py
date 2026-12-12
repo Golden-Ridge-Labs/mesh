@@ -771,15 +771,6 @@ def _bilinear_components(values, expr, base, base_scale, streams=None, *, activa
     return base, coarse, residual
 
 
-def _complex_coordinates(t: torch.Tensor, channels: int) -> list[torch.Tensor]:
-    """Embed i as X^(channels/2) in the quotient by X^channels + 1."""
-    real = t.real if t.is_complex() else t
-    coords = [real] + [torch.zeros_like(real)] * (channels - 1)
-    if t.is_complex():
-        coords[channels // 2] = t.imag
-    return coords
-
-
 def pack_ozaki_iii_2d(
     wf: torch.Tensor, expr: ca.OzakiCrtCode, *, emit_streams: bool = True, overflow_flag=None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
@@ -800,12 +791,10 @@ def pack_ozaki_iii_2d(
     rows, k = wf.shape
     cp = expr.active_phase_channels
     if wf.is_complex():
-        if cp == 1:
-            if bool(torch.count_nonzero(wf.imag)):
-                raise ValueError("Nonreal weight reached scalar Ozaki packing without phase lowering")
-            coords = [wf.real]
-        else:
-            coords = _complex_coordinates(wf, cp)
+        from .phase_codec import coefficients
+        if cp == 1 and bool(torch.count_nonzero(wf.imag)):
+            raise ValueError("Nonreal weight reached scalar Ozaki packing without phase lowering")
+        coords = coefficients(wf, cp)
     else:
         coords = list(torch.nn.functional.pad(wf, (0, -k % cp)).reshape(rows, -1, cp).unbind(-1))
     layout = expr.layout(k * cp if wf.is_complex() else k)
@@ -1245,7 +1234,7 @@ def _pack_streams_recursive(wf: torch.Tensor, expr: CodecExpr, pfx: str, out: di
 
 def dequant_packed_codec_expr(weight: torch.Tensor, expr: CodecExpr, *, absorb_fwht64: bool = True, per_row_i8: bool = False, act_rms: torch.Tensor | None = None) -> tuple[torch.Tensor, int]:
     """Pack and reconstruct a 2D weight tensor through the exact recursive codec stream packer; returns (w_hat, packed_bytes)."""
-    wf = weight.detach().to(torch.float32).contiguous()
+    wf = weight.detach().contiguous()
     streams: dict[str, torch.Tensor] = {}
     w_hat = _pack_streams_recursive(wf, expr, "", streams, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8, act_rms=act_rms)
     packed_bytes = sum(int(t.numel() * t.element_size()) for t in streams.values())
@@ -1253,7 +1242,7 @@ def dequant_packed_codec_expr(weight: torch.Tensor, expr: CodecExpr, *, absorb_f
 
 
 def pack_codec_streams_for_micro_ir(weight: torch.Tensor, expr: CodecExpr, *, align_bytes: int = EDGE_BUFFER_ALIGN_BYTES, absorb_fwht64: bool = True, per_row_i8: bool = False, act_rms: torch.Tensor | None = None) -> tuple[torch.Tensor, tuple[tuple[str, int, int], ...]]:
-    wf = weight.detach().to(torch.float32).contiguous()
+    wf = weight.detach().contiguous()
     streams: dict[str, torch.Tensor] = {}
     _pack_streams_recursive(wf, expr, "", streams, absorb_fwht64=absorb_fwht64, per_row_i8=per_row_i8, act_rms=act_rms)
     if (k_strata := ca.resolve_k_axis_block_split_strata(expr, int(wf.shape[-1]))) is not None:

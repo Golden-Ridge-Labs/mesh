@@ -9,6 +9,7 @@ import torch
 
 from .codec_optimizer import _resolve_sd_key
 from .graph_lowering_dp import SolvedTileGraph
+from .phase_codec import PhaseReadout
 from .solved_graph_executor import allow_frontend
 
 
@@ -47,43 +48,52 @@ class PhaseExecution:
         self.dense = plan.phase_port
         self.scalar = plan.scalar_specialization.phase_port
         with allow_frontend("phase_parameter_storage"):
-            self.keys = {_resolve_sd_key(w, params, None) for w in plan.weight_edges if self.values[w].phase_dtype}
-            self.fixed_dense = any(_has_imaginary(params[k]) for k in self.keys)
+            self.keys = {_resolve_sd_key(w, params, None): w for w in plan.weight_edges if self.values[w].phase_domain}
+            self.fixed_dense = self.scalar == self.dense or any(_has_imaginary(params[k]) for k in self.keys)
             port = self.dense if self.fixed_dense else self.scalar
             self.channels = port.channels
-            self.params = {k: port.encode(v.detach()).clone() if k in self.keys else v for k,v in params.items()}
+            self.params = params
+            self.scales = {}
 
     def physical(self, channels: int) -> tuple[SolvedTileGraph, dict[str, torch.Tensor]]:
         graph = self.plan.scalar_specialization if channels == self.scalar.channels else replace(self.plan, scalar_specialization=None)
         assert graph is not None
         with allow_frontend("phase_weight_coordinates"):
-            params = self.params if channels == self.channels else {k: (graph.phase_port.encode(v) if k in self.keys else v) for k, v in self.params.items()}
+            params = dict(self.params)
+            port = graph.phase_port
+            scales = self.scales[port] = {}
+            for key, name in self.keys.items():
+                t = params[key].detach()
+                if name in port.sources:
+                    params[key], scales[name] = port.digits_for(name, t)
+                else:
+                    params[key] = port.weight(t)
         return graph, params
 
-    def prepare(self, inputs: tuple[torch.Tensor, ...]) -> tuple[Any, tuple[torch.Tensor, ...], int]:
+    def prepare(self, inputs: tuple[torch.Tensor, ...]) -> tuple[Any, tuple[torch.Tensor, ...], PhaseReadout]:
         with allow_frontend("phase_input_storage"):
             ports = [(self.values[name], t) for name, t in zip(self.plan.input_edges, inputs, strict=True)]
             for v, t in ports:
                 if tuple(t.shape) != v.shape:
                     raise ValueError(f"Expected logical shape {v.shape} for {v.name}, got {tuple(t.shape)}")
-            dynamic = not self.fixed_dense and any(_has_imaginary(t) for v, t in ports if v.phase_dtype)
+            dynamic = not self.fixed_dense and any(_has_imaginary(t) for v, t in ports if v.phase_domain)
             port = self.dense if dynamic or self.fixed_dense else self.scalar
             channels = port.channels
-            encoded = tuple(port.encode(t) if v.phase_dtype else t for v, t in ports)
         if dynamic and self.alternate is None:
             graph, params = self.physical(channels)
             self.alternate = self.make_executor(graph, params)
-        return self.alternate if dynamic else None, encoded, channels
+        with allow_frontend("phase_input_storage"):
+            encoded, readout = port.bind(ports, self.scales[port])
+        return self.alternate if dynamic else None, encoded, readout
 
-    def decode(self, result: Any, channels: int) -> Any:
+    def decode(self, result: Any, readout: PhaseReadout) -> Any:
         outputs = result if isinstance(result, tuple) else (result,)
         decoded = []
         with allow_frontend("phase_output_storage"):
             for name, t in zip(self.plan.output_edges, outputs, strict=True):
                 value = self.values[name]
-                if value.phase_dtype:
-                    port = self.scalar if channels == self.scalar.channels else self.dense
-                    t = port.decode(t, value)
+                if value.phase_domain:
+                    t = readout.decode(t, value)
                 decoded.append(t)
         return tuple(decoded) if isinstance(result, tuple) else decoded[0]
 

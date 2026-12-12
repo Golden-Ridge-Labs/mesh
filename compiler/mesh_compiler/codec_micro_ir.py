@@ -9,7 +9,7 @@ All ``CodecExpr`` constructors lower recursively into ONE pure-functional SSA
 
 from __future__ import annotations
 
-from .codec_types import BufferDtype, CombineKind, MicroOpKind, SparseValDtype, MicroAtom, Direction, ExecCodomain, ExecutionMode, GlobalScaleMode, Packing, ScaleEncoding, StratumKind, StreamRole
+from .codec_types import BUFFER_ABI, BufferDtype, CombineKind, MicroOpKind, SparseValDtype, MicroAtom, Direction, ExecCodomain, ExecutionMode, GlobalScaleMode, Packing, ScaleEncoding, StratumKind, StreamRole
 
 import math
 import struct
@@ -34,7 +34,6 @@ from .codec_algebra import (
 _MASK64 = (1 << 64) - 1
 _RAD_BASE_MASK64 = int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64
 _BITS_TO_PACKING: dict[int, Packing] = {1: Packing.PACKED_B1, 2: Packing.PACKED_B2, 3: Packing.PACKED_B3, 4: Packing.NIBBLE, 6: Packing.PACKED6_3W8L}
-_C_DTYPE: dict[str, str] = {"u8": "uint8_t", "i8": "int8_t", "u16": "uint16_t", "u32": "uint32_t", "f16": "uint16_t", "bf16": "uint16_t", "f32": "float"}
 
 # 1. Immutable Typed Micro-IR AST
 _RANS_M = 32
@@ -182,6 +181,11 @@ class CodecPageLayout:
     effective_bpe: float
     stream_specs: tuple[tuple[str, str, int, int, int], ...]  # (name, dtype, blk_bytes, page_byte_off, align_bytes)
     scale_offset: int = 0
+
+    def extent(self, lanes):
+        pages, tail = divmod((lanes+63)//64, self.blocks_per_page)
+        end = max(off + tail*stride for _,_,stride,off,_ in self.stream_specs) if tail else 0
+        return pages*self.page_bytes + end
 
     def stream_map(self) -> dict[str, tuple[str, int, int, int]]:
         return {nm: (dt, bb, off, al) for nm, dt, bb, off, al in self.stream_specs}
@@ -829,8 +833,24 @@ def codec_page_layout(expr_or_micro: CodecExpr | CodecMicroProgram, page_bytes: 
     return CodecPageLayout(bpp, raw_blk_bytes, int(page_bytes), eff_bpe, tuple(out_specs), scale_offset)
 
 
+@dataclass(frozen=True)
+class CodecPage:
+    encoder: CodecMicroProgram
+    decoder: CodecMicroProgram
+    layout: CodecPageLayout
+
+    @classmethod
+    @lru_cache(maxsize=256)
+    def bind(cls, expr, *, skip_fwht, page_bytes=4096):
+        enc, dec = (lower_codec_expr(expr, direction=d, skip_fwht=skip_fwht, wire_page_mode=True)
+                    for d in (Direction.ENCODE, Direction.DECODE))
+        return cls(enc, dec, codec_page_layout(enc, page_bytes))
+
+    def program(self, direction):
+        return self.encoder if direction == Direction.ENCODE else self.decoder
+
+
 # 3. Backend Visitor A: Apple AIR64 LLVM SSA (f32 + i8 unified, encode + decode + coherent)
-_SPEC_LLVM_TY: dict[str, str] = {"u8": "i8", "i8": "i8", "u16": "i16", "bf16": "bfloat", "f16": "half", "u32": "i32", "i32": "i32", "f32": "float"}
 
 
 def _air_f32_hex(val: float) -> str:
@@ -1041,7 +1061,7 @@ class AirSsaBackend:
 
     def begin(self, prog: CodecMicroProgram, p: str, out: list[str]) -> dict[str, tuple[str, str]]:
         if self.codomain == ExecCodomain.I8 and prog.direction != Direction.DECODE: raise ValueError("emit_codec_air_ssa_i8 requires direction='decode'")
-        self._spec_ty = {sp.name: _SPEC_LLVM_TY.get(sp.dtype, "i8") for sp in (*prog.inputs, *prog.outputs)}
+        self._spec_ty = {sp.name: BUFFER_ABI[sp.dtype].llvm for sp in (*prog.inputs, *prog.outputs)}
         lv = self.lane_var
         out.extend([
             f"  ; CodecMicroProgram ({prog.direction}, codomain={self.codomain}, bpe={prog.effective_bpe:.3f}, kernel={prog.metal4_kernel or 'generic'})",
@@ -2885,7 +2905,7 @@ class CudaBackend:
 
     @staticmethod
     def _param(s: BufferSpec) -> str:
-        return f"uint32_t {s.name}" if s.is_scalar else f"{'const ' if s.read_only else ''}{_C_DTYPE[s.dtype]}* __restrict__ {s.name}"
+        return f"uint32_t {s.name}" if s.is_scalar else f"{'const ' if s.read_only else ''}{BUFFER_ABI[s.dtype].cuda}* __restrict__ {s.name}"
 
     @staticmethod
     def _shfl(v: str, m: int) -> str:
@@ -3660,6 +3680,34 @@ class CudaBackend:
 
 
 # 5. Public Emitters
+def _emit_codec_page_stream_ptrs(stream_specs: tuple[tuple[str, str, int, int, int], ...], page_i8: str, b_var: str, pfx: str) -> tuple[str, dict[str, str], dict[str, str]]:
+    p, ptrs, bmap, bty = f"%{pfx}", [f"  %{pfx}_b64 = zext i32 {b_var} to i64"], {}, {}
+    for nm, _dt, bb, off, _al in stream_specs:
+        ptrs.append(f"  {p}_mo_{nm} = mul nuw i64 {p}_b64, {bb}\n  {p}_bo_{nm} = add nuw i64 {p}_mo_{nm}, {off}\n  {p}_sp_{nm} = getelementptr inbounds i8, i8 addrspace(1)* {page_i8}, i64 {p}_bo_{nm}")
+        bmap[nm], bty[nm] = f"{p}_sp_{nm}", "i8"
+    return "\n".join(ptrs) + "\n", bmap, bty
+
+
+def emit_codec_page_air(page: CodecPage, direction: Direction, page_i8: str, b_var: str, pfx: str, *,
+                        in_pair=None, lane_var="%lane", coherent: bool) -> str:
+    lay, prog = page.layout, page.program(direction)
+    ptr_ir, bmap, bty = _emit_codec_page_stream_ptrs(lay.stream_specs, page_i8, b_var, pfx)
+    return ptr_ir + emit_codec_air_ssa(prog, pfx, coherent=coherent, lane_var=lane_var, in_pair=in_pair or ("", ""), buf_map=bmap, buf_types=bty)
+
+
+
+def emit_codec_block_air(page, direction, base, block, prefix, *, in_pair=None):
+    lay = page.layout
+    p = "%" + prefix
+    address = f"""  {p}_page = udiv i32 {block}, {lay.blocks_per_page}
+  {p}_slot = urem i32 {block}, {lay.blocks_per_page}
+  {p}_page64 = zext i32 {p}_page to i64
+  {p}_offset = mul nuw i64 {p}_page64, {lay.page_bytes}
+  {p}_base = getelementptr inbounds i8, i8 addrspace(1)* {base}, i64 {p}_offset
+"""
+    return address + emit_codec_page_air(page, direction, p+"_base", p+"_slot", prefix, coherent=False, in_pair=in_pair)
+
+
 def emit_codec_air_ssa(
     prog: CodecMicroProgram,
     prefix: str = "c",
@@ -4498,11 +4546,10 @@ def emit_codec_cuda(prog: CodecMicroProgram, fn_name: str, *, row_var: str | Non
     return CodecMicroEmitter(CudaBackend(ExecCodomain.F32, row_var=row_var)).emit(prog, fn_name)
 
 
-def _emit_codec_page_cuda(expr: CodecExpr, fn_name: str, *, direction: Direction, page_bytes: int = 4096, skip_fwht: bool = True) -> str:
+def emit_page_cuda(page: CodecPage, fn_name: str, direction: Direction) -> str:
     is_enc = direction == Direction.ENCODE
-    enc_prog = lower_codec_expr(expr, direction=Direction.ENCODE, skip_fwht=skip_fwht, wire_page_mode=True)
-    prog = enc_prog if is_enc else lower_codec_expr(expr, direction=Direction.DECODE, skip_fwht=skip_fwht, wire_page_mode=True)
-    smap, inner_fn = codec_page_layout(enc_prog, page_bytes=page_bytes).stream_map(), f"{fn_name}_core"
+    prog = page.program(direction)
+    smap, inner_fn = page.layout.stream_map(), f"{fn_name}_core"
     core_src = CodecMicroEmitter(CudaBackend(ExecCodomain.F32)).emit(prog, inner_fn)
     ptr_lines: list[str] = []
     extra_params: list[str] = []
@@ -4513,11 +4560,11 @@ def _emit_codec_page_cuda(expr: CodecExpr, fn_name: str, *, direction: Direction
             if sp.is_scalar:
                 call_args.append("0u")
             else:
-                cty = _C_DTYPE[sp.dtype]
+                cty = BUFFER_ABI[sp.dtype].cuda
                 extra_params.append(f"const {cty}* __restrict__ p_{sp.name}")
                 call_args.append(f"p_{sp.name}")
         for sp in prog.outputs:
-            dt, bb, off, _ = smap[sp.name]; cty = _C_DTYPE[dt]
+            dt, bb, off, _ = smap[sp.name]; cty = BUFFER_ABI[dt].cuda
             ptr_lines.append(f"    {cty}* p_{sp.name} = reinterpret_cast<{cty}*>(page_base + {off}u + blk_idx * {bb}u);")
             call_args.append(f"p_{sp.name}")
     else:
@@ -4525,11 +4572,11 @@ def _emit_codec_page_cuda(expr: CodecExpr, fn_name: str, *, direction: Direction
             if sp.is_scalar:
                 call_args.append("0u")
             elif sp.name in smap:
-                dt, bb, off, _ = smap[sp.name]; cty = _C_DTYPE[dt]
+                dt, bb, off, _ = smap[sp.name]; cty = BUFFER_ABI[dt].cuda
                 ptr_lines.append(f"    const {cty}* p_{sp.name} = reinterpret_cast<const {cty}*>(page_base + {off}u + blk_idx * {bb}u);")
                 call_args.append(f"p_{sp.name}")
             else:
-                cty = _C_DTYPE[sp.dtype]
+                cty = BUFFER_ABI[sp.dtype].cuda
                 extra_params.append(f"const {cty}* __restrict__ p_{sp.name}")
                 call_args.append(f"p_{sp.name}")
     base_sig = "float in_a, float in_b, uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane" if is_enc else "const uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane, float& out_a, float& out_b"
@@ -4539,11 +4586,11 @@ def _emit_codec_page_cuda(expr: CodecExpr, fn_name: str, *, direction: Direction
 
 
 def emit_codec_page_pack_cuda(expr: CodecExpr, fn_name: str, *, page_bytes: int = 4096, skip_fwht: bool = True) -> str:
-    return _emit_codec_page_cuda(expr, fn_name, direction=Direction.ENCODE, page_bytes=page_bytes, skip_fwht=skip_fwht)
+    return emit_page_cuda(CodecPage.bind(expr, skip_fwht=skip_fwht, page_bytes=page_bytes), fn_name, Direction.ENCODE)
 
 
 def emit_codec_page_unpack_cuda(expr: CodecExpr, fn_name: str, *, page_bytes: int = 4096, skip_fwht: bool = True) -> str:
-    return _emit_codec_page_cuda(expr, fn_name, direction=Direction.DECODE, page_bytes=page_bytes, skip_fwht=skip_fwht)
+    return emit_page_cuda(CodecPage.bind(expr, skip_fwht=skip_fwht, page_bytes=page_bytes), fn_name, Direction.DECODE)
 
 
 def pack_waterfilling_breakpoint_table(table: Any) -> bytes:

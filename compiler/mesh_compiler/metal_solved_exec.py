@@ -887,7 +887,7 @@ def _dispatch_indices_by_op(dispatches: Sequence[_MetalKernelDispatch]) -> dict[
 @dataclass
 class MetalPendingStep:
     step_gen: int; g_slot: int; cmd: MetalPendingCommandBuffer; extra_cmds: tuple[MetalPendingCommandBuffer, ...] = ()
-    phase_channels: int = 0
+    phase_readout: Any = None
     phase_owner: Any = None
     phase_inputs: tuple[torch.Tensor, ...] = ()
 
@@ -2624,9 +2624,9 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
     def submit_step(self, *inputs: torch.Tensor) -> MetalPendingStep:
         if self._phase is None:
             return self._submit_impl(inputs)
-        alternate, args, channels = self._phase.prepare(inputs)
+        alternate, args, readout = self._phase.prepare(inputs)
         pending = (alternate or self)._submit_impl(args)
-        pending.phase_channels, pending.phase_owner, pending.phase_inputs = channels, alternate, args
+        pending.phase_readout, pending.phase_owner, pending.phase_inputs = readout, alternate, args
         return pending
 
     @cached_property
@@ -2784,7 +2784,7 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
             ec.wait()
         if pending in owner._inflight: owner._inflight.remove(pending)
         out = owner._gen_output_rets[pending.g_slot]
-        return self._phase.decode(out, pending.phase_channels) if pending.phase_channels else out
+        return self._phase.decode(out, pending.phase_readout) if pending.phase_readout else out
     def wait_all(self) -> None:
         if self._phase is not None and self._phase.alternate is not None:
             self._phase.alternate.wait_all()
@@ -2854,8 +2854,8 @@ class CompiledMetalSolvedGraph(BaseSolvedGraphExecutor):
     def run(self, *inputs: torch.Tensor) -> Any:
         if self._phase is None:
             return self._run_impl(inputs)
-        alternate, args, channels = self._phase.prepare(inputs)
-        return self._phase.decode((alternate or self)._run_impl(args), channels)
+        alternate, args, readout = self._phase.prepare(inputs)
+        return self._phase.decode((alternate or self)._run_impl(args), readout)
     def __call__(self, *inputs: torch.Tensor) -> Any: return self.run(*inputs)
     def run_steps(self, step_inputs: Sequence[torch.Tensor | Sequence[torch.Tensor]], *, max_in_flight: int | None = None) -> Any:
         depth, queue, out = max(1, min(int(max_in_flight) if max_in_flight is not None else (self._gen_slots - 1), self._gen_slots - 1)), list[MetalPendingStep](), None

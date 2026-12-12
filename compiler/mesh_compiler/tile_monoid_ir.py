@@ -35,6 +35,7 @@ from .basis_gauge_types import (
     parse_monoid_kind, parse_scan_direction, parse_tile_monoid_metadata,
 )
 from .contract_ir import (
+    ATOM_STORAGE, CODOMAIN_TO_ATOM,
     MixedTensorDomain, StratumSpec, StreamingSoftmaxContract, TensorAtom,
     TensorContract, row_major_strides, validate_library_compute_atom,
 )
@@ -496,6 +497,19 @@ class DualViewPayloadMorphism:
     rope_sign = property(lambda self: -1.0 if self.rope_inverse else 1.0)
 
 @dataclass(frozen=True)
+class PageMap:
+    op: PointwiseOp
+    inputs: tuple[tuple[str, TensorAtom, CodecPage | None], ...]
+    output: CodecPage | None
+    atom: TensorAtom
+    lanes: int
+
+    @property
+    def blocks(self):
+        return (self.lanes+63)//64
+
+
+@dataclass(frozen=True)
 class TileMonoidProgram:
     name: str; kind: str; batch: int; m: int; n: int; k: int
     inputs: tuple[TensorType, ...]; fold: MonoidFoldNode; epilogue: EpilogueNode
@@ -517,6 +531,20 @@ class TileMonoidProgram:
     cta_traversal: CtaTraversalSpec | None = None
     epilogue_op_kinds: tuple[PointwiseKind, ...] = ()
     rhs_is_parameter: bool = False
+    input_pages: tuple[CodecPage | None, ...] = ()
+    output_page: CodecPage | None = None
+
+    @property
+    def page_map(self) -> PageMap | None:
+        if not isinstance(self.op, (PointwiseOp, FrameCastOp)):
+            return None
+        if not (self.input_pages or self.output_page or isinstance(self.op, PointwiseOp) and self.op.phase):
+            return None
+        op = self.op if isinstance(self.op, PointwiseOp) else PointwiseOp()
+        args = tuple((name, self.inputs[i].primary_atom, self.input_pages[i] if self.input_pages else None)
+                     for i,name in enumerate(op.input_vars))
+        return PageMap(op, args, self.output_page, self.epilogue.out_type.primary_atom, self.batch*self.m*self.n)
+
     monoid = property(lambda self: self.fold.monoid)
     outputs = property(lambda self: (self.epilogue.out_type,) if self.epilogue.out_type is not None else ())
     contracts = property(lambda self: tuple(n for n in self.fold.body if isinstance(n, ContractNode)))
@@ -531,23 +559,15 @@ class TileMonoidProgram:
 
 # 3. Direct Lifters into TileMonoidProgram
 
-_ATOM_BYTES = {TensorAtom.BF16: 2, TensorAtom.FP8_E4M3: 1, TensorAtom.INT8_SYM: 1, TensorAtom.INT4_SYM: 1, TensorAtom.NVFP4_E2M1: 1, TensorAtom.FP32: 4}
-_ATOM_BPE = {TensorAtom.BF16: 2.0, TensorAtom.FP8_E4M3: 1.0, TensorAtom.INT8_SYM: 1.0, TensorAtom.INT4_SYM: 0.5, TensorAtom.NVFP4_E2M1: 0.5, TensorAtom.FP32: 4.0}
-_CODOMAIN_TO_ATOM = {
-    ExecCodomain.BF16: TensorAtom.BF16, ExecCodomain.F32: TensorAtom.FP32, ExecCodomain.F16: TensorAtom.FP16,
-    ExecCodomain.FP8: TensorAtom.FP8_E4M3, ExecCodomain.I8: TensorAtom.INT8_SYM,
-    ExecCodomain.I6: TensorAtom.INT8_SYM, ExecCodomain.I4: TensorAtom.INT4_SYM,
-    ExecCodomain.FP4: TensorAtom.NVFP4_E2M1, ExecCodomain.ZERO: TensorAtom.ZERO,
-}
 _INTERNAL_LIFT_ATTR_KEYS = frozenset({"contract", "tile_program", "streaming_softmax", "streaming_softmax_splitkv", "indirect_domain", "dual_view_kv", "dual_view_morphism", "collective_spec", "weight_codec", "kv_codec", "codec_expr", "selected_plan", "solver_plan", "pareto_frontier", "ops", "epilogue_ops", "epilogue_op_kinds"})
 
 def _row_major_layout(shape: tuple[int, ...], atom: TensorAtom) -> LayoutMorphism:
     strides, acc = [1] * len(shape), 1
     for i in range(len(shape) - 1, -1, -1): strides[i] = acc; acc *= max(1, int(shape[i]))
-    return LayoutMorphism(shape, tuple(strides), _ATOM_BYTES.get(atom, 2))
+    return LayoutMorphism(shape, tuple(strides), ATOM_STORAGE[atom].buffer.byte_width)
 
 def _domain_avg_bpe(dom: MixedTensorDomain) -> float:
-    return 2.0 if not dom.strata else sum(max(1, int(s.col_extent)) * _ATOM_BPE.get(s.atom, 2.0) for s in dom.strata) / max(1, sum(max(1, int(s.col_extent)) for s in dom.strata))
+    return 0.0 if not dom.strata else sum(max(1, int(s.col_extent)) * (ATOM_STORAGE[s.atom].bits / 8) for s in dom.strata) / max(1, sum(max(1, int(s.col_extent)) for s in dom.strata))
 
 def _stratum_pair_hw_operand(a: TensorAtom, b: TensorAtom) -> HwOperand:
     if a == TensorAtom.NVFP4_E2M1 and b == TensorAtom.NVFP4_E2M1: return HwOperand.FP4
@@ -593,9 +613,9 @@ def lift_streaming_softmax_to_tile_ir(sc: StreamingSoftmaxContract, *, fp_contra
     qd = sc.q_domain or MixedTensorDomain.uniform(Dk, TensorAtom.BF16)
     kd = sc.k_domain or sc.q_domain or MixedTensorDomain.uniform(Dk, TensorAtom.BF16)
     vd = sc.v_domain or MixedTensorDomain.uniform(Dv, TensorAtom.BF16)
-    tQ = TensorType("Q", (B, Q, Dk), qd, LayoutMorphism((B, Q, Dk), (int(sc.batch_strides_q[-1]) if sc.batch_strides_q else Q * Dk, int(sc.stride_q_m), int(sc.stride_q_d)), _ATOM_BYTES.get(qd.primary_atom, 2)))
-    tK = TensorType("K", (B, KV, Dk), kd, LayoutMorphism((B, KV, Dk), (int(sc.batch_strides_k[-1]) if sc.batch_strides_k else KV * Dk, int(sc.stride_k_l), int(sc.stride_k_d)), _ATOM_BYTES.get(kd.primary_atom, 2)))
-    tV = TensorType("V", (B, KV, Dv), vd, LayoutMorphism((B, KV, Dv), (int(sc.batch_strides_v[-1]) if sc.batch_strides_v else KV * Dv, int(sc.stride_v_l), int(sc.stride_v_d)), _ATOM_BYTES.get(vd.primary_atom, 2)))
+    tQ = TensorType("Q", (B, Q, Dk), qd, LayoutMorphism((B, Q, Dk), (int(sc.batch_strides_q[-1]) if sc.batch_strides_q else Q * Dk, int(sc.stride_q_m), int(sc.stride_q_d)), ATOM_STORAGE[qd.primary_atom].buffer.byte_width))
+    tK = TensorType("K", (B, KV, Dk), kd, LayoutMorphism((B, KV, Dk), (int(sc.batch_strides_k[-1]) if sc.batch_strides_k else KV * Dk, int(sc.stride_k_l), int(sc.stride_k_d)), ATOM_STORAGE[kd.primary_atom].buffer.byte_width))
+    tV = TensorType("V", (B, KV, Dv), vd, LayoutMorphism((B, KV, Dv), (int(sc.batch_strides_v[-1]) if sc.batch_strides_v else KV * Dv, int(sc.stride_v_l), int(sc.stride_v_d)), ATOM_STORAGE[vd.primary_atom].buffer.byte_width))
     p_atom = vd.primary_atom if (vd.is_uniform and vd.primary_atom in (TensorAtom.FP8_E4M3, TensorAtom.INT8_SYM, TensorAtom.NVFP4_E2M1, TensorAtom.INT4_SYM)) else TensorAtom.BF16
     tP = _uniform_tensor("P", (B, Q, KV), p_atom)
     tO = TensorType("O", (B, Q, Dv), MixedTensorDomain.uniform(Dv, TensorAtom.BF16), LayoutMorphism((B, Q, Dv), (int(sc.batch_strides_o[-1]) if sc.batch_strides_o else Q * Dv, int(sc.stride_o_m), int(sc.stride_o_d)), 2))
@@ -627,7 +647,7 @@ def lift_contract_to_tile_ir(
     bs_o = tuple(int(s) for s in ec.batch_strides_o) if ec.batch_strides_o else (M * N,)
     def _mk_t(nm: str, d0: int, d1: int, dom: MixedTensorDomain, bs: tuple[int, ...], s0: int, s1: int) -> TensorType:
         sh, st = ((*b_dims, d0, d1), (*bs, int(s0), int(s1))) if len(bs) == len(b_dims) else ((B, d0, d1), (int(bs[-1]), int(s0), int(s1)))
-        return TensorType(nm, sh, dom, LayoutMorphism(sh, st, _ATOM_BYTES.get(dom.primary_atom, 2)))
+        return TensorType(nm, sh, dom, LayoutMorphism(sh, st, ATOM_STORAGE[dom.primary_atom].buffer.byte_width))
     tA = _mk_t("A", M, K, ad, bs_a, ec.stride_a_m, ec.stride_a_k)
     tB = _mk_t("B", N, K, bd, bs_b, ec.stride_b_n, ec.stride_b_k)
     tO = _mk_t("O", M, N, od, bs_o, ec.stride_o_m, ec.stride_o_n)
@@ -786,7 +806,7 @@ def lift_repr_convert_to_tile_ir(rows: int, cols: int, *, src_basis: str = "iden
     R, C = max(1, int(rows)), max(1, int(cols))
     sb, db, sg, dg = (s.strip().lower() for s in (src_basis, dst_basis, src_gauge, dst_gauge))
     sc, dc = src_codomain, dst_codomain
-    sa, da = _CODOMAIN_TO_ATOM[sc], _CODOMAIN_TO_ATOM[dc]
+    sa, da = CODOMAIN_TO_ATOM[sc], CODOMAIN_TO_ATOM[dc]
     meta = (("src_basis", sb), ("dst_basis", db), ("src_codomain", sc), ("dst_codomain", dc), ("src_gauge", sg), ("dst_gauge", dg), ("needs_fwht", (sb != db) and ("fwht" in sb or "fwht" in db)), ("needs_gauge", sg != dg), ("needs_quant", sa != da))
     fold = MonoidFoldNode("repr_convert_fold", "tile_blk", 1, 1, _overwrite_monoid(R, C), (MapCoordNode("repr_convert_map", "X", ("row_idx", "col_idx"), "repr_convert", meta, AffineGuard.bounds(C)),))
     return TileMonoidProgram(name or f"repr_convert_{sb}_{sc}_to_{db}_{dc}_r{R}_c{C}", "repr_convert", 1, R, C, 1, (_uniform_tensor("X", (1, R, C), sa, sb),), fold, EpilogueNode("repr_convert_ep", ("out",), "repr_convert_epilogue", (("dst_basis", db), ("dst_codomain", dc), ("dst_gauge", dg)), _uniform_tensor("Y", (1, R, C), da, db)), FrameCastOp(src_basis=sb, dst_basis=db, src_codomain=sc, dst_codomain=dc, src_gauge=sg, dst_gauge=dg), metadata=meta)
@@ -1095,7 +1115,7 @@ def pass_elaborate_uniformity_and_lifetimes(prog: TileMonoidProgram, node: NodeA
 
 from .codec_algebra import CodecExpr, INT8_SCALE_LAYOUTS, RadixSpec as MixedRadixSpec
 from .codec_micro_ir import (
-    CodecTransducerSpec, TransducerProduct, TransducerStratum, describe_transducer_footprint,
+    CodecPage, CodecTransducerSpec, TransducerProduct, TransducerStratum, describe_transducer_footprint,
     lift_domain_to_codec_expr, lower_codec_to_transducer, sm120_stratum_mma,
 )
 
@@ -1260,7 +1280,7 @@ def _program_elem_op_counts(prog: TileMonoidProgram, node: NodeArch) -> tuple[fl
     """Count exact ``(alu_ops, sfu_ops)`` per element structurally from ``prog.op`` / monoid / epilogue."""
     alu_c, sfu_c = 0.0, 0.0
     if isinstance(prog.op, PointwiseOp):
-        a, s = scalar_expr_op_counts(prog.op.expr)
+        a, s = prog.op.phase.op_counts() if prog.op.phase else scalar_expr_op_counts(prog.op.expr)
         alu_c += a; sfu_c += s
     elif isinstance(prog.op, FrameCastOp):
         alu_c += 4.0 if prog.op.is_rope else 1.0
@@ -1361,7 +1381,7 @@ def _evaluate_candidate_plan(
     is_mma_exec = exec_mode in (ExecutionMode.MMA, ExecutionMode.OZAKI_CRT, ExecutionMode.PER_STRATUM_NAX)
     ref: MmaUnitSpec | None = None
     if is_mma_exec and has_c and not is_offload:
-        chw_ref = _CODOMAIN_TO_HW_OPERAND.get(exec_cd, HwOperand.BF16)
+        chw_ref = _CODOMAIN_TO_HW_OPERAND[exec_cd]
         ref = cu.mma_for(chw_ref) or next((s.mma_spec for s in sops if s.mma_spec is not None), None) or cu.mma_for(HwOperand.BF16)
         if ref is None or bm < ref.tile_m or bn < ref.tile_n: return None
         if cu.explicit_smem_staging and (not is_2c) and (bk < ref.tile_k or (bk % ref.tile_k) != 0): return None
@@ -1609,7 +1629,7 @@ def _evaluate_candidate_plan(
                 tm_c, tn_c = math.ceil(prog.m / (bm * rp)), math.ceil(prog.n / (bn * cp_col))
                 m_eff, n_eff = tm_c * bm * rp, tn_c * bn * cp_col
             bb_eff = fp_contract.weight_bpe_bytes
-            chw = _CODOMAIN_TO_HW_OPERAND.get(exec_cd, HwOperand.BF16)
+            chw = _CODOMAIN_TO_HW_OPERAND[exec_cd]
             if not node.supports_mma(chw):
                 return None
             ms_q = cu.mma_for(chw)
@@ -1766,7 +1786,7 @@ def stream_gpu_floor_us(prog: TileMonoidProgram, node: NodeArch) -> float:
 def _isa_contract_codomains(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: ExecCodomain | None) -> tuple[ExecCodomain, ...]:
     if tspec is None:
         return ()
-    hw_legal = tuple(cd for cd in tspec.legal_codomains if node.supports_mma(_CODOMAIN_TO_HW_OPERAND.get(cd, HwOperand.BF16)))
+    hw_legal = tuple(cd for cd in tspec.legal_codomains if cd in _CODOMAIN_TO_HW_OPERAND and node.supports_mma(_CODOMAIN_TO_HW_OPERAND[cd]))
     if exec_codomain is not None:
         req = exec_codomain
         return (req,) if req in hw_legal else ()

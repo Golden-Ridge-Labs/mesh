@@ -19,7 +19,7 @@ from .operation_types import MonoidKind, PointwiseKind
 
 from .operation_types import GuardKind, IndexMapKind, ScanDirection
 
-from .codec_types import ScaleGranularity, Direction, StreamRole
+from .codec_types import BUFFER_ABI, ScaleGranularity, Direction, StreamRole
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -50,8 +50,8 @@ from .algebra import (
 from .codec_algebra import OzakiLayout
 from .basis_gauge_types import IndirectMode, type_check_program
 from .codec_algebra import CodecExpr
-from .codec_micro_ir import BufferSpec, CodecMicroProgram, emit_codec_air_ssa, lower_codec_expr
-from .contract_ir import EpilogueSpec, TensorAtom
+from .codec_micro_ir import BufferSpec, CodecMicroProgram, emit_codec_air_ssa, emit_codec_block_air, lower_codec_expr
+from .contract_ir import ATOM_STORAGE, EpilogueSpec, TensorAtom
 from .hardware_model import NodeArch
 from .tile_monoid_ir import (
     AffineGuard,
@@ -149,25 +149,12 @@ def _sanitize_ident(name: str) -> str:
 
 def _atom_llvm_ty(atom: TensorAtom) -> tuple[str, str, int]:
     """Return ``(llvm_ty, air_dyn_ty, align_bytes)`` for a ``TensorAtom``."""
-    if atom == TensorAtom.FP32:
-        return "float", "float", 4
-    if atom in (TensorAtom.ZERO, TensorAtom.STREAM_LUT_I8, TensorAtom.INT8_SYM, TensorAtom.INT4_SYM, TensorAtom.FP8_E4M3, TensorAtom.NVFP4_E2M1):
-        return "i8", "i8", 1
-    return "bfloat", "bfloat", 2
-
-
-_CODEC_BUF_TABLE: dict[str, tuple[str, str, int, str | None]] = {
-    "u8": ("u8", "i8", 1, None), "i8": ("i8", "i8", 1, None), "f16": ("half", "half", 2, None),
-    "f32": ("float", "float", 4, None), "u32": ("i32", "i32", 4, None), "i32": ("i32", "i32", 4, None),
-    "u32_scalar": ("i32", "i32", 4, None), "u16": ("half", "half", 2, "i16"), "i16": ("half", "half", 2, "i16"),
-    "bf16": ("bfloat", "bfloat", 2, "i16"),
-}
+    abi = BUFFER_ABI[ATOM_STORAGE[atom].buffer]
+    return abi.llvm, abi.air, abi.width
 
 
 def _air_codec_buf_info(spec: BufferSpec) -> tuple[str, str, int, str | None]:
-    if spec.dtype not in _CODEC_BUF_TABLE:
-        raise ValueError(f"Unsupported CodecMicroIR BufferSpec dtype for AIR: {spec.dtype!r}")
-    return _CODEC_BUF_TABLE[spec.dtype]
+    return BUFFER_ABI[spec.dtype].air_binding
 
 
 def _codec_air_dyn_args(micro: CodecMicroProgram, arg_prefix: str) -> list[tuple[str, str, str]]:
@@ -358,7 +345,7 @@ class _AirFuncEmitter:
             return raw
         if atom == TensorAtom.FP8_E4M3:
             return _emit_e4m3_decode_f32(self, self.op(f"{pfx}_z", f"zext i8 {raw} to i32"), f"{pfx}_e4")
-        return self.op(f"{pfx}_f", f"{'sitofp i8' if lty == 'i8' else 'fpext bfloat'} {raw} to float")
+        return self.op(f"{pfx}_f", f"{'sitofp i8' if lty == 'i8' else 'fpext ' + lty} {raw} to float")
 
     def store_elem_f32(self, buf: str, idx64: str, val_f32: str, atom: TensorAtom, pfx: str = "st") -> None:
         lty, _, al = _atom_llvm_ty(atom)
@@ -377,8 +364,8 @@ class _AirFuncEmitter:
             rn = self.air_f32("fast_rint", self.air_fclamp(val_f32, "-1.270000e+02", "1.270000e+02", f"{pfx}_cl"), pfx=f"{pfx}_rn")
             self.emit(f"  store i8 {self.op(f'{pfx}_q', f'call i8 @air.convert.s.i8.f.f32(float {rn}) #11')}, i8 addrspace(1)* {ptr}, align 1")
         else:
-            bf = self.op(f"{pfx}_bf", f"fptrunc float {val_f32} to bfloat")
-            self.emit(f"  store bfloat {bf}, bfloat addrspace(1)* {ptr}, align {al}")
+            bf = self.op(f"{pfx}_bf", f"fptrunc float {val_f32} to {lty}")
+            self.emit(f"  store {lty} {bf}, {lty} addrspace(1)* {ptr}, align {al}")
 
     def linear_offset_i64(self, terms: Sequence[tuple[str, int]], pfx: str = "off") -> str:
         acc: str | None = None
@@ -2224,6 +2211,71 @@ def emit_pointwise_nax_activation(
                                 source_args=tuple(("buf_r", dtype, arg) for dtype, arg in zip(input_dtypes, names)))
 
 
+def _page_pair(em, numel):
+    em.emit("  %block = extractelement <2 x i32> %group, i64 0")
+    base = em.i32_add(em.i32_shl("%block", 6), em.i32_shl("%lane", 1))
+    for i in (base, em.i32_add(base, 1)):
+        valid = em.i32_cmp("ult", i, numel) if numel % 64 else "true"
+        yield i, valid
+
+
+def _lower_page_map(prog, name):
+    """One SIMD group applies the same bound page codecs to a map or an identity seam."""
+    em = _AirFuncEmitter(name)
+    spec = prog.page_map
+    expr = spec.op
+    indices = tuple(_page_pair(em, spec.lanes))
+    args, pairs = [], []
+    for k, (_, atom, page) in enumerate(spec.inputs):
+        buf = ("X","Y","U","V")[k] if k < 4 else f"IN{k}"
+        if page is not None:
+            args.append(("buf_r", "i8", buf))
+            em.emit_block(emit_codec_block_air(page, Direction.DECODE, "%"+buf, "%block", f"dec{k}"))
+            pairs.append((f"%dec{k}_out_a", f"%dec{k}_out_b"))
+        else:
+            args.append(("buf_r", _atom_llvm_ty(atom)[1], buf))
+            values = []
+            for i, valid in indices:
+                at = em.i32_sel(valid, i, 0)
+                if k == 1 and expr.broadcast_mod:
+                    at = em.op("yi", f"urem i32 {at}, {expr.broadcast_mod}")
+                values.append(em.load_elem_f32("%"+buf, em.zext32(at), atom))
+            pairs.append(values)
+    if expr.phase:
+        def gather(v, index, group):
+            if group == 1: return v
+            word = em.op("word", f"bitcast float {v} to i32")
+            lane = em.i32_or(em.i32_and("%lane", 32-group), index)
+            src = em.op("src", f"trunc i32 {lane} to i16")
+            val = em.op("g", f"call i32 @air.simd_shuffle.i32(i32 {word}, i16 {src}) #15")
+            return em.op("f", f"bitcast i32 {val} to float")
+        def choose(values):
+            v = values[0]
+            for k, item in enumerate(values[1:], 1):
+                v = em.f32_sel(em.i32_cmp("eq", em.i32_and("%lane",len(values)-1),k), item,v)
+            return v
+        result = expr.phase.emit(dict(zip(expr.input_vars,pairs,strict=True)), em.scalar_expr,
+                                 lambda a: _emit_fast_sincos_f32(em, a),
+                                 lambda y,x: em.op("arg", f"call float @air.fast_atan2.f32(float {y}, float {x}) #11"),
+                                 gather, choose)
+    else:
+        result = [em.scalar_expr(expr.expr, dict(zip(expr.input_vars, values, strict=True))) for values in zip(*pairs)]
+    dst = "Z" if isinstance(prog.op, PointwiseOp) else "Y"
+    if spec.output is not None:
+        args.append(("buf_w", "i8", dst))
+        pair = tuple(em.op("pad", f"select i1 {valid}, float {v}, float 0.000000e+00")
+                     for (_,valid),v in zip(indices,result,strict=True))
+        em.emit_block(emit_codec_block_air(spec.output, Direction.ENCODE, "%"+dst, "%block", "enc", in_pair=pair))
+    else:
+        atom = spec.atom
+        args.append(("buf_w", _atom_llvm_ty(atom)[1], dst))
+        for (i, valid), v in zip(indices,result,strict=True):
+            em.emit_if(valid, lambda: em.store_elem_f32("%"+dst, em.zext32(i), v, atom))
+    ret = em.lbl("ret")
+    em.br(ret)
+    return em.finish_kernel((*args, ("lane", "", "lane"), ("group_u2", "", "group")), ret)
+
+
 def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: CanonicalEpiloguePlan, *, tile_plan: ParetoTilePlan | None = None) -> tuple[AirKernelSpec, str]:
     view = prog.inputs[0].layout if isinstance(prog.op, IndexMapOp) else None
     pw_op = PointwiseOp() if view is not None else prog.op
@@ -2665,7 +2717,9 @@ def _compute_tile_air_launch_contract(
     cdiv = lambda a, d: (int(a) + int(d) - 1) // max(1, int(d))
     arg_schema = tuple(spec.dyn_args)
     scratch_ov: list[tuple[str, str, int]] = []
-    if split_stage == SplitStage.PARTIAL:
+    if (page_map := prog.page_map) is not None:
+        grid = (page_map.blocks, 1, 1)
+    elif split_stage == SplitStage.PARTIAL:
         if prog.monoid.resolved_combine_ir.has_vector_carrier:
             dv = max(1, int(p_meta.get("D_v", n)))
             scratch_ov = [("PARTIAL_O", "splitkv_partial", b * splits * m * dv * 4), ("PARTIAL_LSE", "splitkv_lse", b * splits * m * 4)]
@@ -2792,6 +2846,8 @@ def _lower_program_into_builder(
         elif not contracts and isinstance(op, RowFoldOp) and (op.is_euclidean_norm or op.is_bwd):
             is_bwd = op.is_bwd or (prog is not None and prog.ad_phase == ADPhase.BACKWARD)
             spec, fn_ir = (_lower_rms_norm_bwd_kernel if is_bwd else _lower_rms_norm_kernel)(prog, kname, ep_plan, tile_plan=eff_plan)
+        elif prog.page_map is not None:
+            spec, fn_ir = _lower_page_map(prog, kname)
         elif not contracts and isinstance(op, FrameCastOp) and op.is_rope:
             spec, fn_ir = _lower_rope_kernel(prog, kname, ep_plan, tile_plan=eff_plan)
         elif not contracts and isinstance(op, FrameCastOp) and not op.is_rope:

@@ -791,6 +791,82 @@ CodecExpr = (
     | BlockSplitSum | SubspaceSplitSum | ResidualCode | RecurrentCarryCodec | KVCacheCodec
 )
 
+def _iter_codec_children(core: CodecExpr) -> tuple[CodecExpr, ...]:
+    """Return all structural child ``CodecExpr`` nodes of a composite codec."""
+    if isinstance(core, (OrthoWrap, DiagonalGauge)):
+        return (core.inner,)
+    if isinstance(core, SparseOutlierSplit):
+        return (core.bulk, core.outlier)
+    if isinstance(core, BlockSplitSum):
+        active = tuple(s.codec for s in core.strata if int(s.width) > 0)
+        return active if active else tuple(s.codec for s in core.strata)
+    if isinstance(core, SubspaceSplitSum):
+        return (core.complement, core.subspace)
+    if isinstance(core, ResidualCode):
+        return (core.base, core.residual)
+    if isinstance(core, RecurrentCarryCodec):
+        return (core.base, core.carry)
+    if isinstance(core, KVCacheCodec):
+        return (core.hot, core.cold)
+    return ()
+
+
+def _iter_codec_leaves(expr: CodecExpr) -> tuple[CodecExpr, ...]:
+    """Recursively collect every leaf ``CodecExpr`` across arbitrary composite nesting (cycle-safe)."""
+    out: list[CodecExpr] = []
+    stack: list[tuple[CodecExpr, frozenset[int]]] = [(expr, frozenset())]
+    while stack:
+        cur, ancestors = stack.pop()
+        cid = id(cur)
+        if cid in ancestors:
+            continue
+        next_anc = ancestors | {cid}
+        children = _iter_codec_children(cur)
+        if not children:
+            out.append(cur)
+        else:
+            for ch in reversed(children):
+                stack.append((ch, next_anc))
+    return tuple(out)
+
+
+def _sub_codec(core: CodecExpr, *, widest_stratum: bool = True) -> CodecExpr | None:
+    if isinstance(core, (OrthoWrap, DiagonalGauge)): return core.inner
+    if isinstance(core, SparseOutlierSplit): return core.bulk
+    if isinstance(core, BlockSplitSum) and core.strata:
+        if widest_stratum:
+            active = [s for s in core.strata if int(s.width) > 0]
+            return (max(active, key=lambda s: int(s.width)) if active else core.strata[0]).codec
+        return core.strata[0].codec
+    if isinstance(core, SubspaceSplitSum): return core.complement
+    if isinstance(core, (ResidualCode, RecurrentCarryCodec)): return core.base
+    return core.hot if isinstance(core, KVCacheCodec) else None
+
+
+def _is_zero_leaf(lf: CodecExpr) -> bool:
+    return lf == ATOM_ZERO or (isinstance(lf, CodecAtom) and lf.kind == AtomKind.ZERO)
+
+
+def primary_codec_leaf(expr: CodecExpr) -> CodecExpr:
+    """Recursively descend through arbitrary composite nesting to the primary live leaf codec."""
+    seen_ids: set[int] = {id(expr)}
+    cur = expr.unwrap_transforms().core
+    seen_ids.add(id(cur))
+    while (sub := _sub_codec(cur, widest_stratum=True)) is not None:
+        if id(sub) in seen_ids:
+            break
+        seen_ids.add(id(sub))
+        nxt = sub.unwrap_transforms().core
+        if nxt is not sub and id(nxt) in seen_ids:
+            break
+        seen_ids.add(id(nxt))
+        cur = nxt
+    if _is_zero_leaf(cur) or _iter_codec_children(cur):
+        live = next((lf for lf in _iter_codec_leaves(expr) if not _is_zero_leaf(lf)), None)
+        if live is not None:
+            return live
+    return cur
+
 @dataclass(frozen=True)
 class UnwrappedCodecExpr:
     core: CodecExpr; gauges: tuple[DiagonalGauge, ...]; ortho_bases: tuple[OrthoBasis, ...]

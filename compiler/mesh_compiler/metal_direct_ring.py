@@ -1587,21 +1587,9 @@ def _wire_codec_has_fwht(wire_codec: CodecExpr) -> bool:
     return any(b.is_hadamard for b in unwrap_codec_transforms(wire_codec).ortho_bases)
 
 
-def _emit_codec_page_stream_ptrs(stream_specs: tuple[tuple[str, str, int, int, int], ...], page_i8: str, b_var: str, pfx: str) -> tuple[str, dict[str, str], dict[str, str]]:
-    p, ptrs, bmap, bty = f"%{pfx}", [f"  %{pfx}_b64 = zext i32 {b_var} to i64"], {}, {}
-    for nm, _dt, bb, off, _al in stream_specs:
-        ptrs.append(f"  {p}_mo_{nm} = mul nuw i64 {p}_b64, {bb}\n  {p}_bo_{nm} = add nuw i64 {p}_mo_{nm}, {off}\n  {p}_sp_{nm} = getelementptr inbounds i8, i8 addrspace(1)* {page_i8}, i64 {p}_bo_{nm}")
-        bmap[nm], bty[nm] = f"{p}_sp_{nm}", "i8"
-    return "\n".join(ptrs) + "\n", bmap, bty
-
-
-def _emit_codec_page_op_ir(wire_codec: CodecExpr, direction: Direction, page_i8: str, b_var: str, pfx: str, *, in_pair: tuple[str, str] | None = None, lane_var: str = "%lane", coherent: bool = True) -> str:
-    from .codec_micro_ir import codec_page_layout, emit_codec_air_ssa, lower_codec_expr
-    expr = wire_codec
-    lay = codec_page_layout(expr, page_bytes=_MESH_PAGE_BYTES)
-    prog = lower_codec_expr(expr, direction=direction, skip_fwht=True, wire_page_mode=True)
-    ptr_ir, bmap, bty = _emit_codec_page_stream_ptrs(lay.stream_specs, page_i8, b_var, pfx)
-    return ptr_ir + emit_codec_air_ssa(prog, pfx, coherent=coherent, lane_var=lane_var, in_pair=in_pair or ("", ""), buf_map=bmap, buf_types=bty)
+def _emit_codec_page_op_ir(expr, *args, **kwargs):
+    from .codec_micro_ir import CodecPage, emit_codec_page_air
+    return emit_codec_page_air(CodecPage.bind(expr, skip_fwht=True, page_bytes=_MESH_PAGE_BYTES), *args, **kwargs)
 
 
 def _emit_peer_va_ptr(peer_i32: str | None, byte_off: str, dst_ty: str, pfx: str) -> tuple[str, str]:

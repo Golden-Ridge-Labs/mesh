@@ -1817,8 +1817,8 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
     def __call__(self, *inputs: torch.Tensor) -> Any:
         if self._phase is None:
             return self._run_physical(inputs)
-        alternate, args, channels = self._phase.prepare(inputs)
-        return self._phase.decode((alternate or self)._run_physical(args), channels)
+        alternate, args, readout = self._phase.prepare(inputs)
+        return self._phase.decode((alternate or self)._run_physical(args), readout)
 
     def _run_physical(self, inputs: tuple[torch.Tensor, ...]) -> Any:
         if len(inputs) != len(self.user_ph_names): raise ValueError(f"Expected {len(self.user_ph_names)} inputs ({self.user_ph_names}), got {len(inputs)}")

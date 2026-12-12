@@ -112,6 +112,17 @@ def _effective_collective_for_node(node: IRNode) -> CollectiveEffect | None:
 SOURCE_DTYPE = -1
 
 
+@dataclass(frozen=True)
+class PhaseDomain:
+    """Logical roots of unity, independent of transport and active support."""
+    phase_bits: int
+    precision: int
+
+    @property
+    def degree(self):
+        return 1 << (self.phase_bits - 1)
+
+
 @dataclass
 class IRValue:
     """Factored IR edge/buffer carrying ``CodecExpr`` + ``OrthoBasis`` + ``DataDomain``."""
@@ -137,10 +148,7 @@ class IRValue:
     mixed_domain: Any = None
     metadata: dict[str, Any] = field(default_factory=dict)
     source_dtype: Any = None
-
-    @property
-    def phase_dtype(self) -> Any:
-        return self.source_dtype if getattr(self.source_dtype, "is_complex", False) else None
+    phase_domain: PhaseDomain | None = None
 
     def __post_init__(self) -> None:
         if self.in_hadamard_basis and self.basis == IDENTITY_BASIS:

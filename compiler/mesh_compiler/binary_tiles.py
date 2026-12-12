@@ -19,7 +19,7 @@ import torch
 from .native_frontier import allocate_costs, binary_source, _kernel
 
 from .tile_codec import (
-    BinaryFormat, BlockChoice, PhaseBlock, PhaseRadix, ProductStats, TileFormat, TileHeader, TileStats,
+    BinaryFormat, BlockChoice, PhaseBlock, PhaseRadix, ProductChoice, ProductStats, TileFormat, TileHeader, TileStats,
     pack_command, product_command, unpack_binary, unpack_phases,
 )
 
@@ -119,20 +119,28 @@ def _allocate(fronts, limit, byte_cap):
 
 @dataclass(frozen=True)
 class BinaryProduct:
-    lhs: BinaryPlan
-    rhs: BinaryPlan
-    outputs: tuple[TileFormat, ...]
+    operands: tuple[BinaryPlan, ...]
+    stages: tuple[tuple[TileFormat, ...], ...]
     nbytes: int
     sse_bound: int
     minimum_rate_proven: bool
 
+    lhs = property(lambda self: self.operands[0])
+    rhs = property(lambda self: self.operands[1])
+    outputs = property(lambda self: self.stages[-1])
+
     @property
     def headers(self):
-        return tuple(a.product(b, fmt) for a,b,fmt in zip(
-            self.lhs.headers, self.rhs.headers, self.outputs, strict=True))
+        headers = self.lhs.headers
+        for rhs, outputs in zip(self.operands[1:], self.stages, strict=True):
+            headers = tuple(a.product(b, fmt) for a,b,fmt in zip(headers, rhs.headers, outputs, strict=True))
+        return headers
 
     def bind(self):
-        return self.lhs.bind()._product(self.rhs.bind(), self.outputs)
+        program = self.lhs.bind()
+        for rhs, outputs in zip(self.operands[1:], self.stages, strict=True):
+            program = program._product(rhs.bind(), outputs)
+        return program
 
     def lower(self, *, device):
         return self.bind().lower(device=device)
@@ -187,37 +195,46 @@ class BinaryTable:
         return cls(tuple(sorted(set(formats), key=lambda f: f.order)), snr_db)
 
     def product_frontier(self, stats, byte_cap):
-        best = {}
-        rights = tuple(stats.rhs.candidates(self.formats))
-        for left in stats.lhs.candidates(self.formats):
-            if left.nbytes > byte_cap:
-                break
-            for right in rights:
-                if left.nbytes + right.nbytes > byte_cap:
-                    break
-                choice = stats.price(left, right)
-                size = choice.nbytes
-                if size > byte_cap:
-                    continue
-                if size not in best or choice.sse_bound < best[size].sse_bound:
-                    best[size] = choice
-                if not choice.sse_bound:
-                    byte_cap = size
-        return tuple(best.values())
+        first, *rest = stats.operands
+        ambient = first.phase_bits
+        front = tuple(ProductChoice.start(c) for c in first.candidates(self.formats) if c.nbytes <= byte_cap)
+        for i, (peak, operand) in enumerate(zip(stats.peaks, rest, strict=True)):
+            terminal = i+1 == len(rest)
+            ambient = max(ambient, operand.phase_bits)
+            rights = tuple(operand.candidates(self.formats))
+            best = {}
+            for left in front:
+                for right in rights:
+                    if left.nbytes + right.nbytes > byte_cap:
+                        break
+                    c = left.extend(right, peak, operand, ambient)
+                    if c.nbytes > byte_cap:
+                        continue
+                    key = (None if terminal else c.output, c.nbytes)
+                    if key not in best or c.sse_bound < best[key].sse_bound:
+                        best[key] = c
+                    if terminal and not c.sse_bound:
+                        byte_cap = c.nbytes
+            front = tuple(best.values())
+        return front
 
     def solve_product(self, lhs, rhs, *, lhs_unit, rhs_unit, byte_cap):
-        """Budget the vector of products before any reduction."""
-        lhs, rhs = tuple(lhs), tuple(rhs)
-        if not lhs:
-            raise ValueError("Expected nonempty product")
-        stats = tuple(ProductStats.collect(x,y) for x,y in zip(lhs,rhs,strict=True))
+        return self.solve_chain((lhs, rhs), units=(lhs_unit, rhs_unit), byte_cap=byte_cap)
+
+    def solve_chain(self, operands, *, units, byte_cap):
+        """Left-associated products. Charge each input and intermediate once."""
+        pages = tuple(map(tuple, operands))
+        if len(pages) < 2 or not pages[0]:
+            raise ValueError("Expected at least two nonempty operands")
+        stats = tuple(map(ProductStats.collect, zip(*pages, strict=True)))
         limit = _cap(sum(t.energy for t in stats), self.snr_db)
         fronts = [tuple(c for c in self.product_frontier(t,byte_cap) if c.sse_bound <= limit)
                   for t in stats]
         chosen, proven = _allocate(fronts, limit, byte_cap)
-        return BinaryProduct(BinaryPlan(tuple(c.lhs for c in chosen), lhs_unit, False, lhs),
-                             BinaryPlan(tuple(c.rhs for c in chosen), rhs_unit, False, rhs),
-                             tuple(c.output for c in chosen), sum(c.nbytes for c in chosen),
+        plans = tuple(BinaryPlan(cs, unit, False, blocks) for cs,unit,blocks in zip(
+            zip(*(c.operands for c in chosen), strict=True), units, pages, strict=True))
+        stages = tuple(zip(*(c.outputs for c in chosen), strict=True))
+        return BinaryProduct(plans, stages, sum(c.nbytes for c in chosen),
                              sum(c.sse_bound for c in chosen), proven)
 
     def frontier(self, stats):

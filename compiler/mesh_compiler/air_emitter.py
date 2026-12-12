@@ -3582,6 +3582,7 @@ class AirModuleBuilder:
             "declare <4 x half> @air.fma.v4f16(<4 x half>, <4 x half>, <4 x half>) local_unnamed_addr #4",
             "declare i8 @air.convert.s.i8.f.f32(float) local_unnamed_addr #4",
             *(f"declare float @air.{fn}.f32(float) local_unnamed_addr #4" for fn in ("fast_sqrt", "fast_rsqrt", "fast_exp", "fast_exp2", "fast_log", "fast_tanh", "fast_fabs", "fast_rint")),
+            "declare float @air.fast_atan2.f32(float, float) local_unnamed_addr #4",
             "declare float @air.fast_fmax.f32(float, float) local_unnamed_addr #4",
             "declare float @air.fast_fmin.f32(float, float) local_unnamed_addr #4",
             "declare float @air.fast_clamp.f32(float, float, float) local_unnamed_addr #4",

@@ -196,34 +196,44 @@ class BlockChoice:
 
 @dataclass(frozen=True)
 class ProductChoice:
-    lhs: BlockChoice
-    rhs: BlockChoice
-    output: TileFormat
+    operands: tuple[BlockChoice, ...]
+    outputs: tuple[TileFormat, ...]
     nbytes: int
     sse_bound: int
+
+    @property
+    def output(self):
+        return self.outputs[-1] if self.outputs else self.operands[0].fmt
+
+    @classmethod
+    def start(cls, c):
+        return cls((c,), (), c.nbytes, c.sse_bound)
+
+    def extend(self, right, peak, stats, ambient):
+        out = self.output.product(right.fmt)
+        size = self.nbytes + right.nbytes + out.extent(stats.count, ambient)
+        # ||a dv + b du + du dv||_2 <= A||dv||_2 + B||du||_2 + ||du||_2 ||dv||_2
+        du, dv = (isqrt(e-1)+1 if e else 0 for e in (self.sse_bound, right.sse_bound))
+        err = (peak*dv + stats.peak*du + du*dv)**2
+        return ProductChoice((*self.operands, right), (*self.outputs, out), size, err)
 
 
 @dataclass(frozen=True)
 class ProductStats:
-    lhs: TileStats
-    rhs: TileStats
+    operands: tuple[TileStats, ...]
+    peaks: tuple[int, ...]
     energy: int
 
     @classmethod
-    def collect(cls, x, y):
-        if len(x) != len(y) or not len(x):
-            raise ValueError("Product requires nonempty aligned blocks")
-        energy = sum((a*b)**2 for a,b in zip(x.magnitudes, y.magnitudes, strict=True))
-        return cls(TileStats.collect(x), TileStats.collect(y), energy)
-
-    def price(self, left, right):
-        out = left.fmt.product(right.fmt)
-        ambient = max(self.lhs.phase_bits, self.rhs.phase_bits)
-        size = left.nbytes + right.nbytes + out.extent(self.lhs.count, ambient)
-        # ||a dv + b du + du dv||_2 <= A||dv||_2 + B||du||_2 + ||du||_2 ||dv||_2
-        du, dv = (isqrt(e-1)+1 if e else 0 for e in (left.sse_bound, right.sse_bound))
-        err = (self.lhs.peak*dv + self.rhs.peak*du + du*dv)**2
-        return ProductChoice(left, right, out, size, err)
+    def collect(cls, blocks):
+        if not blocks[0]:
+            raise ValueError("Expected nonempty aligned blocks")
+        lanes = tuple(blocks[0].magnitudes)
+        peaks = []
+        for block in blocks[1:]:
+            peaks.append(max(lanes))
+            lanes = tuple(x*y for x,y in zip(lanes, block.magnitudes, strict=True))
+        return cls(tuple(map(TileStats.collect, blocks)), tuple(peaks), sum(x*x for x in lanes))
 
 
 @dataclass(frozen=True)

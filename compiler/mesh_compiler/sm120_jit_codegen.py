@@ -9,7 +9,7 @@ from .operation_types import IndirectDirection
 
 from .operation_types import ActivationKind, BindingRole, IndexMapKind, PointwiseKind, ScalarBinaryOp, ScalarCmpOp, ScalarUnaryOp, StageRole
 
-from .codec_types import ScaleGranularity, Direction, ExecCodomain
+from .codec_types import BUFFER_ABI, BufferDtype, ScaleGranularity, Direction, ExecCodomain
 
 import hashlib
 import math
@@ -37,7 +37,7 @@ from .basis_gauge_types import (
 )
 from .codec_algebra import CodecExpr
 from .codec_micro_ir import CodecMicroProgram, emit_codec_cuda, lower_codec_expr
-from .contract_ir import TensorAtom
+from .contract_ir import ATOM_STORAGE, TensorAtom
 from .sm120_nvrtc_runtime import (
     SM120_COMMON_INCLUDE as _SM120_COMMON_INCLUDE,
     SM120_FULL_WARP_XOR_MASKS_DESC as _SM120_FULL_WARP_XOR_MASKS_DESC,
@@ -1449,6 +1449,79 @@ def _emit_rms_norm_kernel(
     )
 
 
+_CUDA_COORDINATE = {
+    BufferDtype.F16: ("__half2float({})", "__float2half_rn({})", "__half"),
+    BufferDtype.BF16: ("bf16_to_f32({})", "f32_to_bf16_rn({})", BUFFER_ABI[BufferDtype.BF16].cuda),
+    BufferDtype.F32: ("{}", "{}", BUFFER_ABI[BufferDtype.F32].cuda),
+}
+
+
+def _emit_page_kernel(prog, ep_ops, name, mode):
+    from .codec_micro_ir import emit_page_cuda
+    spec = prog.page_map
+    body = ["const unsigned lane = threadIdx.x, block = blockIdx.x, i = block*64 + 2*lane;"]
+    helpers, params, bindings = [], [], []
+    def bind(page, buf, direction):
+        layout = page.layout
+        fn = name + "_page_" + buf
+        helpers.append(emit_page_cuda(page, fn, direction))
+        return fn, f"{buf} + size_t(block / {layout.blocks_per_page}) * {layout.page_bytes}, block % {layout.blocks_per_page}"
+
+    pair = ("a", "b")
+    for k, (_, atom, page) in enumerate(spec.inputs):
+        buf = f"X{k}"
+        bindings.append((buf, "in_edge", str(k)))
+        if page:
+            ty = BUFFER_ABI[BufferDtype.U8].cuda
+        else:
+            read, _, ty = _CUDA_COORDINATE[ATOM_STORAGE[atom].buffer]
+        params.append((f"const {ty}* __restrict__ {buf}", buf, "ptr"))
+        if page:
+            fn, addr = bind(page, buf, Direction.DECODE)
+            body.append(f"float a{k},b{k}; {fn}({addr},lane,a{k},b{k});")
+        else:
+            for j,v in enumerate(pair):
+                at = f"(i+{j})"
+                if k == 1 and spec.op.broadcast_mod:
+                    at += f" % {spec.op.broadcast_mod}"
+                load = read.format(f"{buf}[{at}]")
+                body.append(f"const float {v}{k} = i+{j} < {spec.lanes} ? {load} : 0;")
+    if spec.op.phase:
+        def scalar(expr, env):
+            var = f"t{len(body)}"
+            body.append(f"const float {var} = {_emit_scalar_expr_cuda(expr,env)};")
+            return var
+        def gather(v, index, group):
+            return v if group == 1 else f"__shfl_sync(0xffffffffu,{v},{index},{group})"
+        def choose(values):
+            v = values[0]
+            for k, item in enumerate(values[1:],1):
+                v = f"((lane & {len(values)-1}) == {k} ? {item} : {v})"
+            return v
+        coords = spec.op.phase.emit({v:(f"a{k}",f"b{k}") for k,v in enumerate(spec.op.input_vars)},
+                                    scalar, lambda a: (f"cosf({a})",f"sinf({a})"),
+                                    lambda y,x: f"atan2f({y},{x})", gather, choose)
+    else:
+        coords = tuple(_emit_scalar_expr_cuda(spec.op.expr, {var: f"{v}{k}" for k,var in enumerate(spec.op.input_vars)}) for v in pair)
+    for j,v in enumerate(pair):
+        body.append(f"const float {v} = i+{j} < {spec.lanes} ? {coords[j]} : 0;")
+    if spec.output:
+        fn, addr = bind(spec.output, "O", Direction.ENCODE)
+        ty = "uint8_t"
+        body.append(f"{fn}(a,b,{addr},lane);")
+    else:
+        _, write, ty = _CUDA_COORDINATE[ATOM_STORAGE[spec.atom].buffer]
+        for j,v in enumerate(pair):
+            body.append(f"if (i+{j} < {spec.lanes}) O[i+{j}] = {write.format(v)};")
+    params.append((f"{ty}* __restrict__ O", "O", "ptr"))
+    role = StageRole.POINTWISE if isinstance(prog.op, PointwiseOp) else StageRole.REPR_CONVERT
+    return _emit_kernel(kernel_name=name, params=params, body_stmts=body, program_kind=prog.kind,
+        monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops, extra_helpers=helpers,
+        default_block=(_SM120_WARP_SIZE,1,1), launch_grid=(spec.blocks,1,1),
+        smem_bytes=0, features=["codec_page"], stage_role=role, output_param_names=("O",),
+        transfer_mode=mode, ptr_bindings=(*bindings, ("O", "out_edge", "0")))
+
+
 def _emit_pointwise_kernel(
     prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *, plan: ParetoTilePlan | None = None,
 ) -> Sm120JitKernelSource:
@@ -1853,6 +1926,8 @@ def lower_tile_monoid_to_sm120_cuda(
     trans_sig = f"_ta{int(_ta)}_tb{int(_tb)}" if (_ta, _tb) != (False, True) else ""
     kname = _sanitize_ident(kernel_name or f"sm120_jit_{prog.name}_{mon_kind}{ind_sig}{dir_sig}{trans_sig}{codec_sig}_{ep_sig}")
 
+    if prog.page_map is not None:
+        return _emit_page_kernel(prog, eff_eps, kname, tx_mode)
     if ind is not None:
         ind_mode = parse_indirect_mode(ind.mode)
         if ind_mode == IndirectMode.GROUPED_MOE:
@@ -1973,7 +2048,7 @@ def get_default_sm120_jit_cache() -> Sm120JitCache:
 def emit_sm120_wire_codec_kernels(wire_codec: CodecExpr, *, page_bytes: int = 4096, skip_fwht: bool = False) -> tuple[Sm120JitKernelSource, Sm120JitKernelSource]:
     """Emit SM120 CUDA wire-page pack & unpack kernels purely from ``CodecMicroIR`` + ``codec_page_layout``."""
     from .codec_algebra import codec_expr_tag
-    from .codec_micro_ir import _C_DTYPE, codec_page_layout, emit_codec_page_pack_cuda, emit_codec_page_unpack_cuda, lower_codec_expr
+    from .codec_micro_ir import codec_page_layout, emit_codec_page_pack_cuda, emit_codec_page_unpack_cuda, lower_codec_expr
     expr = wire_codec
     wname = _sanitize_ident(codec_expr_tag(expr))
     enc_micro = lower_codec_expr(expr, direction=Direction.ENCODE, skip_fwht=skip_fwht, wire_page_mode=True)
@@ -1983,8 +2058,8 @@ def emit_sm120_wire_codec_kernels(wire_codec: CodecExpr, *, page_bytes: int = 40
     smap = playout.stream_map()
     enc_aux_specs = [sp for sp in enc_micro.inputs if (not sp.is_scalar) and (sp.name not in smap)]
     dec_aux_specs = [sp for sp in dec_micro.inputs if (not sp.is_scalar) and (sp.name not in smap)]
-    enc_aux_params = [(f"const {_C_DTYPE[sp.dtype]}* __restrict__ p_{sp.name}", f"p_{sp.name}", "ptr") for sp in enc_aux_specs]
-    dec_aux_params = [(f"const {_C_DTYPE[sp.dtype]}* __restrict__ p_{sp.name}", f"p_{sp.name}", "ptr") for sp in dec_aux_specs]
+    enc_aux_params = [(f"const {BUFFER_ABI[sp.dtype].cuda}* __restrict__ p_{sp.name}", f"p_{sp.name}", "ptr") for sp in enc_aux_specs]
+    dec_aux_params = [(f"const {BUFFER_ABI[sp.dtype].cuda}* __restrict__ p_{sp.name}", f"p_{sp.name}", "ptr") for sp in dec_aux_specs]
     enc_aux_sfx = "".join(f", p_{sp.name}" for sp in enc_aux_specs)
     dec_aux_sfx = "".join(f", p_{sp.name}" for sp in dec_aux_specs)
 

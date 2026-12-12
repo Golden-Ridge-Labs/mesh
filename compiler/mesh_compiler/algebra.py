@@ -6,6 +6,10 @@ Pure Python stdlib only.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from .phase_algebra import PhaseProgram
+
 from .codec_types import ExecCodomain
 
 from collections.abc import Mapping, Sequence
@@ -918,6 +922,7 @@ class PointwiseOp:
     broadcast_mod: int = 0
     is_bwd: bool = False
     bwd_of: PointwiseKind | None = None
+    phase: PhaseProgram | None = None
 
     @property
     def kind(self) -> PointwiseKind:

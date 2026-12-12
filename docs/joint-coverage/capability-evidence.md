@@ -144,10 +144,29 @@ On CPU and Metal, 8193 unit magnitudes with alternating sign and fourth-root sup
 
 For a complex square with two 512-bit terms, a = 2^507+1 and b = 2^506+3, the four distributive input terms (a,a,b,b) and (a,b,a,b) used powers (0,0,1,1) and (0,1,0,1). With the same compact tile, the product again occupied 2089 bytes. Host reduction of the four 1024-bit product terms gave a²−b² and 2ab with bit lengths 1014 and 1015 and low bytes 248 and 6. Replicating the input terms for this expansion is included in the byte totals.
 
-## Next boundary in ordinary FX phase execution
+## Ordinary FX phase execution before the shared phase program
 
 [Checklist 14](../checklists/14-joint-compiler-closure.md) W3 depends first on S03.3, N01, N10 and N12. The shared dense PhasePort exposes an existing loss of information. For a complex128 input 1 + i·2⁻²⁰⁰, the host support scan reports a nonzero imaginary component. Encoding through the ordinary two-channel port produces [1, 0]. Both the Metal and SM120 executors use PhaseExecution. The observation concerns their common input boundary, before either terminal computes a product.
 
 IRValue.phase_dtype currently derives phase presence from source_dtype. In graph_lowering_dp.py, _solve_specializations assigns a common degree and the same dense FP32 coordinate ABI to the scalar and full variants. Then _phase_graph materializes those choices before _compile_physical_graph can price alternatives. Preserve the declared logical domain and observable across this step. Carry support, scale and compatible physical codecs as per-edge and per-tile alternatives into allocation. Bind the selected encoders, coordinate changes and readout in the solved program. A real-only collapse changes support and need not narrow the real coordinate.
 
 J04.1 and N05.1 apply to the frontier itself. In an ambient three-bit phase domain consider four unit lanes with powers (0,2,4,6). Both PhaseRadix(1,3) and PhaseRadix(2,2) cost 21 bytes and encode the lanes exactly. Multiplication by a PhaseRadix(2,2) page produces 22 and 21 bytes respectively. The first output needs ten payload bits and the second eight. Keep the observable output layout in the dominance key until its last consumer. A frontier indexed only by byte count and error is insufficient for this chain.
+
+## Shared phase program and codec allocation
+
+The preceding observation describes the earlier port. FX now records PhaseDomain at ingress. Source precision, active support, physical carriers and the output observable have distinct roles. A source value without a physical codec stays unbound. The tensor carrier in contract_ir describes the execution operand. The codec expression owns the payload. BufferDtype and BUFFER_ABI describe the bytes consumed by the generated kernels. The previous tables disagreed about FP16 versus BF16 and assigned INT4 and INT8 to the same unknown leaf in different paths.
+
+For a linear map the digit expansion commutes with the operation. A contraction uses one scale across a reduction row. For products this interchange would omit the cross terms. ProductLayout assigns each source a radix position for its imaginary exponent. For source degrees d₁,…,dₘ, consecutive strides are products of the preceding (dⱼ+1). A coefficient indexed by powers pⱼ carries phase i raised to the sum of pⱼ. Its binary exponent is the sum of (dⱼ−pⱼ) times the real exponent plus pⱼ times the imaginary exponent. This lets the final readout apply the scales after the polynomial runs.
+
+For even power-of-two width n, phase_algebra evaluates a scalar expression in each conjugate pair of odd roots of Xⁿ+1 and interpolates the real coefficients. AIR and CUDA consume the same instruction sequence. This construction requires a definition at every image of the operand. Division requires an invertible denominator. Logarithms, roots and general powers need a branch convention. A zero imaginary input alone cannot authorize scalar collapse when the operation can leave the real line. Ordering, comparisons and piecewise functions require an explicit law on the chosen domain.
+
+### Operational observations on M5 Max
+
+- Ordinary exported (x+x)×2 at x = 1+i·2⁻²⁰⁰ returned 4+i·2⁻¹⁹⁸. The 17 by 131 run consumed a packed INT4 intermediate directly with a partial final page.
+- The three-input phase product under a 105-byte cap retained the (2,2) continuation and returned powers (2,6,6,2) on CPU and Metal.
+- Squaring 1+2i gave −3+4i. Real replay of the integer power at −1 gave 1. The selected BF16 representation returned i for sqrt(−1) and approximately 3.140625i for log(−1).
+- For x = 1+i·2⁻²⁰⁰ the square retained the imaginary term 2⁻¹⁹⁹. With no error budget, x×x×x used an INT4 intermediate and returned approximately 1.140625+1.9544·10⁻⁶⁰i. The first budgeted run omitted the intermediate from allocation and discovered a modeled relative RMSE of 0.07256 after lowering. With the output codec charged during allocation, a 0.01 budget selected BF16 and produced 1+1.8669·10⁻⁶⁰i. These observations do not enter compiler costs.
+
+### Remaining scope
+
+The error account prices codec events. It does not bound the amplification of every error by nonlinear functions or the distance to their singularities. The scaled polynomial layout currently spans one 64-coefficient SIMD group and requires multihomogeneous pointwise operations. General nonlinear graphs still use finite coordinate carriers and can lose small terms. The boundary uses a common carrier and Torch executes the binding and readout. Packed pointwise pages and the binary product allocator have separate search domains. CUDA generation ran locally, without SM120 execution. A real FP32 identity linear graph with pinned FP32 ports and no error budget still lacks an eligible direct Apple tile. The run with an explicit ErrorBudget and free ports succeeded.
