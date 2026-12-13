@@ -1576,7 +1576,7 @@ def _emit_pointwise_kernel(
     body = [
         "    const int64_t tid = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + static_cast<int64_t>(threadIdx.x);",
         "    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x), n_tot = static_cast<int64_t>(numel);",
-        "    for (int64_t idx = tid; idx < n_tot; idx += stride) {",
+        f"    for (int64_t idx = tid; idx < n_tot && idx < {int(meta.get('numel', prog.batch * prog.m * prog.n))}LL; idx += stride) {{",
         *load_stmts,
         f"        float out_v = {cuda_expr};",
         *ep_stmts, f"        O[idx] = {_store_expr('out_v', o_bf16)};",

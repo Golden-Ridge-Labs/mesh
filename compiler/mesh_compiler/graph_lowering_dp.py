@@ -87,7 +87,7 @@ from .tile_monoid_ir import (
     lift_recurrent_carry_to_tile_ir, lift_repr_convert_to_tile_ir, lift_rms_norm_to_tile_ir,
     lift_rope_to_tile_ir, lift_streaming_fold_to_tile_ir, lift_streaming_softmax_to_tile_ir, lift_transfer_to_tile_ir,
     lift_welford_to_tile_ir, nax_activation_seam_cost_us, pass_elaborate_multi_stratum_domains, pass_price_tile_plans, pass_select_pareto_tile_plans,
-    sum_monoid, _overwrite_monoid,
+    price_pointwise_layout, sum_monoid, _overwrite_monoid,
 )
 from .page_table_ir import (
     BufferLifetime, CooperativePageTablePlan, OpScratchSpec, PersistentStatePort, ProgramPageTableEntry,
@@ -1174,6 +1174,9 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
     batch, m_dim, k_dim = max(1, batch), max(1, m_dim or 64), max(1, k_dim or n_dim or 256)
     n_dim, kv_len = max(1, n_dim or k_dim), (max(1, kv_len or m_dim) if is_stream2c else kv_len)
     out_elems = _value_elems(fout) or (batch * m_dim * n_dim)
+    # A nonempty launch tile can cover an empty logical result.
+    if (pullback is not None or isinstance(op, PointwiseOp)) and fout is not None and fout.shape:
+        out_elems = math.prod(fout.shape)
     mk = op.reduction((ad.monoid_kind if ad.monoid_kind is not None else ad.monoid)) if isinstance(op, TransferOp) else None
     ep_flag = ad.producer_supports_fused_epilogue
     sup_ep = ep_flag if isinstance(ep_flag, bool) else _op_epilogue_fusible(op)
@@ -1318,6 +1321,8 @@ def _apply_preserved_program_fields(prog: TileMonoidProgram, spec: _NodeSpec, in
             if bool(v) or k not in merged: merged[k] = bool(v)
         elif k not in merged: merged[k] = v
     if extra_meta: merged.update(extra_meta)
+    if spec.index_pullback is not None or isinstance(spec.op, PointwiseOp):
+        merged["numel"] = spec.out_elems
     if merged != cur_meta:
         upd["metadata"] = tuple(merged.items())
         if prog.selected_plan is not None and merged.get("skip_fwht") != cur_meta.get("skip_fwht"): upd["selected_plan"] = None
@@ -2288,6 +2293,21 @@ def _select_allocation(dp_state, backptrs, topo, ir_graph, domains, *, rate_capp
     return ch_idx, ep_idx, tuple(reversed(policies)), allocated_error, seam_savings
 
 
+def _pointwise_reads_layout(prog: TileMonoidProgram | None, isa: LoweringISA,
+                            src: PhysicalEdgeRepr, dst: PhysicalEdgeRepr, slot: int) -> bool:
+    return (prog is not None and isinstance(prog.op, PointwiseOp) and slot < len(prog.inputs)
+            and isa in (LoweringISA.APPLE_SIMT, LoweringISA.SM120_SIMT)
+            and src in (STD_BF16_STATE, STD_F32_STATE) and dst in (STD_BF16_STATE, STD_F32_STATE)
+            and prog.page_map is None)
+
+
+def _project_operand(view: LayoutMorphism, operand: TensorType) -> TensorType:
+    prev = operand.layout
+    if prev is not None and (prev.offset_bytes or not prev.is_zero_copy_contiguous()):
+        view = view.compose(prev)
+    return dc_replace(operand, layout=view)
+
+
 def solve_graph_lowering_plan(
     ir_graph: MeshIRGraph, node: NodeArch, *, candidate_states: Sequence[PhysicalEdgeRepr] | None = None,
     output_names: Sequence[str] | None = None,
@@ -2545,7 +2565,8 @@ def solve_graph_lowering_plan(
     SourceRef = tuple[str, int | None]
     SeamKey = tuple[SourceRef, PhysicalEdgeRepr, CodecTransducerSpec, int, tuple[int, int, int]]
     Conversion = tuple[str, PhysicalEdgeRepr, bool]
-    LiveEdge = tuple[int, PhysicalEdgeRepr, str, OutputRowSupport | None]
+    PendingView = tuple[float, LayoutMorphism]
+    LiveEdge = tuple[int, PhysicalEdgeRepr, str, OutputRowSupport | None, PendingView | None]
     FrontierKey = tuple[tuple[LiveEdge, ...], frozenset[SeamKey | Conversion],
                         tuple[tuple[int, int], ...], tuple, float, ErrorCertificate]
     identity = ErrorCertificate.identity()
@@ -2605,6 +2626,18 @@ def solve_graph_lowering_plan(
         if uses.get(name, 0) > 1:
             shared_sources.update(err.sources)
     retained = set(retained_edge_names) | set(output_names or ()) | set(pinned_edge_states or ())
+    # A single-use chain of coordinate maps can travel with its input until
+    # a reader either consumes its layout or needs the materialized tensor.
+    views = set()
+    for u in reversed(topo):
+        if specs[u].index_pullback is None or u in ext_out_map or len(out_by_src[u]) != 1:
+            continue
+        edge, = out_by_src[u]
+        child = edge.dst_idx
+        if (edge.val_name not in retained and uses[edge.val_name] == 1
+                and (child in views or isinstance(specs[child].op, PointwiseOp))
+                and not any(pos_topo[u] <= p <= pos_topo[child] for p in mutation_positions)):
+            views.add(u)
     for u, opts in domains.items():
         sources = (external_names[u],) if u in external_names else tuple(e.val_name for e in in_by_dst[u])
         for oi, option in enumerate(opts):
@@ -2663,7 +2696,7 @@ def solve_graph_lowering_plan(
         sbp: dict[FrontierKey, Backpointer] = {}
         for fkey, (cur_ms, cur_work, eng_avail, pred_times) in dp_state.items():
             live_edges, encoded, pending, _, weight_bits, spent = fkey
-            fmap = {p: (s, eng) for p, s, eng, _ in live_edges}
+            fmap = {p: (s, eng, view) for p, s, eng, _, view in live_edges}
             kept = [edge for edge in live_edges if last_cons[edge[0]] > step]
             still_encoded = frozenset(key for key in encoded if last_seam_use[key] > step)
             producers = dict(pending)
@@ -2693,6 +2726,11 @@ def solve_graph_lowering_plan(
                     rows = chu.output_row_support.n_active if chu.output_row_support else sp_u.n
                     bits += rows * sp_u.k * effective_bpe(chu.weight_codec, k_dim=sp_u.k, rows=rows)
                 u_eng, t_dur = ("dma_nhi" if isinstance(sp_u.op, TransferOp) else isa_engine_id(chu.isa)), float(chu.node_est_us)
+                view = readers = None
+                if (u in views and chu.input_state == chu.output_state
+                        and chu.input_state in (STD_BF16_STATE, STD_F32_STATE)):
+                    view = t_dur, chu.tile_program.inputs[0].layout
+                    t_dur = 0.0
                 t_start, ssum, pipelined_end = float(eng_avail.get(u_eng, 0.0)), 0.0, None
                 next_encoded, activation_savings, fused_duration = still_encoded, 0.0, None
                 if seam := nax_keys.get((u, oi)):
@@ -2715,7 +2753,20 @@ def solve_graph_lowering_plan(
                     ssum += e_tot
                     t_start = (t_start + e_tot) if u_eng == "gpu" else max(t_start, float(eng_avail.get("gpu", 0.0)) + e_tot)
                 for e in inc:
-                    ssp, (src_st, src_eng) = specs[e.src_idx], fmap[e.src_idx]
+                    ssp, (src_st, src_eng, prior_view) = specs[e.src_idx], fmap[e.src_idx]
+                    if prior_view is not None:
+                        pending_us, layout = prior_view
+                        slot = sp_u.ir_node.inputs.index(e.val_name)
+                        if src_st == chu.input_state and view is not None:
+                            view = view[0] + pending_us, layout.compose(view[1])
+                        elif src_st == chu.input_state and _pointwise_reads_layout(
+                                chu.tile_program, chu.isa, chu.input_state, chu.output_state, slot):
+                            activation_savings += pending_us
+                            if readers is None:
+                                readers = list(chu.tile_program.inputs)
+                            readers[slot] = _project_operand(layout, readers[slot])
+                        else:
+                            t_dur += pending_us
                     p_start, p_end, p_bm, p_bn = pred_times.get(e.src_idx, (0.0, cur_ms, 32, 64))
                     s_seam = estimate_seam_transition_us(src_st, chu.input_state, e.num_elems, node, consumer_op=sp_u.op, consumer_gain_mode=sp_u.gain_mode, consumer_monoid_kind=sp_u.monoid_kind, consumer_scalar_norm_weight=sp_u.scalar_norm_weight, consumer_wire_hadamard_legal=sp_u.wire_hadamard_legal)[0]
                     s_ho = node.engine_handoff_us(src_eng, u_eng, int(round(e.num_elems * src_st.bytes_per_elem)))
@@ -2763,6 +2814,12 @@ def solve_graph_lowering_plan(
                             t_start = max(t_start, p_end + s_seam + s_ho)
                     elif fused_duration is None:
                         t_start = max(t_start, p_end + s_seam + s_ho)
+                if readers is not None:
+                    projected = dc_replace(chu.tile_program, inputs=tuple(readers))
+                    priced = price_pointwise_layout(projected, node, chu.plan)
+                    saved = chu.plan.est_us - priced.est_us
+                    t_dur -= saved
+                    activation_savings += saved
                 t_end = pipelined_end if pipelined_end is not None else (t_start + t_dur)
                 ext_tail = (estimate_seam_transition_us(chu.output_state, eout[0], eout[1], node, producer_supports_fused_epilogue=False)[0] + node.engine_handoff_us(u_eng, "gpu", int(round(eout[1] * eout[0].bytes_per_elem)))) if eout else 0.0
                 ssum += ext_tail
@@ -2770,7 +2827,7 @@ def solve_graph_lowering_plan(
                 n_ms, n_work = max(cur_ms, t_end + ext_tail), cur_work + t_dur + ssum - fused_producer_us
                 n_pt = {p: pred_times[p] for p, *_ in kept if p in pred_times}
                 if last_cons[u] > step: n_pt[u] = (t_start, t_end, int(getattr(chu.plan, "bm", 32) or 32) if chu.plan is not None else 32, int(getattr(chu.plan, "bn", 64) or 64) if chu.plan is not None else 64)
-                next_edges = tuple(sorted([*kept, (u, chu.output_state, u_eng, chu.output_row_support)], key=lambda x: x[0])) if last_cons[u] > step else tuple(kept)
+                next_edges = tuple(sorted([*kept, (u, chu.output_state, u_eng, chu.output_row_support, view)], key=lambda x: x[0])) if last_cons[u] > step else tuple(kept)
                 if ir_graph.nodes[u].effects.mutates:
                     next_encoded = frozenset()
                 next_pending = (*still_pending, (u, oi)) if u in fuseable else still_pending
@@ -5840,15 +5897,10 @@ def _lower_physical_graph(
                     can_elide_all = False; break
                 prev_lay = ctp.inputs[cslot].layout
                 if isinstance(ctop, PointwiseOp):
-                    if (cop.lowering_isa not in (LoweringISA.APPLE_SIMT, LoweringISA.SM120_SIMT)
-                            or src_st != estate[dst_e] or src_st != cop.in_state
-                            or src_st not in (STD_BF16_STATE, STD_F32_STATE)
-                            or cop.out_state not in (STD_BF16_STATE, STD_F32_STATE)
-                            or ctp.page_map is not None):
+                    if (src_st != estate[dst_e] or src_st != cop.in_state
+                            or not _pointwise_reads_layout(ctp, cop.lowering_isa, cop.in_state, cop.out_state, cslot)):
                         can_elide_all = False; break
-                    layout = lm_step
-                    if prev_lay is not None and (prev_lay.offset_bytes or not prev_lay.is_zero_copy_contiguous()):
-                        layout = lm_step.compose(prev_lay)
+                    layout = _project_operand(lm_step, ctp.inputs[cslot]).layout
                     planned_rewires.append((ci, cslot, layout, False))
                     continue
                 if not isinstance(ctop, ContractOp) or int(ctp.batch) != 1 or cslot not in (0, 1):
@@ -5915,6 +5967,10 @@ def _lower_physical_graph(
                         cop_ad = cop_ad.updated(act_sideband_edges=tuple(sorted(sb_src.items())))
                     if (hi_src := hi_edge_of.get(src_e)) is not None:
                         cop_ad = cop_ad.updated(act_hi_edge=hi_src)
+                if isinstance(new_op_c, PointwiseOp):
+                    priced = price_pointwise_layout(new_ctp, node, cop.plan)
+                    new_ctp = dc_replace(new_ctp, selected_plan=priced)
+                    cop = dc_replace(cop, est_us=round(cop.est_us + priced.est_us - cop.plan.est_us, 4), plan=priced)
                 final_ops[ci] = dc_replace(cop, in_edges=tuple(new_in_edges), tile_program=new_ctp, attrs=cop_ad)
             elided_pullbacks[op_m.op_id] = {
                 "kind": kind_m,

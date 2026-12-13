@@ -107,8 +107,17 @@ class LayoutMorphism:
     def linear_byte_offset(self, coord: Sequence[int]) -> int:
         return int(self.offset_bytes) + sum(int(c) * int(s) for c, s in zip(coord, self.strides)) * int(self.elem_bytes)
 
+    @property
+    def footprint_elements(self) -> int:
+        """Upper bound on elements read after composing broadcasts and slices."""
+        if self.composed_pair is not None:
+            return min(lm.footprint_elements for lm in self.composed_pair)
+        return math.prod(d if stride else min(1, d) for d, stride in zip(self.shape, self.strides))
+
     def affine_element_index(self, flat: str, emit: Callable[[str, str, str], str]) -> str:
         """Pull a flat logical index back to an element in this view."""
+        if 0 in self.shape:
+            return "0"
         if self.composed_pair is not None:
             inner, outer = self.composed_pair
             return inner.affine_element_index(outer.affine_element_index(flat, emit), emit)
@@ -796,7 +805,7 @@ def lift_pointwise_to_tile_ir(numel: int, op_kind: PointwiseKind = PointwiseKind
     tOut = _uniform_tensor("Z", (1, R, C), oa)
     fold = MonoidFoldNode("pointwise_map", "elem_blk", 1, 1, _overwrite_monoid(R, C), (MapCoordNode(f"pointwise_{op}", "X", ("row_idx", "col_idx"), op, (("op_kind", op), ("alpha", float(alpha)), ("beta", float(beta))), AffineGuard.bounds(C)),))
     ep = EpilogueNode("pointwise_ep", ("out",), "pointwise_epilogue", (("op_kind", op), ("alpha", float(alpha)), ("beta", float(beta)), ("epilogue_ops", eops), ("epilogue_op_kinds", tuple(e.expr_kind for e in eops))), tOut)
-    meta = (("op_kind", op), ("numel", max(1, int(numel))), ("alpha", float(alpha)), ("beta", float(beta)), ("epilogue_ops", eops)) + ((("y_mod", eff_bmod),) if eff_bmod > 0 else ())
+    meta = (("op_kind", op), ("numel", int(numel)), ("alpha", float(alpha)), ("beta", float(beta)), ("epilogue_ops", eops)) + ((("y_mod", eff_bmod),) if eff_bmod > 0 else ())
     return TileMonoidProgram(name or f"pointwise_{op}_r{R}_c{C}", "pointwise", 1, R, C, 1, inputs, fold, ep, pw_op, metadata=meta)
 
 def lift_rope_to_tile_ir(
@@ -1632,7 +1641,12 @@ def _evaluate_candidate_plan(
         fl = (elem_alu + elem_sfu) * n_work
         t_comp = ((elem_alu * n_work) / (alu_tf * occ_eff * wave_eff * 1e6)) + ((elem_sfu * n_work) / (sfu_tf * occ_eff * wave_eff * 1e6))
         ot = prog.epilogue.out_type
-        in_read_b = float(sum(math.prod(max(1, int(d)) for d in i.shape) * _domain_avg_bpe(i.domain) for i in prog.inputs))
+        def read_elements(operand):
+            count = math.prod(max(1, int(d)) for d in operand.shape)
+            if isinstance(prog.op, PointwiseOp) and operand.layout is not None:
+                count = min(count, operand.layout.footprint_elements)
+            return count
+        in_read_b = float(sum(read_elements(i) * _domain_avg_bpe(i.domain) for i in prog.inputs))
         is_2pass_pr = m.get("scale_mode", ScaleGranularity.NONE) == ScaleGranularity.PER_ROW
         tot_b = (in_read_b * (1.0 if (not is_2pass_pr or use_tg_cache) else 2.0)) + (math.prod(max(1, int(d)) for d in ot.shape) * _domain_avg_bpe(ot.domain) if ot else float(prog.batch * prog.m * prog.n) * 2.0)
         ai = fl / max(1.0, tot_b)
@@ -1857,6 +1871,15 @@ def _evaluate_candidate_plan(
     cb_g_out = fp_contract.codebook_group_dim if (fp_contract is not None and exec_mode == ExecutionMode.CODEBOOK_SPACE) else 1
     tag = f"{lowering_isa.value}_{exec_cd}_{bm}x{bn}x{bk}_s{stages}_sg{num_subgroups}_sk{sp}{'_qreg' if q_in_regs else ''}{'_tgc' if use_tg_cache else ''}{f'_cb{cb_s_out}g{cb_g_out}' if cb_s_out > 0 else ''}{f'_sm{skip_blk_out}' if skip_blk_out > 0 else ''}"
     return ParetoTilePlan(tag, bm, bn, bk, stages, num_subgroups, sp, q_in_regs, bits, base, shift, sram_b, est_regs, active_tgs, total_tgs, round(ai, 2), round(l_us + max(t_comp, t_mem, t_dep_us) + t_l2_ov + t_tg_setup_us + t_comb + sync_c.t_inter_die_us, 3), _cu_supports_hw_oob_zero(cu), deg, exec_mode, lowering_isa, exec_cd, lut_b, warp_grid, vector_lanes, use_vec_4sg, sync_c, use_tg_cache, vec_pub, full_dv_resident, skip_blk_out, cb_s_out, cb_g_out, (ref.tile_m, ref.tile_n, cu.warp_size) if ref else (0, 0, 0))
+
+def price_pointwise_layout(prog: TileMonoidProgram, node: NodeArch, tile: ParetoTilePlan) -> ParetoTilePlan:
+    """Price the selected launch geometry with its actual operand layouts."""
+    plan = _evaluate_candidate_plan(
+        prog, node, tile.bm, tile.bn, tile.bk, tile.stages, tile.num_subgroups, tile.q_in_regs,
+        split_override=tile.split_factor, exec_mode=tile.exec_mode, lowering_isa=tile.lowering_isa,
+        exec_codomain_override=tile.exec_codomain, use_tg_cache=tile.use_tg_cache)
+    return plan if plan is not None else tile
+
 
 _AddPlanFn = Callable[..., None]
 

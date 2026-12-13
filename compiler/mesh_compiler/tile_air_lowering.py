@@ -2500,7 +2500,7 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
     if not isinstance(pw_op, PointwiseOp):
         raise TypeError(f"Expected PointwiseOp for AIR pointwise kernel, got {type(prog.op).__name__}")
     meta = dict(prog.metadata)
-    numel = max(1, int(meta.get("numel", int(prog.batch) * int(prog.m) * int(prog.n))))
+    numel = int(meta.get("numel", prog.batch * prog.m * prog.n))
     in_vars = pw_op.input_vars
     n_in = len(in_vars)
     _buf_pool = ("X", "Y", "U", "V")
