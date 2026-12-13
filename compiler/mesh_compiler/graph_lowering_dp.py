@@ -737,7 +737,13 @@ def estimate_seam_transition_us(
             alu_us += _alu(float(n_el) * 2.0, derive_codec_bw(node, codec_expr_structure(dst_state.codec), basis_hoisted=not (dst_state.is_fwht64 and not src_state.is_fwht64))[0])
     if producer_supports_fused_epilogue and not src_state.is_quantized and not (src_state.basis != dst_state.basis and (src_state.is_rope or dst_state.is_rope)):
         return (round(alu_us + prem_pen, 4), True, _describe_seam_change(src_state, dst_state, fused=True))
-    return (round(float(node.launch_alpha_us) + max((b_in + b_out) / bw, alu_us) + prem_pen, 4), False, _describe_seam_change(src_state, dst_state, fused=False))
+    # A standalone conversion has one stage of outstanding cache lines. Tiny maps
+    # cannot use the full chip bandwidth with only a few active warps.
+    cu = node.primary_cu
+    outstanding = math.ceil(n_el / cu.warp_size) * cu.cacheline_bytes
+    bw = min(bw, outstanding * 1e3 / max(1.0, node.primary_die.dram_latency_ns))
+    traffic = sum(math.ceil(size / cu.cacheline_bytes) * cu.cacheline_bytes for size in (b_in, b_out))
+    return (round(float(node.launch_alpha_us) + max(traffic / bw, alu_us) + prem_pen, 4), False, _describe_seam_change(src_state, dst_state, fused=False))
 
 
 def _seam_materialized_bytes(src: PhysicalEdgeRepr, dst: PhysicalEdgeRepr, num_elems: int) -> int:
@@ -1455,13 +1461,25 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
     if isinstance(op, Stream2COp):
         ib = "fwht64" if in_state.is_fwht64 else "id"
         qd, vd = MixedTensorDomain.uniform(spec.d_k, ia, basis=ib), MixedTensorDomain.uniform(spec.d_v, ia, basis=ib)
+        def finish_stream(program: TileMonoidProgram) -> TileMonoidProgram:
+            out = program.epilogue.out_type
+            if out is not None:
+                layout = out.layout
+                if layout is not None:
+                    size = ATOM_STORAGE[oa].buffer.byte_width
+                    layout = dc_replace(layout, elem_bytes=size, offset_bytes=layout.offset_bytes // layout.elem_bytes * size)
+                dom = MixedTensorDomain.uniform(spec.d_v, oa, basis="fwht64" if out_state.is_fwht64 else "id")
+                out = dc_replace(out, domain=dom, layout=layout)
+                program = dc_replace(program, epilogue=dc_replace(program.epilogue, out_type=out))
+            return _apply_preserved_program_fields(program, spec, in_state)
+
         tp = spec.attached_program
         if tp is not None and tp.indirect_domain is not None:
             q = dc_replace(tp.inputs[0], domain=qd)
             fold = dc_replace(tp.fold, body=tuple(
                 dc_replace(item, lhs=q) if isinstance(item, ContractNode) and item.lhs == tp.inputs[0] else item
                 for item in tp.fold.body))
-            return _apply_preserved_program_fields(dc_replace(tp, inputs=(q, *tp.inputs[1:]), fold=fold), spec, in_state)
+            return finish_stream(dc_replace(tp, inputs=(q, *tp.inputs[1:]), fold=fold))
         if spec.attached_softmax is not None:
             sc_eff = dc_replace(spec.attached_softmax, q_domain=qd, k_domain=spec.attached_softmax.k_domain or qd, v_domain=spec.attached_softmax.v_domain or vd)
         else:
@@ -1472,7 +1490,7 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
                 causal_diag=int((ad.causal_diag if ad.causal_diag is not None else 1)), window_size=int((ad.window_size if ad.window_size is not None else 0)), save_lse=bool((ad.save_lse if ad.save_lse is not None else False)),
                 q_domain=qd, k_domain=qd, v_domain=vd, index_gather=ad.index_gather, adjoint_scatter=bool((ad.adjoint_scatter if ad.adjoint_scatter is not None else False)),
             )
-        return _apply_preserved_program_fields(lift_streaming_softmax_to_tile_ir(sc_eff), spec, in_state)
+        return finish_stream(lift_streaming_softmax_to_tile_ir(sc_eff))
     if isinstance(op, ScanOp):
         if op.is_single_step:
             dec_aware = bool((ad.decay_aware if ad.decay_aware is not None else len(spec.ir_node.inputs) >= 5 and spec.ir_node.inputs[4] is not None if spec.ir_node is not None else True))
@@ -2039,6 +2057,11 @@ _DECLARED_STATES = {
 }
 
 
+def _typed_aux_output(index: int, val: IRValue | None) -> bool:
+    """Auxiliary results such as LSE and indices have their own storage type."""
+    return index > 0 and val is not None and val.mg_dtype in (MG_DTYPE_F32, MG_DTYPE_I32, MG_DTYPE_U32)
+
+
 def declared_edge_state(val: IRValue) -> PhysicalEdgeRepr:
     if _val_is_zero(val): return STD_ZERO_STATE
     expr = val.codec_expr
@@ -2349,7 +2372,9 @@ def solve_graph_lowering_plan(
         if pinned_edge_states:
             p_in_vals = [pinned_edge_states[nm] for nm in nd.inputs if nm is not None and nm in pinned_edge_states and not _is_weight_value(ir_graph.values.get(nm))]
             p_in = p_in_vals[0] if p_in_vals else None
-            p_out_vals = [(nm, pinned_edge_states[nm]) for nm in nd.outputs if nm is not None and nm in pinned_edge_states and pinned_edge_states[nm] != STD_ZERO_STATE]
+            p_out_vals = [(nm, pinned_edge_states[nm]) for oi, nm in enumerate(nd.outputs)
+                          if nm is not None and nm in pinned_edge_states and pinned_edge_states[nm] != STD_ZERO_STATE
+                          and not _typed_aux_output(oi, ir_graph.values.get(nm))]
             uniq_p_out = list(dict.fromkeys(st for _, st in p_out_vals))
             if len(uniq_p_out) > 1:
                 raise ValueError(f"Conflicting pinned_edge_states on outputs of node {sp.node_id!r}: " + ", ".join(f"{nm}={st.pretty()}" for nm, st in p_out_vals))
@@ -5567,7 +5592,7 @@ def _lower_physical_graph(
             can_pack_out = _supports_stream_ext(sp.op) or (isinstance(sp.op, ContractOp) and eo.is_radix_packed)
             pk_sh, pk_el = _packed_shape(osh, oel, int(eo.radix_pack[0]) if can_pack_out else 1)
             ov = mg.values.get(onm)
-            is_aux_typed_out = (oi_out >= 1 and ov is not None and (isinstance(sp.op, TransferOp) or int(ov.mg_dtype) in (2, 3, 4)) and (int(ov.mg_dtype) == 2 and not eo.is_f32 or int(ov.mg_dtype) in (3, 4)))
+            is_aux_typed_out = _typed_aux_output(oi_out, ov)
             eff_edge_st = declared_edge_state(ov) if (ov is not None and ((isinstance(sp.op, IndexMapOp) and (int(ov.mg_dtype) in (3, 4) or (sp.index_pullback is None and not sp.index_map_preserves_last_axis))) or is_aux_typed_out)) else eo
             _reg_edge(onm, pk_sh, pk_el, eff_edge_st, sp.node_id, est_idx[u])
             is_comp_out = isinstance(

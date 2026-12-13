@@ -1394,7 +1394,7 @@ def emit_attention_cache_tile(
     """Stage just the current columns, addressing the source in full logical rows."""
     em = _AirFuncEmitter(name)
     tag = operand.lower()
-    em.cur_block = "do_qk" if operand == "K" else "do_pv"
+    em.cur_block = "do_qk" if operand == "K" else "sync_rc"
     ind, meta = prog.indirect_domain, dict(prog.metadata)
     dual = prog.dual_view_kv if micro is None else None
     pitch = max(prog.attention_dims) if dual else width
@@ -1520,7 +1520,9 @@ def emit_attention_cache_tile(
     else:
         vec = math.gcd(8, pitch, width, tile)
         em.emit_for_loop("%tid", em.i32_mul("%k_len", tile // vec, tag + "count"), threads, copy, pfx=tag + "copy")
-    em.barrier()
+    # V shares the row-state publication barrier in the caller.
+    if operand == "K":
+        em.barrier()
     em.emit(f"  %{tag}_i8 = bitcast [{capacity} x bfloat] addrspace(3)* {cache} to i8 addrspace(3)*")
     return "\n".join(em.lines)
 

@@ -1608,7 +1608,7 @@ def _evaluate_candidate_plan(
                 # Resident groups can hide dependency latency but share the same SRAM ports.
                 stage_us = (total_tgs * serial_steps * stage_bytes /
                             (node.total_cus * cu.sram_bw_bytes_per_cycle * cu.clock_ghz * 1e3))
-                cycles = (3 + 2 * chunks) * cu.barrier_latency_cycles + (chunks + 2) * cu.mma_latency_cycles
+                cycles = (2 + 2 * chunks) * cu.barrier_latency_cycles + (chunks + 2) * cu.mma_latency_cycles
             else:
                 cycles = cu.l1_latency_ns * cu.clock_ghz + cu.barrier_latency_cycles
             l2_us = l2_bytes / (sum(d.l2_bw_gbs for d in node.dies) * chip_bw_frac * 1e3)
