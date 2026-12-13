@@ -182,9 +182,10 @@ FP4_E2M1_MAG: tuple[float, ...] = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 FP4_E2M1_MID: tuple[float, ...] = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 FP4_E2M1_LUT: tuple[float, ...] = FP4_E2M1_MAG + tuple(-x for x in FP4_E2M1_MAG)
 FP4_E2M1_PACKED_2X_U32: int = 0xC8643210
-STREAM_LUT2_I8_DEFAULT: tuple[int, int, int, int] = (-127, -42, 42, 127)
-STREAM_I8_LEVELS = {1: (-127, 127), 2: STREAM_LUT2_I8_DEFAULT,
-                    4: tuple(round(x * 127) for x in SYM_UNIFORM_16)}
+STREAM_F32_LEVELS = {1: (-1.0, 1.0), 2: SYM_UNIFORM_4, 4: SYM_UNIFORM_16,
+                     **{b: tuple(2 * i / ((1 << b) - 1) - 1 for i in range(1 << b)) for b in (3, 6)}}
+STREAM_I8_LEVELS = {b: tuple(round(x * 127) for x in levels) for b, levels in STREAM_F32_LEVELS.items()}
+STREAM_LUT2_I8_DEFAULT = STREAM_I8_LEVELS[2]
 DYADIC_LUT2_I8: tuple[int, int, int, int] = (-64, 0, 32, 64)
 
 

@@ -19,8 +19,8 @@ from . import codec_algebra as ca
 from .scaled_tiles import ScaledTiles
 from .tile_codec import tensor_byte_view
 from .abi_schema import (
-    EDGE_BUFFER_ALIGN_BYTES, FP4_E2M1_LUT as _FP4_LUT, SYM_UNIFORM_16, SYM_UNIFORM_4,
-    STREAM_I8_LEVELS, align_up_bytes, ane_convolution_layout,
+    EDGE_BUFFER_ALIGN_BYTES, FP4_E2M1_LUT as _FP4_LUT, SYM_UNIFORM_16,
+    STREAM_F32_LEVELS, STREAM_I8_LEVELS, align_up_bytes, ane_convolution_layout,
 )
 from .codec_algebra import (
     RAD_FWHT64_BASIS, AtomId, AtomKind, BasisKind, CodecDescriptor, CodecExpr, DataDomain,
@@ -600,16 +600,19 @@ def _quantize_atom_2d(
 
 
 def _pack_index_bits(idxs: torch.Tensor, b: int, n: int, nb: int) -> torch.Tensor:
-    if b == 2:
-        i4 = idxs.to(torch.uint8).reshape(n, nb, 16, 4)
-        return (i4[..., 0] & 3) | ((i4[..., 1] & 3) << 2) | ((i4[..., 2] & 3) << 4) | ((i4[..., 3] & 3) << 6)
-    if b == 1:
-        i8 = idxs.to(torch.uint8).reshape(n, nb, 8, 8)
-        pk = (i8[..., 0] & 1)
-        for bi in range(1, 8):
-            pk = pk | ((i8[..., bi] & 1) << bi)
-        return pk
-    return _pack_nib4(idxs, n, nb * 32)
+    if b == 4:
+        return _pack_nib4(idxs, n, nb * 32)
+    codes = idxs.to(torch.uint8).reshape(n, nb, 64) & ((1 << b) - 1)
+    if b in (3, 6):
+        if b == 3:
+            codes = codes[..., ::2] | (codes[..., 1::2] << 3)
+        x, y, z, w = codes.reshape(n, nb, -1, 4).unbind(-1)
+        return torch.stack((x | (y << 6), (y >> 2) | (z << 4), (z >> 4) | (w << 2)), dim=-1).flatten(-2)
+    group = 8 // b
+    packed = codes[..., ::group]
+    for i in range(1, group):
+        packed = packed | (codes[..., i::group] << (i * b))
+    return packed
 
 
 def _quantize_stream_lut_2d(
@@ -620,8 +623,7 @@ def _quantize_stream_lut_2d(
     """Single canonical 1-stage / multi-stage RVQ StreamLut quantizer shared by packers and moment calibration."""
     n, k = int(wf.shape[0]), int(wf.shape[1])
     nb, b, st_n = k // 64, int(bits_per_index), max(1, int(stages))
-    is_i8 = is_i8 and b in STREAM_I8_LEVELS
-    levels = STREAM_I8_LEVELS[b] if is_i8 else (SYM_UNIFORM_4 if b == 2 else SYM_UNIFORM_16[:1 << b])
+    levels = (STREAM_I8_LEVELS if is_i8 else STREAM_F32_LEVELS)[b]
     lut = torch.tensor(levels, dtype=torch.int8 if is_i8 else torch.float32, device=wf.device)
     mult = 1.0 / max(map(abs, levels))
     streams: dict[str, torch.Tensor] = {}

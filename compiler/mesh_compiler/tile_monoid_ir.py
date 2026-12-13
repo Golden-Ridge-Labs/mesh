@@ -37,7 +37,7 @@ from .basis_gauge_types import (
 )
 from .contract_ir import (
     ATOM_STORAGE, CODOMAIN_TO_ATOM,
-    MixedTensorDomain, StratumSpec, StreamingSoftmaxContract, TensorAtom,
+    IndexGatherSpec, MixedTensorDomain, StratumSpec, StreamingSoftmaxContract, TensorAtom,
     TensorContract, row_major_strides, validate_library_compute_atom,
 )
 from .fabric_flow_ir import (
@@ -948,6 +948,7 @@ def lift_paged_attention_to_tile_ir(
     d_v: int | None = None, scale: float | None = None, atom: TensorAtom = TensorAtom.BF16, kv_atom: TensorAtom | None = None,
     fp_contract: FpContract = FpContract.FMA_FUSED, offsets_buf: str = "kv_cu_seqlens",
     counts_buf: str = "kv_seq_lens", page_table_buf: str = "block_tables", name: str | None = None,
+    index_gather: IndexGatherSpec | None = None,
 ) -> TileMonoidProgram:
     B, Hq, Hkv, D, S, P, Q = max(1, int(batch)), max(1, int(num_q_heads)), max(1, int(num_kv_heads)), max(1, int(head_dim)), max(1, int(max_seq_len)), max(1, int(page_size)), max(1, int(q_len))
     V = int(d_v or D)
@@ -961,6 +962,8 @@ def lift_paged_attention_to_tile_ir(
     ep = EpilogueNode("paged_norm_lse", ("acc_o", "row_max", "row_sum"), "normalize_lse", (("save_lse", bool(save_lse)), ("paged_kv", True), ("page_size", P)), tO)
     ind = IndirectTileDomain("paged_kv", B, RaggedExtent(offsets_buf, counts_buf, S, B * S), page_table_buf, P, page_table_buf, "", "forward")
     meta = (("batch_seqs", B), ("num_q_heads", Hq), ("num_kv_heads", Hkv), ("gqa_ratio", max(1, Hq // Hkv)), ("D_k", D), ("D_v", V), ("max_seq_len", S), ("page_size", P), ("max_pages_per_seq", math.ceil(S / P)), ("causal", bool(causal)), ("window_size", int(window_size)), ("softcap", float(softcap)), ("save_lse", bool(save_lse)), ("p_atom", int(pa)))
+    if index_gather is not None:
+        meta += (("index_gather", index_gather),)
     return TileMonoidProgram(name or f"paged_attn_b{B}_hq{Hq}_hkv{Hkv}_d{D}_s{S}_p{P}", "paged_attention", tb, Q, V, S, (tQ, tK, tV), fold, ep, Stream2COp(combine=ONLINE_SOFTMAX_COMBINE_IR, has_index_gather=True), metadata=meta, indirect_domain=ind)
 
 # 4. IR -> IR Elaboration Passes (Strata, Split-Reduce, Affine, Swizzle, Tokens)

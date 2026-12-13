@@ -1323,41 +1323,14 @@ class AirSsaBackend:
         return f"%{tag}_out"
 
     def _emit_compact_byte_val(self, ua: str, ub: str, bi_i32: str, lo: int, hi: int, bw: int, tag: str, out: list[str]) -> str:
-        """Assemble packed byte at offset bi_i32 for arbitrary (lo, hi) and bw in (2, 4, 6, 8)."""
-        if bw == 8:
-            out.append(f"  %{tag}_g0 = add nuw i32 {bi_i32}, {lo}")
-            v0 = self._gather_warp_elem(ua, ub, f"%{tag}_g0", hi, f"{tag}_e0", out)
-            out.append(f"  %{tag}_by = and i32 {v0}, 255")
-            return f"%{tag}_by"
-        if bw == 4:
-            out.append(f"  %{tag}_d0 = shl nuw i32 {bi_i32}, 1\n  %{tag}_g0 = add nuw i32 %{tag}_d0, {lo}\n  %{tag}_g1 = add nuw i32 %{tag}_g0, 1")
-            v0 = self._gather_warp_elem(ua, ub, f"%{tag}_g0", hi, f"{tag}_e0", out)
-            v1 = self._gather_warp_elem(ua, ub, f"%{tag}_g1", hi, f"{tag}_e1", out)
-            out.append(f"  %{tag}_m0 = and i32 {v0}, 15\n  %{tag}_m1 = and i32 {v1}, 15\n  %{tag}_s1 = shl nuw i32 %{tag}_m1, 4\n  %{tag}_by = or i32 %{tag}_m0, %{tag}_s1")
-            return f"%{tag}_by"
-        if bw == 2:
-            out.append(f"  %{tag}_d0 = shl nuw i32 {bi_i32}, 2")
-            acc = "0"
-            for k in range(4):
-                out.append(f"  %{tag}_g{k} = add nuw i32 %{tag}_d0, {lo + k}")
-                vk = self._gather_warp_elem(ua, ub, f"%{tag}_g{k}", hi, f"{tag}_e{k}", out)
-                out.append(f"  %{tag}_m{k} = and i32 {vk}, 3\n  %{tag}_s{k} = shl nuw i32 %{tag}_m{k}, {2 * k}\n  %{tag}_a{k} = or i32 {acc}, %{tag}_s{k}")
-                acc = f"%{tag}_a{k}"
-            return acc
-        # bw == 6: bit offset = 8 * bi; overlaps at most two 6-bit elements d0 = (8*bi)//6, d1 = d0 + 1
-        out.append(
-            f"  %{tag}_bp = shl nuw i32 {bi_i32}, 3\n  %{tag}_d0 = udiv i32 %{tag}_bp, 6\n"
-            f"  %{tag}_m6 = mul nuw i32 %{tag}_d0, 6\n  %{tag}_sh = sub nuw i32 %{tag}_bp, %{tag}_m6\n"
-            f"  %{tag}_rsh = sub nuw i32 6, %{tag}_sh\n"
-            f"  %{tag}_g0 = add nuw i32 %{tag}_d0, {lo}\n  %{tag}_g1 = add nuw i32 %{tag}_g0, 1"
-        )
-        v0 = self._gather_warp_elem(ua, ub, f"%{tag}_g0", hi, f"{tag}_e0", out)
-        v1 = self._gather_warp_elem(ua, ub, f"%{tag}_g1", hi, f"{tag}_e1", out)
-        out.append(
-            f"  %{tag}_m0 = and i32 {v0}, 63\n  %{tag}_m1 = and i32 {v1}, 63\n"
-            f"  %{tag}_lo = lshr i32 %{tag}_m0, %{tag}_sh\n  %{tag}_hi = shl i32 %{tag}_m1, %{tag}_rsh\n"
-            f"  %{tag}_or = or i32 %{tag}_lo, %{tag}_hi\n  %{tag}_by = and i32 %{tag}_or, 255"
-        )
+        out.append(f"  %{tag}_bp = shl nuw i32 {bi_i32}, 3\n  %{tag}_d0 = udiv i32 %{tag}_bp, {bw}\n  %{tag}_sh = urem i32 %{tag}_bp, {bw}")
+        acc = "0"
+        for k in range(math.ceil((8 + bw - math.gcd(8, bw)) / bw)):
+            out.append(f"  %{tag}_g{k} = add nuw i32 %{tag}_d0, {lo + k}")
+            vk = self._gather_warp_elem(ua, ub, f"%{tag}_g{k}", hi, f"{tag}_e{k}", out)
+            out.append(f"  %{tag}_m{k} = and i32 {vk}, {(1 << bw) - 1}\n  %{tag}_s{k} = shl nuw i32 %{tag}_m{k}, {bw * k}\n  %{tag}_a{k} = or i32 {acc}, %{tag}_s{k}")
+            acc = f"%{tag}_a{k}"
+        out.append(f"  %{tag}_sr = lshr i32 {acc}, %{tag}_sh\n  %{tag}_by = and i32 %{tag}_sr, 255")
         return f"%{tag}_by"
 
     def _store_u8_arr_exact(self, buf_name: str, vals: list[str], tag: str, out: list[str]) -> None:
@@ -1483,8 +1456,12 @@ class AirSsaBackend:
             bp8, (sb, lm, sm, bw, vm) = self._ptr_as(op.buf_name, "i8", f"{q}_b8", out), ((2, 3, 1, 1, 1) if pk == Packing.PACKED_B1 else (1, 1, 2, 2, 3))
             out.append(f"  %{q}_by = lshr i32 {lv}, {sb}\n  %{q}_by64 = zext i32 %{q}_by to i64\n" + _air_gep_load("i8", bp8, f"%{q}_by64", f"%{q}_p", f"%{q}_byte", 1) + f"\n  %{q}_u = zext i8 %{q}_byte to i32\n  %{q}_m = and i32 {lv}, {lm}\n  %{q}_s0 = shl i32 %{q}_m, {sm}\n  %{q}_s1 = add nuw i32 %{q}_s0, {bw}\n  %{q}_r0 = lshr i32 %{q}_u, %{q}_s0\n  %{q}_r1 = lshr i32 %{q}_u, %{q}_s1\n  {va} = and i32 %{q}_r0, {vm}\n  {vb} = and i32 %{q}_r1, {vm}")
         elif pk == Packing.PACKED_B3:
-            bp8 = self._ptr_as(op.buf_name, "i8", f"{q}_b8", out)
-            out.append(f"  %{q}_bt = mul nuw i32 {lv}, 6\n  %{q}_by = lshr i32 %{q}_bt, 3\n  %{q}_s0 = and i32 %{q}_bt, 7\n  %{q}_s1 = add nuw i32 %{q}_s0, 3\n  %{q}_b64 = zext i32 %{q}_by to i64\n  %{q}_b1 = add nuw i64 %{q}_b64, 1\n" + _air_gep_load("i8", bp8, f"%{q}_b64", f"%{q}_p0", f"%{q}_r0", 1) + "\n" + _air_gep_load("i8", bp8, f"%{q}_b1", f"%{q}_p1", f"%{q}_r1", 1) + f"\n  %{q}_z0 = zext i8 %{q}_r0 to i32\n  %{q}_z1 = zext i8 %{q}_r1 to i32\n  %{q}_z1s = shl i32 %{q}_z1, 8\n  %{q}_w = or i32 %{q}_z0, %{q}_z1s\n  %{q}_x0 = lshr i32 %{q}_w, %{q}_s0\n  %{q}_x1 = lshr i32 %{q}_w, %{q}_s1\n  {va} = and i32 %{q}_x0, 7\n  {vb} = and i32 %{q}_x1, 7")
+            out.append(f"  %{q}_bt = mul nuw i32 {lv}, 6\n  %{q}_by = lshr i32 %{q}_bt, 3\n  %{q}_sh = and i32 %{q}_bt, 7\n"
+                       f"  %{q}_cross = icmp ugt i32 %{q}_sh, 2\n  %{q}_step = zext i1 %{q}_cross to i32\n  %{q}_next = add nuw i32 %{q}_by, %{q}_step")
+            lo = self._load_u8(op.buf_name, f"%{q}_by", f"{q}_lo", out)
+            hi = self._load_u8(op.buf_name, f"%{q}_next", f"{q}_hi", out)
+            out.append(f"  %{q}_hs = shl i32 {hi}, 8\n  %{q}_w = or i32 {lo}, %{q}_hs\n  %{q}_pair = lshr i32 %{q}_w, %{q}_sh\n"
+                       f"  {va} = and i32 %{q}_pair, 7\n  %{q}_odd = lshr i32 %{q}_pair, 3\n  {vb} = and i32 %{q}_odd, 7")
         elif pk == Packing.NIBBLE:
             bp8 = self._ptr_as(op.buf_name, "i8", f"{q}_b8", out)
             out.append(_air_gep_load("i8", bp8, f"%{p}_lane64", f"%{q}_p", f"%{q}_byte", 1) + f"\n  %{q}_u = zext i8 %{q}_byte to i32\n  {va} = and i32 %{q}_u, 15\n  %{q}_h = lshr i32 %{q}_u, 4\n  {vb} = and i32 %{q}_h, 15")
@@ -1669,7 +1646,10 @@ class AirSsaBackend:
                 if ak == MicroAtom.LUT_I8: out.append(_air_gep_load("i8", ps, ix, f"%{q}_lp{i}", f"%{q}_lv{i}", 1, as_s) + f"\n  {v} = sitofp i8 %{q}_lv{i} to float")
                 else: out.append(_air_gep_load("float", ps, ix, f"%{q}_lp{i}", v, 4, as_s))
         elif ak in (MicroAtom.LUT16, MicroAtom.LUT_I8) and not op.lut_buf:
-            if int(op.lut_entries) == 4:
+            if op.lut_entries in (2, 8, 64):
+                for i, src, dst in ((0, sa, va), (1, sb, vb)):
+                    out.append(f"  %{q}_ix{i} = uitofp i32 {src} to float\n  %{q}_norm{i} = fmul fast float %{q}_ix{i}, {_air_f32_hex(2 / (op.lut_entries - 1))}\n  {dst} = fsub fast float %{q}_norm{i}, 1.000000e+00")
+            elif int(op.lut_entries) == 4:
                 h0, h1 = _air_f32_hex(_SYM_UNIFORM_4_MAG[0]), _air_f32_hex(_SYM_UNIFORM_4_MAG[1])
                 for i, s, v in ((0, sa, va), (1, sb, vb)):
                     out.append(
@@ -2109,7 +2089,7 @@ class AirSsaBackend:
 
     def _emit_pack_store(self, ua: str, ub: str, out_buf: str, pk: Packing, p: str, q: str, out: list[str], *, lane_offset: int = 0, stratum_width: int = 64) -> None:
         lv = self.lane_var
-        if 0 < int(stratum_width) < 64:
+        if 0 < int(stratum_width) < 64 or pk in (Packing.PACKED_B1, Packing.PACKED_B3):
             lo_c, w_s = int(lane_offset), int(stratum_width)
             hi_c = lo_c + w_s
             if pk in (Packing.U16, Packing.U32):
@@ -2123,7 +2103,7 @@ class AirSsaBackend:
                     pre = f"{tr_ir}  %{q}_cd{idx_k} = sub nuw i32 {ev_k}, {lo_c}\n  %{q}_ci{idx_k} = zext i32 %{q}_cd{idx_k} to i64"
                     self._emit_guarded_store(f"%{q}_cin{idx_k}", out_buf, ty, al, pre, f"%{q}_cv{idx_k}" if ty != "i32" else uv_k, f"%{q}_ci{idx_k}", f"{q}_cw{idx_k}", out)
                 return
-            bw_pk = {Packing.BYTE: 8, Packing.NIBBLE: 4, Packing.PACKED_B2: 2, Packing.PACKED6_3W8L: 6}.get(pk, 8)
+            bw_pk = next((bits for bits, packing in _BITS_TO_PACKING.items() if packing == pk), 8)
             bb_ws = max(1, (w_s * bw_pk + 7) // 8)
             if self.coherent:
                 # Coherent i16 pair stores: n_words <= 32, every lane t < n_words writes exact 2-byte aligned word.
@@ -2719,7 +2699,17 @@ class AirSsaBackend:
             else:
                 out.append(f"  %{q}_na = fadd fast float {na_v}, 0.000000e+00\n  %{q}_nb = fadd fast float {nb_v}, 0.000000e+00")
                 na_v, nb_v = f"%{q}_na", f"%{q}_nb"
-            if int(op.lut_entries) == 4:
+            if op.lut_entries in (2, 8, 64):
+                us, lrs = [], []
+                for i, nv in enumerate((na_v, nb_v)):
+                    out.append(f"  %{q}_pos{i} = fadd fast float {nv}, 1.000000e+00\n"
+                               f"  %{q}_ix{i} = fmul fast float %{q}_pos{i}, {_air_f32_hex((op.lut_entries - 1) / 2)}\n"
+                               f"  %{q}_rn{i} = call fast float @air.fast_rint.f32(float %{q}_ix{i}) #11\n"
+                               f"  %{q}_u{i} = fptoui float %{q}_rn{i} to i32\n"
+                               f"  %{q}_norm{i} = fmul fast float %{q}_rn{i}, {_air_f32_hex(2 / (op.lut_entries - 1))}\n"
+                               f"  %{q}_lr{i} = fsub fast float %{q}_norm{i}, 1.000000e+00")
+                    us.append(f"%{q}_u{i}"); lrs.append(f"%{q}_lr{i}")
+            elif int(op.lut_entries) == 4:
                 hmid, h0, h1 = _air_f32_hex(_SYM_UNIFORM_4_MID), _air_f32_hex(_SYM_UNIFORM_4_MAG[0]), _air_f32_hex(_SYM_UNIFORM_4_MAG[1])
                 us, lrs = [], []
                 for i, nv in ((0, na_v), (1, nb_v)):
@@ -2993,7 +2983,7 @@ class CudaBackend:
             sh_b, lm, sm, bw, vm = (2, 3, 2, 1, 1) if pk == Packing.PACKED_B1 else (1, 1, 4, 2, 3)
             out.append(f"    uint32_t {q}_r = {op.buf_name}[lane >> {sh_b}u], {q}_s = (lane & {lm}u) * {sm}u;\n    uint32_t {va} = ({q}_r >> {q}_s) & {vm}u, {vb} = ({q}_r >> ({q}_s + {bw}u)) & {vm}u;")
         elif pk == Packing.PACKED_B3:
-            out.append(f"    uint32_t {q}_bit = lane * 6u, {q}_by = {q}_bit >> 3u, {q}_s = {q}_bit & 7u;\n    uint32_t {q}_w = (uint32_t){op.buf_name}[{q}_by] | ((uint32_t){op.buf_name}[{q}_by + 1u] << 8u);\n    uint32_t {va} = ({q}_w >> {q}_s) & 7u, {vb} = ({q}_w >> ({q}_s + 3u)) & 7u;")
+            out.append(f"    uint32_t {q}_bit = lane * 6u, {q}_by = {q}_bit >> 3u, {q}_s = {q}_bit & 7u;\n    uint32_t {q}_w = (uint32_t){op.buf_name}[{q}_by] | ((uint32_t){op.buf_name}[{q}_by + ({q}_s > 2u)] << 8u);\n    uint32_t {va} = ({q}_w >> {q}_s) & 7u, {vb} = ({q}_w >> ({q}_s + 3u)) & 7u;")
         elif pk == Packing.NIBBLE:
             out.append(f"    uint32_t {q}_r = {op.buf_name}[lane];\n    uint32_t {va} = {q}_r & 0xFu, {vb} = ({q}_r >> 4u) & 0xFu;")
         elif pk == Packing.PACKED6_3W8L:

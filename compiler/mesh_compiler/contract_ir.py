@@ -390,6 +390,10 @@ class IndexGatherSpec:
     far_bias_mode: int = 0
     k_base: int = 0
 
+    def paged_extents(self, kv_len: int, q_len: int) -> tuple[int, int]:
+        context = self.ctx_len or kv_len
+        return context, context + (min(q_len, max(0, kv_len - context)) if self.has_self_kv else 0)
+
     @property
     def topology_id(self) -> int:
         tbl = {"parallel": 0, "causal": 1, "block_recurrent": 2}

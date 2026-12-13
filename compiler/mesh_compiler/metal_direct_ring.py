@@ -2119,7 +2119,7 @@ def compile_mesh0_aot_collective_metallib(
         resolved_cir = BUILTIN_COMBINE_IRS.get(mk)
         if resolved_cir is None:
             raise ValueError(f"Unsupported AOT monoid_kind={monoid_kind!r}")
-    if await_mode not in (AwaitMode.REDUCE, AwaitMode.REDUCE_RX_ONLY, AwaitMode.GATHER, AwaitMode.COPY_RX, AwaitMode.COPY_LOCAL): raise ValueError(f"Unsupported AOT await_mode={await_mode!r}")
+    await_mode = AwaitMode(await_mode)
     if wc not in (ATOM_WIRE_BF16, ATOM_FP32) and not is_compressed_wire_codec(wc): raise ValueError(f"Unsupported AOT wire_codec={wire_codec!r}")
     if ob not in ("id", "fwht64_i8", "fwht64_bf16"): raise ValueError(f"Unsupported AOT out_basis={out_basis!r}; expected 'id', 'fwht64_i8', or 'fwht64_bf16'")
     if is_compressed_wire_codec(wc) and (is_f32 or is_general_monoid or (await_mode in (AwaitMode.REDUCE, AwaitMode.REDUCE_RX_ONLY) and mk != MonoidKind.SUM) or await_mode in (AwaitMode.GATHER, AwaitMode.COPY_LOCAL)):
@@ -2154,9 +2154,17 @@ def compile_mesh0_aot_collective_metallib(
         return f"{ifw_ir}\n{_emit_bfloat_guarded_store_pair(iz0, iz1)}"
 
     if is_comp:
-        bpp = resolve_wire_page_spec(wc)[0]
         sp_kick, ir_kick = _emit_compressed_stage_kick_ir(kick_name, wire_codec=wc, sharded_tx=sharded_tx, sync_contract=sync_contract, rad_sign_mask=eff_rad_mask)
         f_args, f_params = _emit_fold_abi_signature("i64" if chain_pub else ("i8" if is_fwht64_i8 else "bfloat"), local_cached=local_cached, multi_peer=multi_peer, chain_pub=chain_pub, has_out_scale=is_fwht64_i8, wait_local_done=wait_local_done)
+    else:
+        sp_kick, ir_kick = _emit_stage_kick_ir(kick_name, sharded_tx=sharded_tx, sync_contract=sync_contract)
+        f_args, f_params = _emit_fold_abi_signature(out_ty, local_cached=local_cached, multi_peer=multi_peer, chain_pub=chain_pub, wait_local_done=wait_local_done, fuse_residual=eff_fuse_res, fuse_rmsnorm=eff_fuse_norm, has_res_out=eff_res_out)
+
+    if await_mode == AwaitMode.NOOP:
+        ir_fold = f"\ndefine void @{fold_name}({', '.join(f_params)}) local_unnamed_addr #0 {{\nentry:\n  ret void\n}}\n"
+        fold_threads = 32
+    elif is_comp:
+        bpp = resolve_wire_page_spec(wc)[0]
         if await_mode in (AwaitMode.REDUCE, AwaitMode.REDUCE_RX_ONLY):
             is_rx_only = await_mode == AwaitMode.REDUCE_RX_ONLY
             loc_ir, loc_p8 = ("", "") if is_rx_only else _emit_page_i8_ptr("%LOCAL_IN", "%pg_qoff", "loc")
@@ -2219,8 +2227,6 @@ def compile_mesh0_aot_collective_metallib(
         pre_ir = f"{rad_hoist_ir}{cfg_ir}{spin_ir}  %pg64 = zext i32 %group to i64\n{strip_map_ir}{ptr_setup}"
         ir_fold, fold_threads = f"\n{to_sym_c} = internal addrspace(3) global i32 undef, align 4\n" + _emit_compressed_blk_kernel(fold_name, ", ".join(f_params), pre_ir, blk_body, bpp, "aw_ok", chain_ir), 256
     elif is_general_monoid and resolved_cir is not None and await_mode in (AwaitMode.REDUCE, AwaitMode.REDUCE_RX_ONLY):
-        sp_kick, ir_kick = _emit_stage_kick_ir(kick_name, sharded_tx=sharded_tx, sync_contract=sync_contract)
-        f_args, f_params = _emit_fold_abi_signature("float", local_cached=local_cached, multi_peer=multi_peer, chain_pub=chain_pub, wait_local_done=wait_local_done)
         ir_fold = _emit_monoid_combine_aot_ir(
             fold_name, f_params, resolved_cir,
             carrier_vec_len=int(carrier_vec_len), multi_peer=multi_peer, local_cached=local_cached,
@@ -2229,8 +2235,6 @@ def compile_mesh0_aot_collective_metallib(
         )
         fold_threads = 32
     else:
-        sp_kick, ir_kick = _emit_stage_kick_ir(kick_name, sharded_tx=sharded_tx, sync_contract=sync_contract)
-        f_args, f_params = _emit_fold_abi_signature(out_ty, local_cached=local_cached, multi_peer=multi_peer, chain_pub=chain_pub, wait_local_done=wait_local_done, fuse_residual=eff_fuse_res, fuse_rmsnorm=eff_fuse_norm, has_res_out=eff_res_out)
         if eff_fuse_norm:
             ir_fold = _emit_fused_crossing_sum_norm_ir(
                 fold_name, f_params, is_f32=is_f32, out_ty=out_ty, mk=mk, multi_peer=multi_peer,

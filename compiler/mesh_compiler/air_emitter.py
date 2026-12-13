@@ -3255,24 +3255,28 @@ class AirModuleBuilder:
         sched = sc.schedule
         if sched is None:
             raise ValueError(f"emit_streaming_softmax({name!r}) requires sc.schedule (solved StreamingSoftmaxSchedule)")
-        from .tile_air_lowering import _AirFuncEmitter, _atom_llvm_ty, _codec_air_dyn_args, _out_atom, emit_attention_cache_tile
+        from .tile_air_lowering import _AirFuncEmitter, _atom_llvm_ty, _codec_air_dyn_args, _gather_token, _out_atom, emit_attention_cache_tile
         from .codec_micro_ir import lower_codec_expr
         from .codec_types import Direction
         from .basis_gauge_types import IndirectMode
         prog = sched.tile_program
         ind = getattr(prog, "indirect_domain", None)
         paged = ind is not None and ind.mode == IndirectMode.PAGED_KV
+        meta = dict(prog.metadata) if paged else {}
         codec = getattr(prog, "kv_codec", None)
         micro = lower_codec_expr(codec, direction=Direction.DECODE, skip_fwht=bool(dict(prog.metadata).get("skip_fwht"))) if codec else None
         dual = getattr(prog, "dual_view_kv", None) if micro is None else None
         staged = paged or micro is not None or dual is not None
-        if not paged and getattr(sc, "index_gather", None) is not None:
+        gather = getattr(sc, "index_gather", None) or meta.get("index_gather")
+        if not paged and gather is not None:
             raise ValueError(f"emit_streaming_softmax({name!r}) does not support index_gather; refusing to silently drop it")
         if bool(getattr(sc, "adjoint_scatter", False)):
             raise ValueError(f"emit_streaming_softmax({name!r}) does not support adjoint_scatter; refusing to silently drop it")
 
         q_dom, k_dom, v_dom = sc.q_domain or sched.q_domain, sc.k_domain or sched.k_domain, sc.v_domain or sched.v_domain
-        if q_dom is not None and (len(q_dom.strata) != 1 or q_dom.primary_atom != TensorAtom.BF16):
+        q_atom = q_dom.primary_atom if q_dom is not None else TensorAtom.BF16
+        fp32_q = q_atom == TensorAtom.FP32
+        if q_dom is not None and (len(q_dom.strata) != 1 or q_atom not in (TensorAtom.BF16, TensorAtom.FP32)):
             raise ValueError(f"emit_streaming_softmax({name!r}) unsupported q_domain={q_dom!r}; dense INT8_SYM materialization is forbidden")
         is_skv = int(num_splits) > 1
         if not micro and k_dom is not None and (len(k_dom.strata) != 1 or k_dom.primary_atom != TensorAtom.BF16):
@@ -3301,9 +3305,13 @@ class AirModuleBuilder:
                 cache_args += (("buf_r", _atom_llvm_ty(prog.inputs[2].primary_atom)[1], "W_K"),)
         if paged:
             cache_args += (("buf_r", "i32", "BLOCK_TABLES"), ("buf_r", "i32", "SEQ_LENS"))
+        if gather:
+            cache_args += (("buf_r", "i32", gather.ctx_idx_name),)
+            if gather.ctx_valid_name:
+                cache_args += (("buf_r", "i8", gather.ctx_valid_name),)
         output_atom = TensorAtom.FP32 if is_skv else (_out_atom(prog) if prog is not None else TensorAtom.BF16)
         fa_args: Tuple[Tuple[str, str, str], ...] = (
-            (("buf_r", "bfloat", "Q"), *cache_args)
+            (("buf_r", _atom_llvm_ty(q_atom)[1], "Q"), *cache_args)
             + (("buf_w", _atom_llvm_ty(output_atom)[1], "O"),)
             + ((("buf_w", "float", "LSE"),) if has_lse else ())
             + (("tid", "", "tid"), ("group_u3", "", "group"))
@@ -3330,7 +3338,9 @@ class AirModuleBuilder:
         workspace = StreamingSoftmaxWorkspace.schedule(BQ, BKV, BV, D_k, staged, extents, sram_budget_bytes, num_warps)
         cache_size = workspace.cache_elements
         chunk = workspace.dk_chunk
-        chunked = staged and chunk < D_k
+        if fp32_q:
+            chunk = min(chunk or max(extents), BKV if dual else 2 * BKV)
+        chunked = (staged or fp32_q) and chunk < D_k
         if sram_budget_bytes is not None:
             req_sram = workspace.sram_bytes
             if req_sram > int(sram_budget_bytes):
@@ -3387,7 +3397,6 @@ class AirModuleBuilder:
             cache_global = f"@_fa_cache_{name} = internal unnamed_addr addrspace(3) global [{cache_size} x bfloat] undef, align 16"
             qk_op, pv_op = _NAX_TG_RUN_BF16, _NAX_TGTG_RUN_BF16
         if paged:
-            meta = dict(prog.metadata)
             hq = meta["num_q_heads"]
             bdec_ir += f"""
   %seq = udiv i32 %bh, {hq}
@@ -3405,6 +3414,13 @@ class AirModuleBuilder:
   %pref_ok = icmp sgt i32 %prefix, 0
   %q_base = select i1 %pref_ok, i32 %prefix, i32 0"""
             kv_limit = "%len"
+            if gather:
+                ctx_len, slots = gather.paged_extents(KV_len, Q_len)
+                bdec_ir += f"""
+  %ctx_len = add i32 0, {ctx_len}
+  %ctx_base = mul nuw i64 %seq64, {ctx_len}
+  %slots = select i1 %positive, i32 {slots}, i32 0"""
+                kv_limit = "%slots"
         k_lim_ir = f"  %k_start = add i32 0, 0\n  %stop = add i32 0, {kv_limit}"
         if is_skv:
             k_lim_ir = f"""
@@ -3419,7 +3435,7 @@ class AirModuleBuilder:
         k_lim_ir += f"""
   %tail = icmp ult i32 {kv_limit}, %stop
   %valid_end = select i1 %tail, i32 {kv_limit}, i32 %stop"""
-        if sc.causal:
+        if sc.causal and not gather:
             diag = "%q_base" if paged else str(int(sc.causal_diag) - 1)
             k_lim_ir += f"""
   %anchor = add i32 %q0, {diag}
@@ -3435,7 +3451,7 @@ class AirModuleBuilder:
   %inner_limit = select i1 %all_rows, i32 %full_limit, i32 %k_end"""
         else:
             k_lim_ir += "\n  %k_end = add i32 %valid_end, 0\n  %inner_limit = add i32 %valid_end, 0"
-        full_mask = -BKV if sched.split_causal_loops and not sc.window_size else 0
+        full_mask = -BKV if sched.split_causal_loops and not sc.window_size and not gather else 0
         k_full_ir = f"  %k_full_end = and i32 %inner_limit, {full_mask}"
 
         sq_m, sq_d, sk_l, sk_d, sv_l, sv_d, so_m, so_d = (int(sc.stride_q_m), int(sc.stride_q_d), int(sc.stride_k_l), int(sc.stride_k_d), int(sc.stride_v_l), int(sc.stride_v_d), int(sc.stride_o_m), int(sc.stride_o_d))
@@ -3449,6 +3465,12 @@ class AirModuleBuilder:
 
         def _bound_mask(vin: str, vout: str, kg: str, qg: str, tag: str) -> str:
             ls, mv = [f"  %{tag}_oob = icmp uge i32 {kg}, {kv_limit}"], f"%{tag}_oob"
+            if gather:
+                lookup = _AirFuncEmitter(name)
+                kg = _gather_token(lookup, gather, kg, tag)
+                ls += [*lookup.lines, f"  %{tag}_invalid = icmp uge i32 {kg}, %len",
+                       f"  %{tag}_skip = or i1 {mv}, %{tag}_invalid"]
+                mv = f"%{tag}_skip"
             if paged:
                 ls.append(f"  %{tag}_abs = add i32 {qg}, %q_base")
                 qg = f"%{tag}_abs"
@@ -3561,16 +3583,21 @@ class AirModuleBuilder:
         q_cast, k_cast = _emit_gptr_i8("%Q", "%q_off", "%q_i8", is_bf16=True, pfx="q"), _emit_gptr_i8("%K", "%k_off", "%k_i8", is_bf16=True, pfx="k")
         v_cast = "  %v_ptr = getelementptr inbounds bfloat, bfloat addrspace(1)* %V, i64 %v_off\n  %v_i8 = bitcast bfloat addrspace(1)* %v_ptr to i8 addrspace(1)*"
         if staged:
-            k_cast = emit_attention_cache_tile(name, "K", D_k, chunk, "%dk0", workspace, prog, micro, eff_wg, boffs["k"])
-            v_cast = emit_attention_cache_tile(name, "V", D_v, BV, "%v0", workspace, prog, micro, eff_wg, boffs["k" if dual else "v"])
+            k_cast = emit_attention_cache_tile(name, "K", D_k, chunk, "%dk0", workspace, prog, micro, eff_wg, boffs["k"], gather)
+            v_cast = emit_attention_cache_tile(name, "V", D_v, BV, "%v0", workspace, prog, micro, eff_wg, boffs["k" if dual else "v"], gather)
             sk_d, sk_l, sv_d, sv_l = 1, chunk, 1, BV
-        q_init = _emit_tensor_meta_setup("Q", sq_d, sq_m, e1="%s_rows")
-        q_tensor = _ct_tensor_init("global", "%tQ", "%q_i8", "%eQ_p", "%sQ_p", tc_bf16)
+        elif chunked:
+            k_cast = f"""  %k_d = mul nuw i64 %dk64, {sk_d}
+  %k_slice = add nuw i64 %k_off, %k_d
+{_emit_gptr_i8("%K", "%k_slice", "%k_i8", is_bf16=True, pfx="k")}"""
+        q_init = _emit_tensor_meta_setup("Q", 1 if fp32_q else sq_d, chunk if fp32_q else sq_m, e1="%s_rows")
+        q_tensor = _ct_tensor_init("local" if fp32_q else "global", "%tQ", "%q_i8", "%eQ_p", "%sQ_p", tc_bf16)
+        qk_header = "load_q" if fp32_q else "do_qk"
         qk_start = f"""qk_pre:
   %dk0 = add i32 0, 0
   %dk_len = add i32 0, {D_k}
-  br label %do_qk
-do_qk:"""
+  br label %{qk_header}
+{qk_header}:"""
         qk_next = ""
         if chunked:
             zero_score = f"""{ct_qk.ptr('%score_el', '%s_raw', '%si')}
@@ -3580,29 +3607,53 @@ do_qk:"""
             qk_start = f"""qk_pre:
 {ct_qk.num('%num_el_s', '%s_raw', '%nt')}
   br label %clear_s_hdr
-{ct_qk.iter_loop('clear_s', '%qk_pre', 'do_qk', '%s_raw', '%num_el_s', '%nt', zero_score, iv='%si', ok_v='%sok')}
-do_qk:
+{ct_qk.iter_loop('clear_s', '%qk_pre', qk_header, '%s_raw', '%num_el_s', '%nt', zero_score, iv='%si', ok_v='%sok')}
+{qk_header}:
   %dk0 = phi i32 [ 0, %clear_s_hdr ], [ %dk_next, %dk_latch ]
   %dk_left = sub nuw i32 {D_k}, %dk0
   %dk_tail = icmp ult i32 %dk_left, {chunk}
   %dk_len = select i1 %dk_tail, i32 %dk_left, i32 {chunk}
   %dk64 = zext i32 %dk0 to i64
-  %q_d = mul nuw i64 %dk64, {sq_d}
-  %q_slice = add nuw i64 %q_off, %q_d
-{_emit_gptr_i8("%Q", "%q_slice", "%q_i8", is_bf16=True, pfx="q")}
-  store i32 %dk_len, i32* %eQ0, align 4
-  store i32 %dk_len, i32* %eK0, align 4
-{q_tensor}"""
+  store i32 %dk_len, i32* %eK0, align 4"""
             qk_next = f"""  %dk_next = add nuw i32 %dk0, {chunk}
   %more_dk = icmp ult i32 %dk_next, {D_k}
   br i1 %more_dk, label %dk_latch, label %qk_done
 dk_latch:
   call void @air.wg.barrier(i32 2, i32 1) #15
-  br label %do_qk, !llvm.loop !98
+  br label %{qk_header}, !llvm.loop !98
 qk_done:"""
+        if fp32_q:
+            qk_op = _NAX_TGTG_RUN_BF16 if staged else _NAX_TG_DV_RUN[("bf16", "bf16")]
+            em = _AirFuncEmitter(name)
+            em.cur_block = qk_header
+            base = em.op("qbuf", f"getelementptr inbounds bfloat, bfloat addrspace(3)* %p_base, i64 {2 * BKV if dual else 0}")
+            def copy_q(i: str, _: tuple[str, ...]) -> None:
+                row = em.op("qr", f"udiv i32 {i}, %dk_len")
+                col = em.op("qc", f"urem i32 {i}, %dk_len")
+                src = em.i64_offset(em.i64_offset("%q_off", row, sq_m, "qrow"), em.i32_add("%dk0", col, "qd"), sq_d, "qsrc")
+                val = em.load_elem_f32("%Q", src, q_atom, "qval")
+                bf = em.op("qbf", f"fptrunc float {val} to bfloat")
+                off = em.linear_offset_i64([(row, chunk), (col, 1)], "qdst")
+                ptr = em.op("qp", f"getelementptr inbounds bfloat, bfloat addrspace(3)* {base}, i64 {off}")
+                em.emit(f"  store bfloat {bf}, bfloat addrspace(3)* {ptr}, align 2")
+            em.emit_for_loop("%tid", em.i32_mul("%s_rows", "%dk_len", "qcount"), eff_wg, copy_q, pfx="qcopy", done_lbl="do_qk")
+            em.label("do_qk")
+            if not staged:
+                em.barrier()
+            em.emit(f"  %q_i8 = bitcast bfloat addrspace(3)* {base} to i8 addrspace(3)*")
+            qk_start += "\n" + "\n".join(em.lines)
+        elif chunked:
+            qk_start += f"""
+  %q_d = mul nuw i64 %dk64, {sq_d}
+  %q_slice = add nuw i64 %q_off, %q_d
+{_emit_gptr_i8("%Q", "%q_slice", "%q_i8", is_bf16=True, pfx="q")}"""
         else:
             q_init += f"\n{q_cast}\n  store i32 {D_k}, i32* %eQ0, align 4\n{q_tensor}"
+        if fp32_q or chunked:
+            qk_start += f"\n  store i32 %dk_len, i32* %eQ0, align 4\n{q_tensor}"
         store_s_ir = f"{ct_qk.store_tg_f32('%s_raw', '%tS_raw', '%nt')}\n  call void @air.wg.barrier(i32 2, i32 1) #15"
+        if fp32_q:
+            store_s_ir = "  call void @air.wg.barrier(i32 2, i32 1) #15\n" + store_s_ir
 
         resc_body = (
             f"{ct_pv.coord('%o_raw', '%ri', '%coord_i8', dt_i32, '%nt')}\n  %olc = load i32, i32* %coord_0, align 4\n  %olc64 = zext i32 %olc to i64\n"

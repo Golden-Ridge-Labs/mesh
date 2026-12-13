@@ -53,7 +53,7 @@ from .basis_gauge_types import IndirectMode, type_check_program
 from .scheduled_tile_ir import StreamingSoftmaxWorkspace
 from .codec_algebra import CodecExpr
 from .codec_micro_ir import BufferSpec, CodecMicroProgram, emit_codec_air_ssa, emit_codec_block_air, lower_codec_expr
-from .contract_ir import ATOM_STORAGE, EpilogueSpec, TensorAtom
+from .contract_ir import ATOM_STORAGE, EpilogueSpec, IndexGatherSpec, TensorAtom
 from .hardware_model import NodeArch
 from .tile_monoid_ir import (
     AffineGuard,
@@ -1388,9 +1388,27 @@ def _lower_c2_matrix_scan_kernel(prog: TileMonoidProgram, kernel_name: str, plan
 
 
 # ---------------------------------------------------------------------------
+def _gather_token(em: _AirFuncEmitter, spec: IndexGatherSpec, token: str, tag: str) -> str:
+    ctx = em.i32_cmp("ult", token, "%ctx_len", tag + "ctx")
+    slot = em.i32_sel(ctx, token, 0, tag + "slot")
+    idx = em.i64_offset("%ctx_base", slot, 1, tag + "offset")
+    pos = em.load_g_i32("%" + spec.ctx_idx_name, idx, tag + "pos")
+    if spec.k_base:
+        pos = em.i32_add(pos, spec.k_base, tag + "base", flags="")
+    if spec.ctx_valid_name:
+        valid = em.load_g_u8("%" + spec.ctx_valid_name, idx, tag + "valid")
+        ok = em.op(tag + "ok", f"icmp ne i8 {valid}, 0")
+        pos = em.i32_sel(ok, pos, -1, tag + "masked")
+    if spec.has_self_kv:
+        local = em.i32_sub(token, "%ctx_len", tag + "local", flags="")
+        return em.i32_sel(ctx, pos, em.i32_add("%q_base", local, tag + "self", flags=""), tag + "token")
+    return pos
+
+
 def emit_attention_cache_tile(
     name: str, operand: str, width: int, tile: int, start: str, workspace: StreamingSoftmaxWorkspace,
     prog: TileMonoidProgram, micro: CodecMicroProgram | None, threads: int, batch_offset: str,
+    gather: IndexGatherSpec | None = None,
 ) -> str:
     """Stage just the current columns, addressing the source in full logical rows."""
     em = _AirFuncEmitter(name)
@@ -1401,6 +1419,13 @@ def emit_attention_cache_tile(
     pitch = max(prog.attention_dims) if dual else width
     cache = f"@_fa_cache_{name}"
     capacity = workspace.cache_elements
+
+    def source_token(row: str) -> str:
+        token = em.i32_add("%k0", row, tag + "tok")
+        if gather is None:
+            return token
+        pos = _gather_token(em, gather, token, tag)
+        return em.i32_sel(em.i32_cmp("ult", pos, "%len", tag + "in"), pos, 0, tag + "safe")
 
     def source_row(token: str) -> str:
         if ind is None or ind.mode != IndirectMode.PAGED_KV:
@@ -1421,7 +1446,7 @@ def emit_attention_cache_tile(
         em.emit(f"  store {ty} {value}, {ty} addrspace(3)* {dp}, align {align}")
 
     def key_row(row: str, dual: DualViewPayloadMorphism) -> None:
-        token = em.i32_add("%k0", row)
+        token = source_token(row)
         base = em.i64_mul(source_row(token), pitch, "ubase")
         def load(d: str) -> str:
             return em.load_elem_f32("%U", em.i64_offset(base, d), prog.inputs[1].primary_atom, "u")
@@ -1478,7 +1503,7 @@ def emit_attention_cache_tile(
 
     def decode(i: str, codec: CodecMicroProgram) -> None:
         row, local_block = _emit_udiv_urem_const(em, i, blocks, tag + "rc")
-        slot = source_row(em.i32_add("%k0", row, tag + "tok"))
+        slot = source_row(source_token(row))
         block = em.i32_add(em.i32_lshr(start, 6, tag + "start"), local_block, tag + "block")
         row_blocks = math.ceil(width / 64)
         def unpack() -> None:
@@ -1502,7 +1527,7 @@ def emit_attention_cache_tile(
         row, local = _emit_udiv_urem_const(em, i, tile // vec, tag + "rc")
         col = em.i32_add(start, em.i32_mul(local, vec, tag + "local"), tag + "col")
         def publish() -> None:
-            slot = source_row(em.i32_add("%k0", row, tag + "tok"))
+            slot = source_row(source_token(row))
             src = em.i64_offset(em.i64_mul(slot, pitch, tag + "base"), col, 1, tag + "src")
             buf = "U" if dual else operand
             ptr = em.op(tag + "srcp", f"getelementptr inbounds bfloat, bfloat addrspace(1)* %{buf}, i64 {src}")
