@@ -29,7 +29,7 @@ for mesh_file in uv.lock pyproject.toml .python-version; do
 done
 if [ "$mesh_same" = 1 ] \
     && UV_PROJECT_ENVIRONMENT="$mesh_current/.venv" "$mesh_target/bin/uv" sync --project "$mesh_current" --frozen --no-dev --check \
-    && "$mesh_current/.venv/bin/python" -c 'import mlx.core,numpy'; then
+    && "$mesh_current/.venv/bin/python" -c 'import mlx.core'; then
   echo "mesh runtime retained: $mesh_current"
 elif ! mesh_room "$mesh_target/runtimes" $((512 << 20)) "a new mesh runtime"; then
   echo "previous runtime retained: $mesh_current"
@@ -52,7 +52,7 @@ else
   fi
   mesh_uv=${mesh_uv:-$mesh_target/bin/uv}
   if UV_PROJECT_ENVIRONMENT="$mesh_stage/.venv" "$mesh_uv" sync --project "$mesh_stage" --frozen --no-dev --managed-python --python "$mesh_python_version" \
-      && "$mesh_stage/.venv/bin/python" -c 'import mlx.core,numpy; print("mesh runtime ready")'; then
+      && "$mesh_stage/.venv/bin/python" -c 'import mlx.core; print("mesh runtime ready")'; then
     ln -s "$mesh_stage" "$mesh_stage/current"
     mv -fh "$mesh_stage/current" "$mesh_target/runtime-current" || exit 1
     [ "$mesh_uv" = "$mesh_target/bin/uv" ] || install -m 755 "$mesh_uv" "$mesh_target/bin/uv"

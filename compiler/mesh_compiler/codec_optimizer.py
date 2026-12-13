@@ -17,6 +17,7 @@ import torch
 
 from . import codec_algebra as ca
 from .scaled_tiles import ScaledTiles
+from .tile_codec import tensor_byte_view
 from .abi_schema import (
     EDGE_BUFFER_ALIGN_BYTES, FP4_E2M1_LUT as _FP4_LUT, SYM_UNIFORM_16, SYM_UNIFORM_4,
     STREAM_I8_LEVELS, align_up_bytes, ane_convolution_layout,
@@ -1851,9 +1852,9 @@ def measure_nax_contraction_moments(
             offsets[layout, side, 0] = base
             for start in range(0, len(x), rows):
                 raw = x[start:start+rows].float()
-                host = (raw if layout == PanelLayout.SOURCE else raw.index_select(1, perm)).contiguous().cpu()
-                write(base + start*k*4, memoryview(host.numpy()).cast("B"))
-                del raw, host
+                panel = raw if layout == PanelLayout.SOURCE else raw.index_select(1, perm)
+                write(base + start*k*4, tensor_byte_view(panel))
+                del raw, panel
 
     def source(side, row, rows, sorted_k):
         end = min(sizes[side], row+rows)
@@ -1958,7 +1959,7 @@ def measure_nax_contraction_moments(
                         slab[row:row+batch].copy_(factors(side == 0, codec, span, row, batch))
                 if full and (sorted_k or identity) and codec in strata and key not in offsets:
                     base = reserve(slab.nbytes)
-                    write(base, memoryview(slab.contiguous().cpu().numpy()).cast("B"))
+                    write(base, tensor_byte_view(slab))
                     offsets[key] = base
                 head = step - span[0] // block % step
                 if head >= count:
@@ -1977,11 +1978,10 @@ def measure_nax_contraction_moments(
                 for row in range(0, size, batch):
                     slab = factors(side == 0, codec, span, row, batch).cpu()
                     for col in range(0, count, step):
-                        tile = slab[:, col:col+step].contiguous()
+                        tile = slab[:, col:col+step]
                         pos = base + (size * col + row * tile.shape[1]) * width * 4
-                        data = memoryview(tile.numpy()).cast("B")
-                        write(pos, data)
-                    del tile, data, slab
+                        write(pos, tensor_byte_view(tile))
+                    del tile, slab
                 offsets[key] = base
             return tuple(fetch(key, (size, min(step, count-col)*width), size*col*width)
                          for col in range(0, count, step))
@@ -2054,7 +2054,7 @@ def measure_nax_contraction_moments(
                             acc.add_(out)
                     if reuse:
                         pos = reserve(acc.nbytes)
-                        write(pos, memoryview(acc.cpu().numpy()).cast("B"))
+                        write(pos, tensor_byte_view(acc))
                         offsets[gram_key] = pos
                     return acc
 

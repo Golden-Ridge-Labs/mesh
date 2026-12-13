@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from array import array
+from ctypes import c_ubyte
 from math import isqrt
 from dataclasses import dataclass
 from operator import index
@@ -308,8 +309,15 @@ class TileHeader:
         return PhaseBlock(self.ambient,tuple(mags),tuple(phases))
 
 
+def tensor_byte_view(payload) -> memoryview:
+    host = payload.detach().cpu().contiguous()
+    buf = (c_ubyte * host.nbytes).from_address(host.data_ptr())
+    buf._owner = host
+    return memoryview(buf).cast("B")
+
+
 def unpack_phases(payload, *, unit):
-    buf = memoryview(payload.detach().cpu().contiguous().numpy()).cast("B")
+    buf = tensor_byte_view(payload)
     pos = 0
     while pos < len(buf):
         h = TileHeader.read(buf,pos)
