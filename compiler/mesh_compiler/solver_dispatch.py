@@ -390,7 +390,8 @@ def _emit_apple_nax_2c_stream(prog: TileMonoidProgram, plan: ParetoTilePlan, nod
     from .contract_ir import StreamingSoftmaxContract, StreamingSoftmaxSchedule
     isa, cap, meta = LoweringISA.APPLE_NAX, _require_air_cap(node), dict(prog.metadata)
     sram_b, b_dim, q_len, kv_len = int(node.primary_cu.usable_sram_bytes), max(1, int(prog.batch)), int(prog.m), int(prog.k)
-    d_k, d_v, causal = int(meta.get("D_k", 128)), int(meta.get("D_v", int(prog.n))), bool(meta.get("causal", False))
+    d_k, d_v = prog.attention_dims
+    causal = bool(meta.get("causal", False))
     bq, bkv, bv = int(plan.bm), int(plan.bk), int(plan.bn)
     num_warps, splits, stages = max(1, int(plan.num_subgroups)), max(1, int(plan.split_factor)), max(1, int(plan.stages))
     scale, causal_diag = 1.0 / math.sqrt(max(1, d_k)), 1
@@ -415,26 +416,19 @@ def _emit_apple_nax_2c_stream(prog: TileMonoidProgram, plan: ParetoTilePlan, nod
             bs_q, bs_k, bs_v, bs_o = (tuple(int(x) for x in s) for s in m_bs)  # type: ignore[union-attr]
     sched = StreamingSoftmaxSchedule(bq=bq, bkv=bkv, full_dv_resident=bool(plan.full_dv_resident), use_exp2=True, split_causal_loops=True, conditional_rescale=True, rescale_threshold=0.0, reverse_causal_grid=causal, pipeline_stages=stages, num_warps=num_warps, q_domain=qd, k_domain=kd, v_domain=vd, p_quant_atom=p_quant_atom, split_kv=splits, swizzle_bits=int(plan.swizzle_bits), tile_program=prog)
     sc = replace(prog.source_contract, schedule=sched) if isinstance(prog.source_contract, StreamingSoftmaxContract) else StreamingSoftmaxContract(batch_dims=batch_dims, batch_strides_q=bs_q, batch_strides_k=bs_k, batch_strides_v=bs_v, batch_strides_o=bs_o, Q_len=q_len, KV_len=kv_len, D_k=d_k, D_v=d_v, stride_q_m=sq_m, stride_q_d=sq_d, stride_k_l=sk_l, stride_k_d=sk_d, stride_v_l=sv_l, stride_v_d=sv_d, stride_o_m=so_m, stride_o_d=so_d, scale=scale, softcap=float(meta.get("softcap", 0.0)), causal=causal, causal_diag=causal_diag, window_size=int(meta.get("window_size", 0)), save_lse=bool(meta.get("save_lse", False)), q_domain=qd, k_domain=kd, v_domain=vd, schedule=sched, index_gather=meta.get("index_gather"), adjoint_scatter=bool(meta.get("adjoint_scatter", False)))
-    kname, mb = f"air_nax_attn_{prog.name}_q{bq}_kv{bkv}_sk{splits}", AirModuleBuilder(cap, module_name="mesh_solver_nax_attn")
+    kname, mb = f"air_nax_attn_{prog.name}_q{bq}_kv{bkv}_v{bv}_sk{splits}", AirModuleBuilder(cap, module_name="mesh_solver_nax_attn")
     cdiv = lambda a, d: (int(a) + int(d) - 1) // max(1, int(d))
     gq, gv, sram_plan = cdiv(q_len, bq), cdiv(d_v, bv), max(0, int(plan.sram_bytes))
     s1_spec = mb.emit_streaming_softmax(kname, sc, num_splits=splits, bv_tile=bv, sram_budget_bytes=sram_b, plan=plan)
     if splits > 1:
-        if prog.indirect_domain or prog.kv_codec or prog.dual_view_kv:
-            from .tile_air_lowering import _lower_split_c1_softmax_stage2_kernel
-            final = pass_split_reduction_axis(prog, splits=splits).stage2_combine_prog
-            s2_spec = mb._register(*_lower_split_c1_softmax_stage2_kernel(final, f"{kname}_combine", resolve_canonical_epilogue(final)))
-        else:
-            s2_spec = mb.emit_monoid_split_combine(f"{kname}_combine", total_batch=b_dim, Q_len=q_len, D_v=d_v, num_splits=splits)
+        s2_spec = mb.emit_monoid_split_combine(f"{kname}_combine", b_dim, q_len, d_v, splits, bv_tile=bv, sc=sc)
         s1_schema = tuple((kind, ty, {"O": "PARTIAL_O", "LSE": "PARTIAL_LSE"}.get(arg, arg))
                           for kind, ty, arg in s1_spec.dyn_args)
-        s2_schema = tuple((kind, ty, {"O_part": "PARTIAL_O", "LSE": "PARTIAL_LSE"}.get(arg, arg) if kind == "buf_r" else arg)
-                          for kind, ty, arg in s2_spec.dyn_args)
         sc_ov = (("PARTIAL_O", "splitkv_partial", b_dim * splits * q_len * d_v * 4), ("PARTIAL_LSE", "splitkv_lse", b_dim * splits * q_len * 4))
         specs = [s1_spec, s2_spec]
         contracts = [
             KernelLaunchContract(s1_spec.name, (s1_spec.max_wg_size, 1, 1), sram_plan, min_ptr_align_bytes=16, launch_grid=(gq, gv, b_dim * splits), arg_schema=s1_schema, scratch_overrides=sc_ov),
-            KernelLaunchContract(s2_spec.name, (s2_spec.max_wg_size, 1, 1), 0, min_ptr_align_bytes=16, launch_grid=(q_len, b_dim, 1), arg_schema=s2_schema, scratch_overrides=sc_ov),
+            KernelLaunchContract(s2_spec.name, (s2_spec.max_wg_size, 1, 1), 0, min_ptr_align_bytes=16, launch_grid=(q_len, b_dim, gv), arg_schema=s2_spec.dyn_args, scratch_overrides=sc_ov),
         ]
     else:
         specs = [s1_spec]
@@ -570,7 +564,7 @@ def _emit_sm120_simt(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
 
 
 def _emit_python_ref(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeArch) -> LoweredDispatchArtifact:
-    """Universal bottom lowerer: literal nested Python for-loops with ``.tolist()`` and sync at every loop depth."""
+    """Interpret indexable operands with sync at every loop depth."""
     ep_plan = resolve_canonical_epilogue(prog)
     ta = prog.op.trans_a if isinstance(prog.op, ContractOp) else bool(dict(prog.metadata).get("trans_a", False))
     tb = prog.op.trans_b if isinstance(prog.op, ContractOp) else bool(dict(prog.metadata).get("trans_b", True))
@@ -589,9 +583,8 @@ def _emit_python_ref(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
     def _run_python_ref(*inputs: Any, sync: Callable[[], None] | None = None) -> list[Any]:
         _sync = sync if sync is not None else (lambda: None)
         _sync()
-        raw = [x.tolist() if hasattr(x, "tolist") else x for x in inputs]
         if prog.has_contraction and not prog.is_two_contract_stream:
-            A, B = raw[0], raw[1]
+            A, B = inputs[:2]
             m_dim, n_dim, k_dim = int(prog.m), int(prog.n), int(prog.k)
             out: list[list[float]] = []
             for i in range(m_dim):
@@ -615,13 +608,13 @@ def _emit_python_ref(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
             d_sp = max(1, int(meta_sp.get("d_state", prog.n)))
             is_next_sp = (prog.op.kind == "shift_next")
             def _flatten(obj: Any) -> list[float]:
-                if isinstance(obj, list):
+                if isinstance(obj, (list, tuple)) or getattr(obj, "ndim", 0):
                     acc_f: list[float] = []
                     for item in obj:
                         acc_f.extend(_flatten(item))
                     return acc_f
                 return [float(obj)]
-            flat_in = _flatten(raw[0])
+            flat_in = _flatten(inputs[0])
             out_sp: list[list[list[float]]] = []
             for bi in range(b_sp):
                 b_mat: list[list[float]] = []
@@ -636,8 +629,8 @@ def _emit_python_ref(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
             return out_sp[0] if b_sp == 1 else out_sp
         if isinstance(prog.op, PointwiseOp):
             ex = prog.op.expr
-            A0 = raw[0]
-            B0 = raw[1] if len(raw) > 1 else None
+            A0 = inputs[0]
+            B0 = inputs[1] if len(inputs) > 1 else None
             out_pw: list[list[float]] = []
             for i, row_a in enumerate(A0):
                 _sync()
@@ -651,7 +644,7 @@ def _emit_python_ref(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
             return out_pw
         if isinstance(prog.op, RowFoldOp):
             cir = prog.monoid.resolved_combine_ir
-            A0 = raw[0]
+            A0 = inputs[0]
             out_rf: list[list[float]] = []
             for row_a in A0:
                 _sync()
@@ -667,7 +660,11 @@ def _emit_python_ref(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
                 f_env = {cn: state[ci] for ci, cn in enumerate(cir.scalar_carriers)}
                 out_rf.append([_apply_ep(eval_scalar_expr(fe, f_env)) for fe in cir.finalize_exprs])
             return out_rf
-        return raw[0] if raw else []
+        def _nested(x: Any) -> Any:
+            if not hasattr(x, "ndim"):
+                return x
+            return [_nested(y) for y in x] if x.ndim else float(x)
+        return _nested(inputs[0]) if inputs else []
 
     lc = KernelLaunchContract(kname, (1, 1, 1), 0, min_ptr_align_bytes=1, launch_grid=(1, 1, 1))
     return LoweredDispatchArtifact(

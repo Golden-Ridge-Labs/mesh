@@ -32,6 +32,7 @@ from .air_emitter import (
     AirModuleBuilder,
     _effective_rad_walsh_mask,
     _emit_air_pub_epilogue_ir,
+    _emit_batch_decode,
     _emit_fwht64_ssa,
     _emit_rad_sign_hoist,
     _emit_scalar_epilogue_f32,
@@ -49,6 +50,7 @@ from .algebra import (
 )
 from .codec_algebra import OzakiLayout
 from .basis_gauge_types import IndirectMode, type_check_program
+from .scheduled_tile_ir import StreamingSoftmaxWorkspace
 from .codec_algebra import CodecExpr
 from .codec_micro_ir import BufferSpec, CodecMicroProgram, emit_codec_air_ssa, emit_codec_block_air, lower_codec_expr
 from .contract_ir import ATOM_STORAGE, EpilogueSpec, TensorAtom
@@ -1023,10 +1025,18 @@ def _emit_c1_online_softmax_streaming(
         o_base = em.linear_offset_i64([("%b_idx", Q_len * D_v), ("%q_idx", D_v)], "ob")
         lse_idx_fn = lambda: em.linear_offset_i64([("%b_idx", Q_len), ("%q_idx", 1)], "lsei")
 
-    q_base = em.linear_offset_i64([("%b_idx", Q_len * D_k), ("%q_idx", D_k)], "qb")
     dk_b, dv_b, l2, l21, o_slots, oa, ob, klut, vlut = _init_kv_attn_state(em, kv_micro, D_k, D_v, tile_plan, "st")
     k_str, v_str = (dk_b, dv_b) if kv_micro is not None else (D_k, D_v)
-    k_b_base, v_b_base = em.linear_offset_i64([("%b_idx", KV_len * k_str)], "kb"), em.linear_offset_i64([("%b_idx", KV_len * v_str)], "vb")
+    def batch_strides(key, rows, width, pitch):
+        strides = meta.get(key, (rows * width,))
+        return tuple(s * pitch // width for s in strides)
+    batch_ir, bases = _emit_batch_decode("%b_idx", meta.get("batch_dims", (B,)), [
+        ("q", batch_strides("batch_strides_q", Q_len, D_k, D_k)),
+        ("k", batch_strides("batch_strides_k", KV_len, D_k, k_str)),
+        ("v", batch_strides("batch_strides_v", KV_len, D_v, v_str))])
+    em.emit_block(batch_ir)
+    q_base = em.i64_offset(bases["q"], "%q_idx", D_k, "qb")
+    k_b_base, v_b_base = bases["k"], bases["v"]
 
     def _kv_step(k_phi: str, carried: tuple[str, ...]) -> tuple[str, str]:
         m_cur, l_cur = carried
@@ -1378,79 +1388,140 @@ def _lower_c2_matrix_scan_kernel(prog: TileMonoidProgram, kernel_name: str, plan
 
 # ---------------------------------------------------------------------------
 def emit_attention_cache_tile(
-    name: str, operand: str, width: int, capacity: int,
-    prog: TileMonoidProgram, micro: CodecMicroProgram | None, threads: int,
+    name: str, operand: str, width: int, tile: int, start: str, workspace: StreamingSoftmaxWorkspace,
+    prog: TileMonoidProgram, micro: CodecMicroProgram | None, threads: int, batch_offset: str,
 ) -> str:
-    """Stage a logical tile into the shared K/V workspace, one SIMD group per codec block."""
+    """Stage just the current columns, addressing the source in full logical rows."""
     em = _AirFuncEmitter(name)
     tag = operand.lower()
     em.cur_block = "do_qk" if operand == "K" else "do_pv"
-    ind = prog.indirect_domain
-    meta = dict(prog.metadata)
+    ind, meta = prog.indirect_domain, dict(prog.metadata)
     dual = prog.dual_view_kv if micro is None else None
-    key_view = dual is not None and operand == "K"
-    vec = width // 32 if key_view else (2 if micro else 8)
-    stride = width // vec
-    def copy(i: str, _: tuple[str, ...]) -> None:
-        row, col = _emit_udiv_urem_const(em, i, stride, tag + "rc")
-        token = em.i32_add("%k0", row, tag + "tok")
-        if ind is not None:
-            page, off = _emit_udiv_urem_const(em, token, ind.page_size, tag + "pg")
-            idx = em.i64_offset("%table_base", page, 1, tag + "idx")
-            ptr = em.op(tag + "ptr", f"getelementptr inbounds i32, i32 addrspace(1)* %BLOCK_TABLES, i64 {idx}")
-            physical = em.op(tag + "phys", f"load i32, i32 addrspace(1)* {ptr}, align 4")
-            slot = em.linear_offset_i64([(physical, meta["num_kv_heads"] * ind.page_size), ("%kv_head", ind.page_size), (off, 1)], tag + "slot")
-        else:
-            slot = em.linear_offset_i64([("%bh", prog.k), (token, 1)], tag + "slot")
-        vt = f"<{vec} x bfloat>"
-        if key_view:
-            base = em.i64_mul(slot, width, "ubase")
-            sq = _F32_ZERO
-            pairs = []
-            for j in range(width // 64):
-                pi = em.i32_add("%lane", j * 32)
-                d0 = pi if dual.rope_layout == "half" else em.i32_mul(pi, 2)
-                d1 = em.i32_add(d0, width // 2 if dual.rope_layout == "half" else 1)
-                a, b = (em.load_elem_f32("%U", em.i64_offset(base, d, 1), prog.inputs[1].primary_atom, "u") for d in (d0, d1))
-                pairs.append((pi, d0, d1, a, b))
-                if dual.apply_k_norm:
-                    sq = em.f32_fma(em.f32_fma(sq, a, a), b, b)
-            inv = None
-            if dual.apply_k_norm:
+    pitch = max(prog.attention_dims) if dual else width
+    cache = f"@_fa_cache_{name}"
+    capacity = workspace.cache_elements
+
+    def source_row(token: str) -> str:
+        if ind is None or ind.mode != IndirectMode.PAGED_KV:
+            logical_width = prog.attention_dims[0] if dual else width
+            base = em.op(tag + "base", f"udiv i64 {batch_offset}, {logical_width}")
+            return em.i64_offset(base, token, 1, tag + "slot")
+        page, off = _emit_udiv_urem_const(em, token, ind.page_size, tag + "pg")
+        idx = em.i64_offset("%table_base", page, 1, tag + "idx")
+        ptr = em.op(tag + "ptr", f"getelementptr inbounds i32, i32 addrspace(1)* %BLOCK_TABLES, i64 {idx}")
+        physical = em.op(tag + "phys", f"load i32, i32 addrspace(1)* {ptr}, align 4")
+        return em.linear_offset_i64([(physical, meta["num_kv_heads"] * ind.page_size),
+                                     ("%kv_head", ind.page_size), (off, 1)], tag + "slot")
+
+    def store(dst: str, value: str, ty: str = "bfloat", align: int = 2) -> None:
+        dp = em.tg_gep(cache, capacity, "bfloat", em.zext32(dst, tag + "dst64"), tag + "dp")
+        if ty != "bfloat":
+            dp = em.op(tag + "dv", f"bitcast bfloat addrspace(3)* {dp} to {ty} addrspace(3)*")
+        em.emit(f"  store {ty} {value}, {ty} addrspace(3)* {dp}, align {align}")
+
+    def key_row(row: str, _) -> None:
+        token = em.i32_add("%k0", row)
+        base = em.i64_mul(source_row(token), pitch, "ubase")
+        def load(d):
+            return em.load_elem_f32("%U", em.i64_offset(base, d), prog.inputs[1].primary_atom, "u")
+        inv = None
+        if dual.apply_k_norm:
+            def square(d, acc):
+                x = load(d)
+                return (em.f32_fma(acc[0], x, x),)
+            def inverse_rms():
+                sq, = em.emit_for_loop("%lane", width, 32, square, carried=(("sq", "float", _F32_ZERO),), pfx="norm")
                 total = em.air_f32("simd_sum", sq, attr="#15", pfx="rsq")
                 ms = em.f32_mul(total, _f32_llvm_hex(1.0 / width))
-                inv = em.air_f32("fast_rsqrt", em.f32_add(ms, _f32_llvm_hex(dual.norm_eps)), pfx="irms")
-            pos = em.op("pos", f"uitofp i32 {token} to float")
-            theta = _f32_llvm_hex(-2.0 * math.log2(dual.rope_theta) / width)
-            for j, (pi, d0, d1, a, b) in enumerate(pairs):
-                keys = _dual_key_pair(em, dual, prog.inputs[2].primary_atom, em.zext32(d0), em.zext32(d1), a, b, inv, pos, pi, theta, j)
-                for dim, key in zip((d0, d1), keys):
-                    dst = em.i32_add(em.i32_mul(row, width), dim)
-                    dp = em.op("keyptr", f"getelementptr inbounds [{capacity} x bfloat], [{capacity} x bfloat] addrspace(3)* @_fa_cache_{name}, i64 0, i32 {dst}")
-                    bf = em.op("key", f"fptrunc float {key} to bfloat")
-                    em.emit(f"  store bfloat {bf}, bfloat addrspace(3)* {dp}, align 2")
-            return
-        if micro is None:
+                return em.air_f32("fast_rsqrt", em.f32_add(ms, _f32_llvm_hex(dual.norm_eps)), pfx="irms")
+            if tile < width:
+                # QK accumulates in registers, leaving the score buffer free until the last slice.
+                scores = f"@_fa_sms_{name}", workspace.bq * workspace.bkv, em.zext32(row)
+                def save_rms():
+                    scale = inverse_rms()
+                    em.emit_if("%is_l0", lambda: em.tg_store_f32(*scores, scale), pfx="save_rms")
+                em.emit_if(em.i32_cmp("eq", start, 0), save_rms, pfx="first_chunk")
+                em.emit("  call void @air.simdgroup.barrier(i32 2, i32 4) #15")
+                inv = em.tg_load_f32(*scores)
+            else:
+                inv = inverse_rms()
+        pos = em.op("pos", f"uitofp i32 {token} to float")
+        theta = _f32_llvm_hex(-2.0 * math.log2(dual.rope_theta) / width)
+        def column(col, _):
+            d = em.i32_add(start, col)
+            def unrotated():
+                x = load(d)
+                if inv is not None:
+                    weight = em.load_elem_f32("%W_K", em.zext32(d), prog.inputs[2].primary_atom, "wk")
+                    x = em.f32_mul(em.f32_mul(x, inv), weight)
+                return x
+            def rotate():
+                if dual.rope_layout == "half":
+                    _, pi = _emit_udiv_urem_const(em, d, width // 2, "kp")
+                    d0, d1 = pi, em.i32_add(pi, width // 2)
+                else:
+                    pi = em.i32_lshr(d, 1)
+                    d0 = em.i32_shl(pi, 1)
+                    d1 = em.i32_add(d0, 1)
+                pair = _dual_key_pair(em, dual, prog.inputs[2].primary_atom, em.zext32(d0), em.zext32(d1),
+                                      load(d0), load(d1), inv, pos, pi, theta, 0)
+                return em.f32_sel(em.i32_cmp("eq", d, d0), *pair)
+            if not dual.apply_k_rope or width < 2:
+                key = unrotated()
+            elif width % 2:
+                key = em.emit_if_val(em.i32_cmp("ult", d, width - 1), rotate, unrotated(), pfx="paired")
+            else:
+                key = rotate()
+            store(em.i32_add(em.i32_mul(row, tile), col), em.op("key", f"fptrunc float {key} to bfloat"))
+        em.emit_for_loop("%lane", "%dk_len", 32, column, pfx="kcol")
+
+    def decode(i: str, _) -> None:
+        row, local_block = _emit_udiv_urem_const(em, i, blocks, tag + "rc")
+        slot = source_row(em.i32_add("%k0", row, tag + "tok"))
+        block = em.i32_add(em.i32_lshr(start, 6, tag + "start"), local_block, tag + "block")
+        row_blocks = math.ceil(width / 64)
+        def unpack():
+            block64 = em.zext32(block, tag + "block64")
+            addr = em.i64_add(em.i64_mul(slot, row_blocks, tag + "base"), block64, tag + "addr")
+            pair = _splice_codec_air_decode_block(em, micro, operand + "_", addr, block64, tag + "decode")
+            col = em.i32_add(em.i32_mul(local_block, 64, tag + "blk"), em.i32_mul("%lane", 2, tag + "pair"), tag + "off")
+            if tile < 64:
+                col = em.i32_sub(col, em.i32_and(start, 63, tag + "skip"), tag + "local", flags="")
+            def publish():
+                value = "undef"
+                for j, x in enumerate(pair):
+                    bf = em.op(tag + "bf", f"fptrunc float {x} to bfloat")
+                    value = em.op(tag + "pair", f"insertelement <2 x bfloat> {value}, bfloat {bf}, i32 {j}")
+                store(em.i32_add(em.i32_mul(row, tile, tag + "row"), col, tag + "dst"), value, "<2 x bfloat>", 4)
+            em.emit_if(em.i32_cmp("ult", col, tile, tag + "active"), publish, pfx=tag + "publish")
+        live = em.i32_cmp("ult", block, row_blocks, tag + "live") if row_blocks % blocks else "true"
+        em.emit_if(live, unpack, pfx=tag + "unpack")
+
+    def copy(i: str, _) -> None:
+        row, local = _emit_udiv_urem_const(em, i, tile // vec, tag + "rc")
+        col = em.i32_add(start, em.i32_mul(local, vec, tag + "local"), tag + "col")
+        def publish():
+            slot = source_row(em.i32_add("%k0", row, tag + "tok"))
+            src = em.i64_offset(em.i64_mul(slot, pitch, tag + "base"), col, 1, tag + "src")
             buf = "U" if dual else operand
-            src = em.i64_offset(em.i64_mul(slot, width, tag + "base"), col, vec, tag + "src")
             ptr = em.op(tag + "srcp", f"getelementptr inbounds bfloat, bfloat addrspace(1)* %{buf}, i64 {src}")
-            vp = em.op(tag + "vecp", f"bitcast bfloat addrspace(1)* {ptr} to {vt} addrspace(1)*")
-            value = em.op(tag + "vec", f"load {vt}, {vt} addrspace(1)* {vp}, align 16")
-        else:
-            block = em.zext32(em.i32_lshr(col, 5, tag + "block"), tag + "block64")
-            addr = em.i64_add(em.i64_mul(slot, width // 64, tag + "base"), block, tag + "addr")
-            pair = _splice_codec_air_decode_block(em, micro, operand + "_", addr, block, tag + "decode")
-            value = "undef"
-            for j, x in enumerate(pair):
-                bf = em.op(tag + "bf", f"fptrunc float {x} to bfloat")
-                value = em.op(tag + "pair", f"insertelement {vt} {value}, bfloat {bf}, i32 {j}")
-        dst = em.i32_mul(i, vec, tag + "dst")
-        dp = em.op(tag + "dp", f"getelementptr inbounds [{capacity} x bfloat], [{capacity} x bfloat] addrspace(3)* @_fa_cache_{name}, i64 0, i32 {dst}")
-        dv = em.op(tag + "dv", f"bitcast bfloat addrspace(3)* {dp} to {vt} addrspace(3)*")
-        em.emit(f"  store {vt} {value}, {vt} addrspace(3)* {dv}, align {vec * 2}")
-    em.emit_for_loop("%tid", em.i32_mul("%k_len", stride, tag + "count"), threads, copy, pfx=tag + "copy")
+            ty = "bfloat" if vec == 1 else f"<{vec} x bfloat>"
+            if vec > 1:
+                ptr = em.op(tag + "vecp", f"bitcast bfloat addrspace(1)* {ptr} to {ty} addrspace(1)*")
+            val = em.op(tag + "vec", f"load {ty}, {ty} addrspace(1)* {ptr}, align {2 * vec}")
+            store(em.i32_mul(i, vec, tag + "dst"), val, ty, 2 * vec)
+        em.emit_if(em.i32_cmp("ult", col, width, tag + "valid") if width % tile else "true", publish, pfx=tag + "active")
+
+    if dual and operand == "K":
+        em.emit_for_loop("%sg", "%k_len", threads // 32, key_row, pfx="krow")
+    elif micro:
+        blocks = math.ceil(tile / 64)
+        em.emit_for_loop("%sg", em.i32_mul("%k_len", blocks, tag + "count"), threads // 32, decode, pfx=tag + "decode")
+    else:
+        vec = math.gcd(8, pitch, width, tile)
+        em.emit_for_loop("%tid", em.i32_mul("%k_len", tile // vec, tag + "count"), threads, copy, pfx=tag + "copy")
     em.barrier()
-    em.emit(f"  %{tag}_i8 = bitcast [{capacity} x bfloat] addrspace(3)* @_fa_cache_{name} to i8 addrspace(3)*")
+    em.emit(f"  %{tag}_i8 = bitcast [{capacity} x bfloat] addrspace(3)* {cache} to i8 addrspace(3)*")
     return "\n".join(em.lines)
 
 
@@ -1828,12 +1899,12 @@ def _emit_row_quant_or_fwht_tail(
         neg_big = _f32_llvm_hex(-1.0e30)
         vec2_ok = (not is_cplx_ntt) and (eval_pair_vec is not None) and ((eff_bk % 2) == 0)
         vec4_ok = (not is_cplx_ntt) and (eval_pair_vec is not None) and ((eff_bk % 4) == 0) and ((slice_elems % 4) == 0)
-        def _oz_mod_i8(qi: str, mi: int, half: int, m_bar: int, q_bias: int, tag: str) -> str:
+        def _oz_mod_i8(qi: str, mi: int, m_bar: int, q_bias: int, tag: str) -> str:
             up = em.op(f"{tag}_up", f"add i32 {qi}, {q_bias}")
             bq = em.op(f"{tag}_bq", f"tail call i32 @air.mul_hi.u.i32(i32 {up}, i32 {m_bar}) #11")
             r0 = em.op(f"{tag}_r0", f"sub i32 {up}, {em.op(f'{tag}_qm', f'mul i32 {bq}, {mi}')}")
             rm = em.op(f"{tag}_rm", f"select i1 {em.op(f'{tag}_ge', f'icmp uge i32 {r0}, {mi}')}, i32 {em.op(f'{tag}_r1', f'sub i32 {r0}, {mi}')}, i32 {r0}")
-            rc = em.op(f"{tag}_rc", f"select i1 {em.op(f'{tag}_gt', f'icmp ugt i32 {rm}, {half}')}, i32 {em.op(f'{tag}_sub', f'sub i32 {rm}, {mi}')}, i32 {rm}")
+            rc = em.op(f"{tag}_rc", f"select i1 {em.op(f'{tag}_gt', f'icmp ugt i32 {rm}, {mi // 2}')}, i32 {em.op(f'{tag}_sub', f'sub i32 {rm}, {mi}')}, i32 {rm}")
             return em.op(f"{tag}_b8", f"trunc i32 {rc} to i8")
         def _emit_oz_block(b_idx_v: str | None, done_lbl_b: str | None) -> None:
             k0_v = em.op("ozb_k0", f"mul nuw i32 {b_idx_v}, {eff_bk}") if b_idx_v is not None else ""
@@ -1872,7 +1943,7 @@ def _emit_row_quant_or_fwht_tail(
                         q_coords.append(em.op(f"p2c_q{t_i}", f"fptosi float {em.air_f32('fast_rint', em.f32_mul(vt, inv_sc, f'p2c_s{t_i}'), pfx=f'p2c_r{t_i}')} to i32"))
                     s_idx = 0
                     for pl in mod_plans:
-                        mi, half, m_bar = pl.modulus, pl.half, pl.barrett_mul
+                        mi, m_bar = pl.modulus, pl.barrett_mul
                         # Max magnitude of sum_t q_t * omega_{r,t}: c_p * q_max_i * (mi - 1)
                         ntt_bias = ((c_p * (q_max_i + 2) * mi + mi - 1) // mi) * mi
                         for r_i in range(c_p):
@@ -1880,7 +1951,7 @@ def _emit_row_quant_or_fwht_tail(
                             for t_i in range(1, c_p):
                                 term = em.op(f"ntt_m_{mi}_{r_i}_{t_i}", f"mul i32 {q_coords[t_i]}, {int(pl.fwd_ntt_roots[r_i][t_i])}")
                                 acc_ntt = em.op(f"ntt_a_{mi}_{r_i}_{t_i}", f"add i32 {acc_ntt}, {term}")
-                            b8 = _oz_mod_i8(acc_ntt, mi, half, m_bar, ntt_bias, f"p2c_{mi}_{r_i}")
+                            b8 = _oz_mod_i8(acc_ntt, mi, m_bar, ntt_bias, f"p2c_{mi}_{r_i}")
                             dst_off = em.i64_add_const(off64, s_idx * slice_elems, f"p2c_do_{s_idx}") if s_idx > 0 else off64
                             em.emit(f"  store i8 {b8}, i8 addrspace(1)* {em.op(f'p2c_yp_{s_idx}', f'getelementptr inbounds i8, i8 addrspace(1)* {out_buf}, i64 {dst_off}')}, align 1")
                             s_idx += 1
@@ -1948,9 +2019,9 @@ def _emit_row_quant_or_fwht_tail(
                         qis.append(em.op(f"p2_qi{li}", f"fptosi float {em.air_f32('fast_rint', em.f32_mul(vc, inv_sc, f'p2_s{li}'), pfx=f'p2_r{li}')} to i32"))
                     s_idx = 0
                     for pl in mod_plans:
-                        mi, half, m_bar = pl.modulus, pl.half, pl.barrett_mul
+                        mi, m_bar = pl.modulus, pl.barrett_mul
                         qb = ((q_max_i + 2 + mi - 1) // mi) * mi
-                        bs = [_oz_mod_i8(qis[li], mi, half, m_bar, qb, f"p2_{mi}_{li}") for li in range(4)]
+                        bs = [_oz_mod_i8(qis[li], mi, m_bar, qb, f"p2_{mi}_{li}") for li in range(4)]
                         w0 = em.op(f"p2_z0_{mi}", f"zext i8 {bs[0]} to i32")
                         w1 = em.op(f"p2_s1_{mi}", f"shl nuw i32 {em.op(f'p2_z1_{mi}', f'zext i8 {bs[1]} to i32')}, 8")
                         w2 = em.op(f"p2_s2_{mi}", f"shl nuw i32 {em.op(f'p2_z2_{mi}', f'zext i8 {bs[2]} to i32')}, 16")
@@ -1971,9 +2042,9 @@ def _emit_row_quant_or_fwht_tail(
                 qi = em.op("p2_qi", f"fptosi float {em.air_f32('fast_rint', em.f32_mul(vc, inv_sc, 'p2_s'), pfx='p2_r')} to i32")
                 s_idx = 0
                 for pl in mod_plans:
-                    mi, half, m_bar = pl.modulus, pl.half, pl.barrett_mul
+                    mi, m_bar = pl.modulus, pl.barrett_mul
                     qb = ((q_max_i + 2 + mi - 1) // mi) * mi
-                    b8 = _oz_mod_i8(qi, mi, half, m_bar, qb, f"p2_{mi}")
+                    b8 = _oz_mod_i8(qi, mi, m_bar, qb, f"p2_{mi}")
                     for _r in range(c_p):
                         dst_off = em.i64_add_const(off64, s_idx * slice_elems, f"p2_do_{s_idx}") if s_idx > 0 else off64
                         em.emit(f"  store i8 {b8}, i8 addrspace(1)* {em.op(f'p2_yp_{s_idx}', f'getelementptr inbounds i8, i8 addrspace(1)* {out_buf}, i64 {dst_off}')}, align 1")
@@ -2487,8 +2558,10 @@ def _lower_pointwise_kernel(prog: TileMonoidProgram, kernel_name: str, plan: Can
     em.label(do_lbl)
     idx = em.zext32("%gid", "idx")
     y_idx = em.zext32(em.op("ygid", f"urem i32 %gid, {y_mod}"), "yidx") if (n_in >= 2 and y_mod > 0) else idx
-    src_idx = view.affine_element_index(idx, lambda op, lhs, rhs: em.op("src", f"{op} i64 {lhs}, {rhs}")) if view else idx
-    vals = [em.load_elem_f32(f"%{in_bufs[i]}", y_idx if i == 1 else src_idx, in_atoms[i], f"v{i}") for i in range(n_in)]
+    def index_expr(op: str, lhs: str, rhs: str) -> str:
+        return em.op("src", f"{op} i64 {lhs}, {rhs}")
+    vals = [em.load_elem_f32(f"%{in_bufs[i]}", prog.input_element_index(i, y_idx if i == 1 else idx, index_expr),
+                             in_atoms[i], f"v{i}") for i in range(n_in)]
     res = _eval_pw(em, vals, "pw")
     em.store_elem_f32("%Z", idx, _emit_deadzone_f32(em, _emit_fused_epilogue_f32(em, res, plan, pfx="pwep"), dz_thr, "pwdz"), o_atom, "stz")
     em.br(ret_blk)

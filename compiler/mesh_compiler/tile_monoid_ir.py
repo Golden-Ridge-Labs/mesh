@@ -6,6 +6,7 @@ from __future__ import annotations
 from .node_annotations import ADPhase, NodeAnnotations, RopeSpec, SplitStage
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
+    from .scheduled_tile_ir import StreamingSoftmaxWorkspace
     from .tile_morphism_ir import CtaTraversalSpec
 
 from .operation_types import GainMode, IndirectDirection, TokenOp, GuardKind, PointwiseKind
@@ -107,7 +108,10 @@ class LayoutMorphism:
         return int(self.offset_bytes) + sum(int(c) * int(s) for c, s in zip(coord, self.strides)) * int(self.elem_bytes)
 
     def affine_element_index(self, flat: str, emit: Callable[[str, str, str], str]) -> str:
-        """Pull a flat logical index back to an element in this affine view."""
+        """Pull a flat logical index back to an element in this view."""
+        if self.composed_pair is not None:
+            inner, outer = self.composed_pair
+            return inner.affine_element_index(outer.affine_element_index(flat, emit), emit)
         if self.is_linearly_contiguous():
             base = self.offset_bytes // self.elem_bytes
             return emit("add", flat, str(base)) if base else flat
@@ -534,6 +538,16 @@ class TileMonoidProgram:
     rhs_is_parameter: bool = False
     input_pages: tuple[CodecPage | None, ...] = ()
     output_page: CodecPage | None = None
+
+    @property
+    def attention_dims(self) -> tuple[int, int]:
+        meta = dict(self.metadata)
+        dk = meta.get("D_k")
+        return int(dk if dk is not None else self.contracts[0].k), int(meta.get("D_v", self.n))
+
+    def input_element_index(self, slot: int, flat: str, emit: Callable[[str, str, str], str]) -> str:
+        layout = self.inputs[slot].layout if slot < len(self.inputs) else None
+        return layout.affine_element_index(flat, emit) if layout is not None else flat
 
     @property
     def page_map(self) -> PageMap | None:
@@ -1061,14 +1075,18 @@ def solve_zero_conflict_swizzle(row_bytes: int, sram_banks: int, bank_width_byte
     return best
 
 def pass_solve_sram_swizzle(prog: TileMonoidProgram, node: NodeArch) -> TileMonoidProgram:
-    cu, p, meta = node.primary_cu, prog.selected_plan, dict(prog.metadata)
+    cu, p = node.primary_cu, prog.selected_plan
     bm, bn, bk = (p.bm, p.bn, p.bk) if p else (64, 64, 64)
-    dk_m, dv_m = int(meta.get("D_k", bk)), int(meta.get("D_v", bn))
     is_2c = prog.is_two_contract_stream
+    if is_2c:
+        dk_m, dv_m = prog.attention_dims
+    workspace = _attention_workspace(prog, node, bm, bn, bk, dk_m, p.num_subgroups) if is_2c and p and p.lowering_isa == LoweringISA.APPLE_NAX else None
     cnodes, existing, out = [n for n in prog.fold.body if isinstance(n, ContractNode)], dict(prog.sram_layouts), []
     for idx, inp in enumerate(prog.inputs):
         bpe = max(1, int(math.ceil(_domain_avg_bpe(inp.domain))))
-        if is_2c: rows, cols = (bm, int(inp.shape[-1]) if inp.shape else dk_m) if idx == 0 else (bk, int(inp.shape[-1]) if inp.shape else (dk_m if idx == 1 else dv_m))
+        if workspace and idx in (1, 2):
+            rows, cols, bpe = bk, (workspace.dk_chunk or dk_m) if idx == 1 else bn, 2
+        elif is_2c: rows, cols = (bm, int(inp.shape[-1]) if inp.shape else dk_m) if idx == 0 else (bk, int(inp.shape[-1]) if inp.shape else (dk_m if idx == 1 else dv_m))
         elif cnodes:
             c0 = cnodes[0]
             if inp == c0.lhs or (idx == 0 and inp != c0.rhs): rows, cols = bm, bk
@@ -1098,7 +1116,7 @@ def pass_elaborate_uniformity_and_lifetimes(prog: TileMonoidProgram, node: NodeA
         sb = max(256, (bm * bk * 4) // max(1, cu.warp_size))
         al = [AliasSlice("reg", "acc_s_f32", 0, sb, 0, 2), AliasSlice("reg", "rP_packed", 0, sb // 2, 2, 4), AliasSlice("reg", "acc_o_f32", sb, sb * 2, 0, 5)]
         if p and p.q_in_regs:
-            qb = bm * int(dict(prog.metadata).get("D_k", 128)) * 2
+            qb = bm * prog.attention_dims[0] * 2
             al.extend([AliasSlice("sram", "sQ_prologue", 0, qb, 0, 1), AliasSlice("sram", "sK_ring0", 0, qb, 1, 5)])
     elif mon.alg_class == ALG_C2_INTERVAL:
         sb = max(256, (bm * max(4, mon.aux_bytes_per_row) + bm * bn * 4) // max(1, cu.warp_size))
@@ -1340,12 +1358,25 @@ def _nax_frame_words(prog, node, transducer):
     return math.ceil(abi_bytes / node.primary_cu.reg_word_bytes)
 
 
+def _attention_workspace(
+    prog: TileMonoidProgram, node: NodeArch, bq: int, bv: int, bkv: int, dk: int, nsg: int,
+    extents: tuple[int, ...] | None = None,
+) -> StreamingSoftmaxWorkspace:
+    from .scheduled_tile_ir import StreamingSoftmaxWorkspace
+    ind = prog.indirect_domain
+    staged = (ind is not None and ind.mode == IndirectMode.PAGED_KV) or prog.kv_codec is not None or prog.dual_view_kv is not None
+    return StreamingSoftmaxWorkspace.schedule(bq, bkv, bv, dk, staged,
+                                              extents or air_capability_for_node(node).nax_matrix_extents,
+                                              node.primary_cu.usable_sram_bytes, nsg)
+
+
 def _evaluate_candidate_plan(
     prog: TileMonoidProgram, node: NodeArch, bm: int, bn: int, bk: int, stages: int, num_subgroups: int, q_in_regs: bool, *,
     split_override: int | None = None, exec_mode: ExecutionMode = ExecutionMode.MMA, lowering_isa: LoweringISA,
     transducer: CodecTransducerSpec | None = None, exec_codomain_override: ExecCodomain | None = None,
     use_tg_cache: bool = False, extra_regs: int = 0, max_occ_per_cu: int | None = None,
     stage_budget: int | None = None, nax_frame: int | None = None,
+    attention_workspace: StreamingSoftmaxWorkspace | None = None,
 ) -> ParetoTilePlan | None:
     cu = node.primary_cu
     mon, cnodes = prog.monoid, prog.contracts
@@ -1353,7 +1384,7 @@ def _evaluate_candidate_plan(
     is_c2, is_elem_map = prog.is_interval_scan, prog.is_elementwise_map
     if lowering_isa is LoweringISA.PYTHON_REF:
         if is_2c:
-            m_md = dict(prog.metadata); dk_p, dv_p = int(m_md.get("D_k", cnodes[0].k if cnodes else 128)), int(m_md.get("D_v", prog.n))
+            dk_p, dv_p = prog.attention_dims
             n_ops = 2.0 * float(prog.batch * prog.m * prog.k * (dk_p + dv_p))
             n_syncs = float(max(1, prog.batch * prog.m * max(1, prog.k)))
         elif is_c2:
@@ -1412,19 +1443,20 @@ def _evaluate_candidate_plan(
     abi_frame_regs = 2 * (len(prog.inputs) + max(1, len(prog.outputs))) + 8
     carrier_regs = max(1, mon.resolved_combine_ir.scalar_carrier_bytes // 4)
     if is_2c:
-        m = dict(prog.metadata); dk, dv = int(m.get("D_k", cnodes[0].k if cnodes else 128)), int(m.get("D_v", prog.n))
+        dk, dv = prog.attention_dims
         qb, kb, vb = _domain_avg_bpe(prog.inputs[0].domain), (c_bpe if transducer else _domain_avg_bpe(prog.inputs[1].domain)), (c_bpe if transducer else _domain_avg_bpe(prog.inputs[2].domain))
         ar = max(16, mon.resolved_combine_ir.scalar_carrier_bytes * 2)
         sram_b = (bm * bk * 6 + bm * ar + 256 + lut_b) if (not cu.explicit_smem_staging) else ((0 if q_in_regs else int(math.ceil(bm * dk * qb))) + int(math.ceil(stages * bk * (dk * kb + dv * vb))) + bm * ar + stages * 8 + lut_b)
-        est_regs = min(cu.max_regs_per_thread + 64, math.ceil((bm * dv) / threads) + math.ceil((bm * bk) / threads) + (math.ceil((bm * dk * qb / 4.0) / threads) if q_in_regs else 0) + abi_frame_regs + 2 * carrier_regs + 8)
+        value_cols = bn if lowering_isa == LoweringISA.APPLE_NAX else dv
+        est_regs = min(cu.max_regs_per_thread + 64, math.ceil((bm * value_cols) / threads) + math.ceil((bm * bk) / threads) + (math.ceil((bm * dk * qb / 4.0) / threads) if q_in_regs else 0) + abi_frame_regs + 2 * carrier_regs + 8)
         swz_row = max(32, int(math.ceil(dk * max(0.25, kb))))
         if lowering_isa == LoweringISA.APPLE_SIMT:
             sram_b = lut_b + (dk * 4 if prog.dual_view_kv else 0)
         elif lowering_isa == LoweringISA.APPLE_NAX:
-            from .scheduled_tile_ir import StreamingSoftmaxWorkspace
-            width = max(dk, dv) if prog.indirect_domain or prog.kv_codec or prog.dual_view_kv else 0
-            sram_b = StreamingSoftmaxWorkspace(bm, bk, width).sram_bytes
-        full_dv_resident = (bn >= dv) and (dv <= 128) and (sram_b <= cu.usable_sram_bytes)
+            workspace = attention_workspace or _attention_workspace(prog, node, bm, bn, bk, dk, num_subgroups)
+            sram_b = workspace.sram_bytes
+            swz_row = 2 * (workspace.cache_width or bk)
+        full_dv_resident = bn >= dv and sram_b <= cu.usable_sram_bytes
     elif is_c2:
         sram_b, est_regs, swz_row = lut_b, abi_frame_regs + 2 * carrier_regs, 64
     elif not has_c:
@@ -1482,8 +1514,9 @@ def _evaluate_candidate_plan(
     alu_tf = max(0.1, node.alu_f32_tflops)
     sfu_tf = max(0.1, sum(d.cus_per_die * d.cu.sfu_ops_per_cycle * d.clock_ghz * 1e-3 for d in node.dies))
     apple_nax = lowering_isa is LoweringISA.APPLE_NAX
+    gv = math.ceil(dv / bn) if apple_nax and is_2c else 1
     if is_c2: total_tgs = prog.batch * math.ceil(max(1, prog.n) / threads) * sp
-    elif is_2c or (not has_c and not is_elem_map): total_tgs = prog.batch * math.ceil(prog.m / max(1, bm)) * sp
+    elif is_2c or (not has_c and not is_elem_map): total_tgs = prog.batch * math.ceil(prog.m / max(1, bm)) * gv * sp
     elif is_elem_map:
         te = prog.batch * prog.m * prog.n
         total_tgs = math.ceil(te / max(1, threads))
@@ -1509,7 +1542,7 @@ def _evaluate_candidate_plan(
         comp_req_warps = max(float(cu.warp_schedulers), float(cu.mma_latency_cycles + cu.sram_latency_cycles) / max(1.0, cu_issue_cyc))
         mma_atoms_tg = float(bm * bn) / max(1.0, float(ref.tile_m * ref.tile_n))
         eff_mma_warps = active_tgs_eff * min(float(num_subgroups), mma_atoms_tg)
-        if cu.explicit_smem_staging:
+        if cu.explicit_smem_staging or (apple_nax and is_2c and workspace.cache_elements):
             eff_mma_streams = active_tgs_eff * mma_atoms_tg
             occ_eff = min(1.0, eff_mma_warps / max(1.0, float(cu.warp_schedulers))) * min(1.0, eff_mma_streams / max(1.0, comp_req_warps))
         else:
@@ -1522,18 +1555,31 @@ def _evaluate_candidate_plan(
     t_dep_us = 0.0
     ab_eff = _domain_avg_bpe(prog.inputs[0].domain) if prog.inputs else 2.0
     if is_2c:
-        m = dict(prog.metadata); dk, dv = int(m.get("D_k", cnodes[0].k if cnodes else 128)), int(m.get("D_v", prog.n))
+        m = dict(prog.metadata)
         cm = 0.5 * (1.0 + float(bk) / max(1.0, float(prog.k))) if bool(m.get("causal", False) and prog.m == prog.k) else 1.0
         t_qk = sum((2.0 * prog.batch * prog.m * prog.k * s.col_extent * cm) / (max(0.1, node.mma_tflops(s.hw_operand) if (s.mma_spec and lowering_isa in (LoweringISA.APPLE_NAX, LoweringISA.SM120_TC)) else alu_tf) * occ_eff * wave_eff * 1e6) for s in (sops or (StratumMmaOp(0, 0, dk, TensorAtom.BF16, TensorAtom.BF16, HwOperand.BF16, cu.mma_for(HwOperand.BF16)),)))
         pvs = cnodes[1].stratum_ops if (len(cnodes) > 1 and cnodes[1].stratum_ops) else ()
         pv_op, pv_mma = (pvs[0].hw_operand, pvs[0].mma_spec is not None and lowering_isa in (LoweringISA.APPLE_NAX, LoweringISA.SM120_TC)) if pvs else (HwOperand.BF16, lowering_isa in (LoweringISA.APPLE_NAX, LoweringISA.SM120_TC) and cu.mma_for(HwOperand.BF16) is not None)
         t_pv = (2.0 * prog.batch * prog.m * prog.k * dv * cm) / (max(0.1, node.mma_tflops(pv_op) if pv_mma else alu_tf) * occ_eff * wave_eff * 1e6)
         t_smax = (prog.batch * prog.m * prog.k * cm) / (sfu_tf * occ_eff * wave_eff * 1e6)
-        issued_rows = math.ceil(prog.m / bm) * bm if apple_nax else prog.m
-        t_comp = (t_qk + t_pv + t_smax) * issued_rows / prog.m
+        if apple_nax:
+            # Each value block repeats QK and softmax, then contracts both BF16 planes of P.
+            qk_atoms = bm * bk / (ref.tile_m * ref.tile_n)
+            qk_warps = active_tgs_eff * min(num_subgroups, qk_atoms)
+            qk_occ = min(1.0, qk_warps / cu.warp_schedulers) * min(1.0, active_tgs_eff * qk_atoms / comp_req_warps)
+            t_qk *= occ_eff / qk_occ
+            # Rows issue complete SIMD waves, including two tree reductions per row.
+            issued_cols = math.ceil(bk / cu.warp_size) * cu.warp_size
+            row_ops = 3 * issued_cols + 2 * cu.warp_size * math.log2(cu.warp_size)
+            t_smax *= issued_cols / bk
+            t_smax += prog.batch * prog.m * prog.k * cm * row_ops / (bk * alu_tf * occ_eff * wave_eff * 1e6)
+            t_pv *= 2 * bn / dv
+            t_comp = (t_qk + t_smax + t_pv) * gv * (math.ceil(prog.m / bm) * bm) / prog.m
+        else:
+            t_comp = t_qk + t_smax + t_pv
         if transducer and c_dec_ops > 0.0:
             decoded_rows = prog.batch * math.ceil(prog.m / bm) * prog.k
-            t_comp = max(t_comp, decoded_rows * (dk + dv) * c_dec_ops / (alu_tf * 1e6))
+            t_comp = max(t_comp, decoded_rows * (dk * gv + dv) * c_dec_ops / (alu_tf * 1e6))
         qb, kb, vb = _domain_avg_bpe(prog.inputs[0].domain), (c_bpe if transducer else _domain_avg_bpe(prog.inputs[1].domain)), (c_bpe if transducer else _domain_avg_bpe(prog.inputs[2].domain))
         ab_eff = qb
         kv_bytes = float(prog.k) * (dk * kb + dv * vb)
@@ -1548,15 +1594,28 @@ def _evaluate_candidate_plan(
             working_set = kv_groups * sp * page_tokens * (dk * kb + dv * vb)
             hit = min(1.0, node.total_l2_bytes / max(1.0, working_set))
             kv_reuse = hit * kv_groups / prog.batch + (1.0 - hit) * q_tiles
-            l2_us = prog.batch * kv_bytes * q_tiles / (sum(d.l2_bw_gbs for d in node.dies) * chip_bw_frac * 1e3)
+            l2_bytes = prog.batch * prog.k * (dk * kb * gv + dv * vb) * q_tiles
+            serial_steps = math.ceil(prog.k / (sp * bk))
             if apple_nax:
-                stage_cycles = 2 * bk * (dk + dv) / cu.sram_bw_bytes_per_cycle
-                cycles = 5 * cu.barrier_latency_cycles + 2 * cu.mma_latency_cycles + stage_cycles
+                # Q is read by every K tile. Charge only rereads that do not fit in L1.
+                live = active_tgs_eff * (bm * dk * qb + bk * (dk * kb + bn * vb))
+                q_miss = 1.0 - min(1.0, cu.l1_bytes / live)
+                l2_bytes += prog.batch * prog.m * dk * qb * gv * sp * (1 + (serial_steps - 1) * q_miss)
+                chunks = math.ceil(dk / workspace.dk_chunk)
+                # K is written and read once, V is read twice, and both the score and
+                # its two probability planes make a round trip through the same SRAM.
+                stage_bytes = 2 * bk * (2 * dk + 3 * bn) + 4 * bm * bk * 4
+                # Resident groups can hide dependency latency but share the same SRAM ports.
+                stage_us = (total_tgs * serial_steps * stage_bytes /
+                            (node.total_cus * cu.sram_bw_bytes_per_cycle * cu.clock_ghz * 1e3))
+                cycles = (3 + 2 * chunks) * cu.barrier_latency_cycles + (chunks + 2) * cu.mma_latency_cycles
             else:
                 cycles = cu.l1_latency_ns * cu.clock_ghz + cu.barrier_latency_cycles
-            serial_steps = math.ceil(prog.k / (sp * bk))
-            t_dep_us = max(l2_us, cu_waves * serial_steps * cycles / (cu.clock_ghz * 1e3))
-        ai, tot_b = (2.0 * bm * bk * (dk + dv)) / max(1.0, bm * dk * qb + bk * dk * kb + bk * dv * vb), prog.batch * (prog.m * dk * qb + kv_bytes * kv_reuse + prog.m * dv * 2.0)
+            l2_us = l2_bytes / (sum(d.l2_bw_gbs for d in node.dies) * chip_bw_frac * 1e3)
+            serial_us = cu_waves * serial_steps * cycles / (cu.clock_ghz * 1e3)
+            t_dep_us = max(l2_us, t_comp + stage_us) + serial_us if apple_nax else max(l2_us, serial_us)
+        ai = (2.0 * bm * bk * (dk + value_cols)) / max(1.0, bm * dk * qb + bk * dk * kb + bk * value_cols * vb)
+        tot_b = prog.batch * (prog.m * dk * qb + kv_bytes * kv_reuse + prog.m * dv * 2.0)
     elif is_c2:
         L_ext, D_ext = max(1, int(prog.fold.domain_extent)), max(1, int(prog.n))
         ab, bb = (_domain_avg_bpe(prog.inputs[0].domain) if prog.inputs else 4.0), (_domain_avg_bpe(prog.inputs[1].domain) if len(prog.inputs) > 1 else 2.0)
@@ -1803,16 +1862,14 @@ _AddPlanFn = Callable[..., None]
 
 
 def _isa_2c_context(prog: TileMonoidProgram, node: NodeArch) -> tuple[int, int, bool, bool]:
-    meta = dict(prog.metadata)
-    dv = int(meta.get("D_v", prog.n))
-    dk = int(meta.get("D_k", prog.contracts[0].k if prog.contracts else dv))
+    dk, dv = prog.attention_dims
     std_sm = prog.monoid.resolved_combine_ir.is_standard_online_softmax()
     ep_2c = resolve_canonical_epilogue(prog)
     mma_2c_ok = (
         std_sm and len(prog.inputs) >= 3
         and prog.inputs[0].primary_atom == TensorAtom.BF16
         and (prog.kv_codec is not None or (prog.inputs[1].primary_atom == TensorAtom.BF16 and (prog.dual_view_kv is not None or prog.inputs[2].primary_atom == TensorAtom.BF16)))
-        and dk in (64, 128) and dv in (64, 128) and ep_2c.is_identity
+        and ep_2c.is_identity
         and node.supports_mma(_stratum_pair_hw_operand(prog.inputs[0].primary_atom, prog.inputs[1].primary_atom)) and node.supports_mma(HwOperand.BF16)
     )
     return dk, dv, std_sm, mma_2c_ok
@@ -2093,13 +2150,26 @@ NAX_DIRECT_ATOMS = {TensorAtom.BF16: "bf16", TensorAtom.INT8_SYM: "i8", TensorAt
 
 def _gen_apple_nax_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTransducerSpec | None, exec_codomain: ExecCodomain | None, add: _AddPlanFn) -> None:
     if prog.is_two_contract_stream:
-        _, dv, _, mma_2c_ok = _isa_2c_context(prog, node)
+        dk, dv, _, mma_2c_ok = _isa_2c_context(prog, node)
         if mma_2c_ok:
-            for bq in (32, 64):
-                for bkv in (32, 64):
-                    for sp in ((1, 2, 4, 8, 16) if bkv <= max(64, prog.k) else ()):
-                        if sp == 1 or prog.k >= sp * bkv:
-                            add(bq, dv, bkv, 2, 4, False, sp, ExecutionMode.MMA, LoweringISA.APPLE_NAX, cd=ExecCodomain.BF16)
+            cap = air_capability_for_node(node)
+            extents = cap.nax_matrix_extents
+            nsg = max(cap.general_simdgroups)
+            def tiles(length: int) -> tuple[int, ...]:
+                limit = min((e for e in extents if e >= length), default=max(extents))
+                return tuple(e for e in extents if e <= limit)
+            cover = max(tiles(dv))
+            values = tuple(e for e in extents if dv % e == 0 or e == cover)
+            for bq in tiles(prog.m):
+                for bkv in tiles(prog.k):
+                    for bv in values:
+                        workspace = _attention_workspace(prog, node, bq, bv, bkv, dk, nsg, extents)
+                        if workspace.sram_bytes > node.primary_cu.usable_sram_bytes:
+                            continue
+                        for sp in (1, 2, 4, 8, 16):
+                            if sp == 1 or prog.k >= sp * bkv:
+                                add(bq, bv, bkv, 2, nsg, False, sp, ExecutionMode.MMA, LoweringISA.APPLE_NAX,
+                                    cd=ExecCodomain.BF16, attention_workspace=workspace)
         return
     if not prog.has_contraction or prog.is_interval_scan or tspec is None:
         return
@@ -2394,7 +2464,9 @@ def _price_tile_candidates(prog, node, max_frontier, engine_id, exec_codomain):
     req_eng = str(engine_id).strip().lower() if engine_id is not None else None
     cands: list[ParetoTilePlan] = []
     nax_frame = None
-    def add(bm: int, bn: int, bk: int, st: int, nsg: int, qr: bool, sp: int | None, mode: ExecutionMode, isa: LoweringISA, tgc: bool = False, cd: ExecCodomain | None = None) -> None:
+    def add(bm: int, bn: int, bk: int, st: int, nsg: int, qr: bool, sp: int | None,
+            mode: ExecutionMode, isa: LoweringISA, tgc: bool = False, cd: ExecCodomain | None = None,
+            attention_workspace: StreamingSoftmaxWorkspace | None = None) -> None:
         if req_eng is not None and isa_engine_id(isa) != req_eng: return
         from .scheduled_tile_ir import staging_budgets
         nonlocal nax_frame
@@ -2406,7 +2478,7 @@ def _price_tile_candidates(prog, node, max_frontier, engine_id, exec_codomain):
             p = _evaluate_candidate_plan(
                 prog, node, bm, bn, bk, st, nsg, qr, split_override=sp, exec_mode=mode,
                 lowering_isa=isa, transducer=tspec, exec_codomain_override=cd, use_tg_cache=tgc,
-                stage_budget=budget, nax_frame=nax_frame)
+                stage_budget=budget, nax_frame=nax_frame, attention_workspace=attention_workspace)
             if p is not None and p.sram_bytes not in seen:
                 seen.add(p.sram_bytes)
                 cands.append(p)

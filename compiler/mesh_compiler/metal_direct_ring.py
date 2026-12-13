@@ -30,6 +30,7 @@ from .air_emitter import (
     AirKernelSpec,
     AirModuleBuilder,
     _emit_air_pub_epilogue_ir,
+    _emit_copysign_f32,
     _emit_fwht64_ssa,
     _emit_rad_sign_hoist,
     _f32_llvm_hex,
@@ -1046,6 +1047,8 @@ def emit_scalar_expr_air(expr: Any, env: dict[str, str], pfx: str, counter: list
             return f"{ir_a}{ir_b}  {dst} = fdiv fast float {va}, {vb}\n", dst
         if bop == ScalarBinaryOp.MAX:
             return f"{ir_a}{ir_b}  {dst} = call fast float @air.fast_fmax.f32(float {va}, float {vb}) #4\n", dst
+        if bop == ScalarBinaryOp.COPYSIGN:
+            return ir_a + ir_b + _emit_copysign_f32(dst, va, vb) + "\n", dst
         if bop == ScalarBinaryOp.MIN:
             return f"{ir_a}{ir_b}  {dst} = call fast float @air.fast_fmin.f32(float {va}, float {vb}) #4\n", dst
         raise ValueError(f"emit_scalar_expr_air: unsupported ScalarBinary op {bop!r}")

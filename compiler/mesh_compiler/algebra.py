@@ -228,6 +228,7 @@ def eval_scalar_expr(expr: ScalarExpr, env: Mapping[str, float]) -> float:
         if bop == ScalarBinaryOp.DIV: return a / b if abs(b) >= SCALAR_POS_EPS else 0.0
         if bop == ScalarBinaryOp.MAX: return a if a >= b else b
         if bop == ScalarBinaryOp.MIN: return a if a <= b else b
+        if bop == ScalarBinaryOp.COPYSIGN: return math.copysign(a, b)
         if bop == ScalarBinaryOp.POW:
             if b == 0.0:
                 return 1.0
@@ -674,6 +675,10 @@ def scalar_expr_diff(expr: ScalarExpr, var: str) -> ScalarExpr:
             )
         if op == ScalarBinaryOp.MAX: return ScalarSelect(ScalarCmpOp.GE, expr.a, expr.b, da, db)
         if op == ScalarBinaryOp.MIN: return ScalarSelect(ScalarCmpOp.LE, expr.a, expr.b, da, db)
+        if op == ScalarBinaryOp.COPYSIGN:
+            signed = ScalarBinary(op, ScalarConst(1.0), expr.b)
+            slope = ScalarSelect(ScalarCmpOp.LT, expr.a, ScalarConst(0.0), ScalarUnary(ScalarUnaryOp.NEG, signed), signed)
+            return ScalarSelect(ScalarCmpOp.EQ, expr.a, ScalarConst(0.0), ScalarConst(0.0), _s_mul(da, slope))
         if op == ScalarBinaryOp.POW:
             if isinstance(expr.b, ScalarConst) and expr.b.value == 0.0:
                 return ScalarConst(0.0)
@@ -761,7 +766,7 @@ def scalar_expr_from_op(op_name: PointwiseKind, *, is_bwd: bool = False, alpha: 
     x, y = ScalarVar("x"), ScalarVar("y")
     if k in (PointwiseKind.ADD, PointwiseKind.C0_ADD, PointwiseKind.RESIDUAL_ADD, PointwiseKind.ELEMWISE_ADD, PointwiseKind.BIAS_ADD):
         return ScalarBinary(ScalarBinaryOp.ADD, x, y)
-    if k in (PointwiseKind.SUB, PointwiseKind.MUL, PointwiseKind.DIV, PointwiseKind.MAX, PointwiseKind.MIN, PointwiseKind.POW):
+    if k in (PointwiseKind.SUB, PointwiseKind.MUL, PointwiseKind.DIV, PointwiseKind.MAX, PointwiseKind.MIN, PointwiseKind.POW, PointwiseKind.COPYSIGN):
         return ScalarBinary(ScalarBinaryOp(k), x, y)
     if k == PointwiseKind.MUL_SLICE:
         return ScalarBinary(ScalarBinaryOp.MUL, x, y)
@@ -806,6 +811,8 @@ def scalar_expr_op_counts(expr: ScalarExpr) -> tuple[float, float]:
         a2, s2 = scalar_expr_op_counts(expr.b)
         if expr.op == ScalarBinaryOp.DIV:
             return (a1 + a2 + 1.0, s1 + s2 + 1.0)
+        if expr.op == ScalarBinaryOp.COPYSIGN:
+            return (a1 + a2 + 3.0, s1 + s2)
         if expr.op == ScalarBinaryOp.POW:
             return (a1 + a2 + 1.0, s1 + s2 + 2.0)
         return (a1 + a2 + 1.0, s1 + s2)

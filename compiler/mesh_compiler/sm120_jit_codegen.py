@@ -1025,17 +1025,17 @@ def _emit_row_transform_kernel(
         s_idx = 0
         if is_cplx_ntt:
             for pl in mod_plans:
-                mi, half, m_bar = pl.modulus, pl.half, pl.barrett_mul
+                mi, m_bar = pl.modulus, pl.barrett_mul
                 ntt_bias = ((c_p * (q_max_i + 2) * mi + mi - 1) // mi) * mi
                 for r_i in range(c_p):
                     terms = " + ".join(f"q_c[{t_i}] * {int(pl.fwd_ntt_roots[r_i][t_i])}" for t_i in range(c_p))
-                    mod_stmts.append(f"            {{ const uint32_t up = static_cast<uint32_t>(({terms}) + {ntt_bias}); uint32_t rm = up - __umulhi(up, {m_bar}U) * {mi}U; if (rm >= {mi}U) rm -= {mi}U; int32_t rc = (rm > {half}U) ? (static_cast<int32_t>(rm) - {mi}) : static_cast<int32_t>(rm); O[static_cast<int64_t>({s_idx}) * slice_el + rb_eff + cg] = static_cast<int8_t>(rc); }}")
+                    mod_stmts.append(f"            {{ const uint32_t up = static_cast<uint32_t>(({terms}) + {ntt_bias}); uint32_t rm = up - __umulhi(up, {m_bar}U) * {mi}U; if (rm >= {mi}U) rm -= {mi}U; int32_t rc = (rm > {mi // 2}U) ? (static_cast<int32_t>(rm) - {mi}) : static_cast<int32_t>(rm); O[static_cast<int64_t>({s_idx}) * slice_el + rb_eff + cg] = static_cast<int8_t>(rc); }}")
                     s_idx += 1
         else:
             for pl in mod_plans:
-                mi, half, m_bar = pl.modulus, pl.half, pl.barrett_mul
+                mi, m_bar = pl.modulus, pl.barrett_mul
                 q_bias = ((q_max_i + 2 + mi - 1) // mi) * mi
-                mod_stmts.append(f"            {{ const uint32_t up = static_cast<uint32_t>(qi + {q_bias}); uint32_t rm = up - __umulhi(up, {m_bar}U) * {mi}U; if (rm >= {mi}U) rm -= {mi}U; int32_t rc = (rm > {half}U) ? (static_cast<int32_t>(rm) - {mi}) : static_cast<int32_t>(rm); int8_t b8 = static_cast<int8_t>(rc);")
+                mod_stmts.append(f"            {{ const uint32_t up = static_cast<uint32_t>(qi + {q_bias}); uint32_t rm = up - __umulhi(up, {m_bar}U) * {mi}U; if (rm >= {mi}U) rm -= {mi}U; int32_t rc = (rm > {mi // 2}U) ? (static_cast<int32_t>(rm) - {mi}) : static_cast<int32_t>(rm); int8_t b8 = static_cast<int8_t>(rc);")
                 for _r in range(c_p):
                     mod_stmts.append(f"              O[static_cast<int64_t>({s_idx}) * slice_el + rb_eff + cg] = b8;")
                     s_idx += 1
@@ -1451,8 +1451,8 @@ def _emit_rms_norm_kernel(
 
 _CUDA_COORDINATE = {
     BufferDtype.F16: ("__half2float({})", "__float2half_rn({})", "__half"),
-    BufferDtype.BF16: ("bf16_to_f32({})", "f32_to_bf16_rn({})", BUFFER_ABI[BufferDtype.BF16].cuda),
-    BufferDtype.F32: ("{}", "{}", BUFFER_ABI[BufferDtype.F32].cuda),
+    BufferDtype.BF16: ("bf16_to_f32({})", "f32_to_bf16_rn({})", BUFFER_ABI[BufferDtype.BF16].cuda_type),
+    BufferDtype.F32: ("{}", "{}", BUFFER_ABI[BufferDtype.F32].cuda_type),
 }
 
 
@@ -1472,7 +1472,7 @@ def _emit_page_kernel(prog, ep_ops, name, mode):
         buf = f"X{k}"
         bindings.append((buf, "in_edge", str(k)))
         if page:
-            ty = BUFFER_ABI[BufferDtype.U8].cuda
+            ty = BUFFER_ABI[BufferDtype.U8].cuda_type
         else:
             read, _, ty = _CUDA_COORDINATE[ATOM_STORAGE[atom].buffer]
         params.append((f"const {ty}* __restrict__ {buf}", buf, "ptr"))
@@ -1567,11 +1567,12 @@ def _emit_pointwise_kernel(
         token = {"add": "+", "mul": "*", "udiv": "/", "urem": "%"}[op]
         return f"({lhs} {token} {rhs})"
 
-    src_idx = view.affine_element_index("idx", index_expr) if view else "idx"
-    load_stmts = [
-        f"        const float {in_locals[i]} = {_load_expr(f'{in_ptrs[i]}[idx % {y_mod}]' if (i == 1 and y_mod > 0) else f'{in_ptrs[i]}[{src_idx}]', in_bf16)};"
-        for i in range(n_in)
-    ]
+    load_stmts = []
+    for i in range(n_in):
+        idx = f"(idx % {y_mod})" if i == 1 and y_mod else "idx"
+        src_idx = prog.input_element_index(i, idx, index_expr)
+        value = _load_expr(f"{in_ptrs[i]}[{src_idx}]", in_bf16)
+        load_stmts.append(f"        const float {in_locals[i]} = {value};")
     body = [
         "    const int64_t tid = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + static_cast<int64_t>(threadIdx.x);",
         "    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x), n_tot = static_cast<int64_t>(numel);",
@@ -1712,6 +1713,7 @@ def _emit_scalar_expr_cuda(expr: ScalarExpr, env: Mapping[str, str]) -> str:
         if bop == ScalarBinaryOp.DIV: return f"(([&](float _a, float _b){{ return fabsf(_b) >= 1e-30f ? (_a / _b) : 0.0f; }})({a}, {b}))"
         if bop == ScalarBinaryOp.MAX: return f"fmaxf({a}, {b})"
         if bop == ScalarBinaryOp.MIN: return f"fminf({a}, {b})"
+        if bop == ScalarBinaryOp.COPYSIGN: return f"copysignf({a}, {b})"
         if bop == ScalarBinaryOp.POW: return f"(([&](float _a, float _b){{ if (_b == 0.0f) return 1.0f; if (_a <= 1e-30f) return 0.0f; return __expf(fminf(fmaxf(_b * __logf(_a), -88.0f), 88.0f)); }})({a}, {b}))"
         raise ValueError(f"Unsupported CUDA ScalarBinary op={bop!r}")
     if isinstance(expr, ScalarSelect):
@@ -2058,8 +2060,8 @@ def emit_sm120_wire_codec_kernels(wire_codec: CodecExpr, *, page_bytes: int = 40
     smap = playout.stream_map()
     enc_aux_specs = [sp for sp in enc_micro.inputs if (not sp.is_scalar) and (sp.name not in smap)]
     dec_aux_specs = [sp for sp in dec_micro.inputs if (not sp.is_scalar) and (sp.name not in smap)]
-    enc_aux_params = [(f"const {BUFFER_ABI[sp.dtype].cuda}* __restrict__ p_{sp.name}", f"p_{sp.name}", "ptr") for sp in enc_aux_specs]
-    dec_aux_params = [(f"const {BUFFER_ABI[sp.dtype].cuda}* __restrict__ p_{sp.name}", f"p_{sp.name}", "ptr") for sp in dec_aux_specs]
+    enc_aux_params = [(f"const {BUFFER_ABI[sp.dtype].cuda_type}* __restrict__ p_{sp.name}", f"p_{sp.name}", "ptr") for sp in enc_aux_specs]
+    dec_aux_params = [(f"const {BUFFER_ABI[sp.dtype].cuda_type}* __restrict__ p_{sp.name}", f"p_{sp.name}", "ptr") for sp in dec_aux_specs]
     enc_aux_sfx = "".join(f", p_{sp.name}" for sp in enc_aux_specs)
     dec_aux_sfx = "".join(f", p_{sp.name}" for sp in dec_aux_specs)
 

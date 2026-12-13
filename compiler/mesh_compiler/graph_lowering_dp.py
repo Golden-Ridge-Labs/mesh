@@ -85,7 +85,7 @@ from .tile_monoid_ir import (
     TensorType, TileMonoidProgram, lift_affine_scan_to_tile_ir,
     lift_contract_to_tile_ir, lift_matrix_scan_to_tile_ir, lift_pointwise_to_tile_ir,
     lift_recurrent_carry_to_tile_ir, lift_repr_convert_to_tile_ir, lift_rms_norm_to_tile_ir,
-    lift_rope_to_tile_ir, lift_streaming_softmax_to_tile_ir, lift_transfer_to_tile_ir,
+    lift_rope_to_tile_ir, lift_streaming_fold_to_tile_ir, lift_streaming_softmax_to_tile_ir, lift_transfer_to_tile_ir,
     lift_welford_to_tile_ir, nax_activation_seam_cost_us, pass_elaborate_multi_stratum_domains, pass_price_tile_plans, pass_select_pareto_tile_plans,
     sum_monoid, _overwrite_monoid,
 )
@@ -1003,8 +1003,10 @@ def _build_index_map_pullback_layout(
 ) -> LayoutMorphism | None:
     """Build exact zero-copy ``LayoutMorphism`` pullback for ``transpose``/``slice``/``broadcast``/``reshape``."""
     top = op.op if isinstance(op, IRNode) else _solved_op_tile_op(op)
-    if not isinstance(top, IndexMapOp) or not src_shape or not dst_shape:
+    if not isinstance(top, IndexMapOp):
         return None
+    # A scalar occupies a single lane and broadcasts with zero stride.
+    src_shape, dst_shape = src_shape or (1,), dst_shape or (1,)
     kind = top.kind
     ad = op.attrs
     eb = max(1, int(elem_bytes))
@@ -1121,7 +1123,7 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
     if pullback is not None:
         batch = math.prod(pullback.shape[:-2])
         m_dim, n_dim = (1, pullback.shape[0]) if len(pullback.shape) == 1 else pullback.shape[-2:]
-        k_dim = fin.shape[-1]
+        k_dim = fin.shape[-1] if fin.shape else 1
     elif ec is not None: batch, m_dim, n_dim, k_dim = max(1, int(ec.total_batch)), max(1, int(ec.M)), max(1, int(ec.N)), max(1, int(ec.K))
     elif sc is not None: batch, m_dim, kv_len, d_k, d_v, n_dim, k_dim, causal = max(1, int(sc.total_batch)), max(1, int(sc.Q_len)), max(1, int(sc.KV_len)), max(1, int(sc.D_k)), max(1, int(sc.D_v)), max(1, int(sc.D_v)), max(1, int(sc.KV_len)), bool(sc.causal)
     elif tp is not None:
@@ -1417,7 +1419,8 @@ def _is_custom_monoid_fold(op: TileOp) -> bool:
 
 
 def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, out_state: PhysicalEdgeRepr, epilogue_ops: tuple[PointwiseKind, ...] = ()) -> TileMonoidProgram:
-    if spec.index_pullback is None and spec.attached_program is not None and (_is_custom_monoid_fold(spec.op) or _can_reuse_attached_program(spec, in_state, out_state, epilogue_ops=epilogue_ops)):
+    custom_stream = isinstance(spec.op, Stream2COp) and not spec.op.is_standard_softmax
+    if spec.index_pullback is None and spec.attached_program is not None and (custom_stream or _can_reuse_attached_program(spec, in_state, out_state, epilogue_ops=epilogue_ops)):
         return _apply_preserved_program_fields(spec.attached_program, spec, in_state)
     ia, oa, op, kind = in_state.tensor_atom, out_state.tensor_atom, spec.op, spec.op_kind
     ad = spec.ir_node.attrs if spec.ir_node is not None else NodeAnnotations()
@@ -1482,6 +1485,11 @@ def _build_tile_program_for_node(spec: _NodeSpec, in_state: PhysicalEdgeRepr, ou
         return _apply_preserved_program_fields(lift_affine_scan_to_tile_ir(spec.batch, spec.m, spec.n, is_block_scalar_gain=(spec.gain_mode is ScanGainMode.SCALAR), direction=op.direction, atom=ia, name=spec.node_id), spec, in_state)
     f0 = float(spec.ir_node.f[0]) if (spec.ir_node is not None and spec.ir_node.f) else 0.0
     if isinstance(op, RowFoldOp):
+        if op.is_custom_fold:
+            scale = dict(spec.attached_program.metadata).get("scale", 1.0) if spec.attached_program else 1.0
+            program = lift_streaming_fold_to_tile_ir(op.combine, batch=spec.batch, m=spec.m, k=spec.k,
+                                                    atom=ia, out_atom=oa, scale=scale, name=spec.node_id)
+            return _apply_preserved_program_fields(program, spec, in_state)
         if op.is_bwd or ad.ad_phase == ADPhase.BACKWARD:
             return _apply_preserved_program_fields(lift_rms_norm_to_tile_ir(spec.batch * spec.m, spec.k, eps=f0 if f0 > 0.0 else float((ad.eps if ad.eps is not None else 1e-06)), gemma_offset=bool((ad.gemma_offset if ad.gemma_offset is not None else False)), in_atom=ia, out_atom=oa, is_bwd=True, name=spec.node_id), spec, in_state, extra_meta={"ad_phase": ADPhase.BACKWARD})
         if op.is_welford:
@@ -5521,7 +5529,10 @@ def _lower_physical_graph(
                     _reg_edge(inp, ish, iel, declared_edge_state(val) if val is not None else ch.input_state, None, 0.0, True)
                 eis_w[inp] = True
                 if sp.weight_codec is not None: w_has_codec[inp] = True
-                rewired_in.append(inp); continue
+                # Pullbacks and pointwise expressions read parameters in the chosen input
+                # representation, just like activations. Reuse the same conversion below.
+                if sp.index_pullback is None and not isinstance(sp.op, PointwiseOp):
+                    rewired_in.append(inp); continue
             if orig_act_in is None: orig_act_in = inp
             if inp not in estate:
                 ish, iel = _infer_edge_shape_and_elems(inp, mg.values, sp)
@@ -5764,8 +5775,8 @@ def _lower_physical_graph(
         final_ops = rebuilt_ops
 
     # Zero-copy IndexMapOp pullback elision (Checklist 02 L46):
-    # Rewrite transpose/slice/broadcast/reshape ops feeding ContractOp consumers directly into
-    # composed LayoutMorphism pullbacks on TileMonoidProgram inputs, eliminating DRAM copies.
+    # Compose views into consumer inputs. Pointwise readers accept full-rank pullbacks,
+    # while matrix operands need a single 2D strided view.
     elided_pullbacks: dict[str, dict[str, Any]] = {}
     pers_early = {e for p in state_pairs for e in p} | {e for p in persistent_ports for e in (p.in_edge, p.out_edge, p.step_cursor_edge) if e is not None}
     out_early = set(output_names) if output_names is not None else None
@@ -5800,7 +5811,22 @@ def _lower_physical_graph(
                 cop = final_ops[ci]
                 ctop = _solved_op_tile_op(cop)
                 ctp = cop.tile_program
-                if not isinstance(ctop, ContractOp) or ctp is None or int(ctp.batch) != 1 or cslot not in (0, 1) or cslot >= len(ctp.inputs):
+                if ctp is None or cslot >= len(ctp.inputs):
+                    can_elide_all = False; break
+                prev_lay = ctp.inputs[cslot].layout
+                if isinstance(ctop, PointwiseOp):
+                    if (cop.lowering_isa not in (LoweringISA.APPLE_SIMT, LoweringISA.SM120_SIMT)
+                            or src_st != estate[dst_e] or src_st != cop.in_state
+                            or src_st not in (STD_BF16_STATE, STD_F32_STATE)
+                            or cop.out_state not in (STD_BF16_STATE, STD_F32_STATE)
+                            or ctp.page_map is not None):
+                        can_elide_all = False; break
+                    layout = lm_step
+                    if prev_lay is not None and (prev_lay.offset_bytes or not prev_lay.is_zero_copy_contiguous()):
+                        layout = lm_step.compose(prev_lay)
+                    planned_rewires.append((ci, cslot, layout, False))
+                    continue
+                if not isinstance(ctop, ContractOp) or int(ctp.batch) != 1 or cslot not in (0, 1):
                     can_elide_all = False; break
                 if cop.plan is not None and cop.plan.exec_mode == ExecutionMode.CODEBOOK_SPACE:
                     can_elide_all = False; break
@@ -5821,8 +5847,7 @@ def _lower_physical_graph(
                     if eis_w.get(src_e, False) and isinstance(ctp.weight_codec, CodecExpr) and not (isinstance(wc_b_core, CodecAtom) and wc_b_core.kind in (AtomKind.BF16, AtomKind.FP32)):
                         can_elide_all = False; break
                     t_rows, t_cols = int(ctp.n), int(ctp.k)
-                prev_lay = ctp.inputs[cslot].layout
-                is_prev_custom = prev_lay is not None and (prev_lay.offset_bytes != 0 or not prev_lay.is_linearly_contiguous())
+                is_prev_custom = prev_lay is not None and (prev_lay.offset_bytes != 0 or not prev_lay.is_zero_copy_contiguous())
                 eff_lm = lm_step.compose(prev_lay) if (is_prev_custom and prev_lay is not None) else lm_step
                 lm_2d = _flatten_layout_to_2d(eff_lm, t_rows, t_cols)
                 if lm_2d is None:

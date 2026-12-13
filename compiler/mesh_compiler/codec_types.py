@@ -175,9 +175,13 @@ class BufferDtype(StrEnum):
 class BufferABI(NamedTuple):
     width: int
     llvm: str
-    cuda: str
+    cuda_type: str
     air: str
     air_cast: str | None = None
+
+    @property
+    def cuda(self) -> str:
+        return self.cuda_type
 
     @property
     def air_binding(self):

@@ -29,18 +29,36 @@ def persistent_sram(frame, grid, nsg, worksteal, probe):
 
 @dataclass(frozen=True)
 class StreamingSoftmaxWorkspace:
-    """FP32 scores, BF16 probabilities, row state and aliased BF16 cache tile."""
+    """Scores reused as two BF16 probability planes, row state and one K/V tile."""
     bq: int
     bkv: int
     cache_width: int
+    dk_chunk: int = 0
+    rescale_slots: int = 4
+
+    @classmethod
+    def schedule(cls, bq: int, bkv: int, bv: int, dk: int, staged: bool,
+                 extents: tuple[int, ...], budget: int | None, groups: int) -> StreamingSoftmaxWorkspace:
+        # One rescale flag per SIMD group. Metal rounds the allocation to 16 bytes.
+        base = cls(bq, bkv, 0, rescale_slots=4 * ceil(groups / 4))
+        if not staged:
+            return base
+        limit = max(extents) if budget is None else (budget - base.sram_bytes) // (2 * bkv)
+        fitting = (e for e in extents if e <= limit)
+        chunk = min(fitting, key=lambda e: (ceil(dk / e), e), default=min(extents))
+        return cls(bq, bkv, max(chunk, bv), chunk, base.rescale_slots)
 
     @property
     def cache_elements(self) -> int:
         return self.bkv * self.cache_width
 
     @property
+    def row_words(self) -> int:
+        return self.rescale_slots + 3 * self.bq
+
+    @property
     def sram_bytes(self) -> int:
-        return 6 * self.bq * self.bkv + 12 * self.bq + 8 + 2 * self.cache_elements
+        return 4 * (self.bq * self.bkv + self.row_words) + 2 * self.cache_elements
 
 
 def sm120_warp_grid(bm: int, bn: int, n_warps: int, mma_m: int, mma_n: int) -> tuple[int, int] | None:

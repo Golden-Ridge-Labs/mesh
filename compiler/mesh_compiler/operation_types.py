@@ -29,6 +29,7 @@ class ScalarBinaryOp(StrEnum):
     MAX = "max"
     MIN = "min"
     POW = "pow"
+    COPYSIGN = "copysign"
 
 
 class ScalarCmpOp(StrEnum):
@@ -113,6 +114,7 @@ class PointwiseKind(StrEnum):
     MAX = "max"
     MIN = "min"
     POW = "pow"
+    COPYSIGN = "copysign"
     C0_ADD = "c0_add"
     RESIDUAL_ADD = "residual_add"
     ELEMWISE_ADD = "elemwise_add"
