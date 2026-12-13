@@ -66,6 +66,14 @@ def _is_numpy_name(name: str) -> bool:
     return name == "numpy" or name.startswith("numpy.")
 
 
+def _active_finder(owner: dict[str, Any]) -> Any:
+    finder = owner.get("_META_FINDER")
+    if (owner.get("_GUARD_INSTALLED") and finder in sys.meta_path
+            and getattr(getattr(finder, "find_spec", None), "__globals__", None) is owner):
+        return finder
+    return None
+
+
 def _find_caller_frame_info() -> tuple[str, bool]:
     enforce = os.environ.get("MESH_NO_NUMPY_ENFORCE") == "1"
     try:
@@ -76,7 +84,12 @@ def _find_caller_frame_info() -> tuple[str, bool]:
     while frame is not None:
         fn = frame.f_code.co_filename or ""
         norm_fn = fn.replace("\\", "/")
-        if fn == __file__ or fn.startswith("<frozen importlib") or "/importlib/" in norm_fn or norm_fn.endswith("/importlib/__init__.py"):
+        # A site hook may wrap the import before the staged find_spec sees it.
+        owner = frame.f_globals
+        registered_hook = (frame.f_code is getattr(owner.get("_guarded_import"), "__code__", None)
+                           and _active_finder(owner) is not None)
+        if (registered_hook or fn == __file__ or fn.startswith("<frozen importlib")
+                or "/importlib/" in norm_fn or norm_fn.endswith("/importlib/__init__.py")):
             frame = frame.f_back
             continue
         if enforce:
@@ -140,13 +153,13 @@ def install_no_numpy_guard() -> bool:
         # A site .pth and a staged checkout can load this file under different names.
         # Stacking the hooks makes one see the other as the caller of library imports.
         active = getattr(builtins.__import__, "__globals__", {})
-        finder = active.get("_META_FINDER")
-        if (getattr(builtins.__import__, "__code__", None) == _guarded_import.__code__
-                and getattr(importlib.import_module, "__code__", None) == _guarded_import_module.__code__
-                and finder is not None and finder in sys.meta_path
-                and finder.find_spec.__code__ == _NoNumpyMetaPathFinder.find_spec.__code__
-                and all(getattr(active.get(fn.__name__), "__code__", None) == fn.__code__
-                        for fn in (_find_caller_frame_info, _is_numpy_name, _path_in_protected_namespace, _is_exempt_third_party))):
+        finder = _active_finder(active)
+        if (finder is not None
+                and active.get("_guarded_import") is builtins.__import__
+                and active.get("_guarded_import_module") is importlib.import_module
+                and active.get("_PROTECTED_PATH_MARKERS") == _PROTECTED_PATH_MARKERS
+                and active.get("_PROTECTED_ROOT_SUFFIXES") == _PROTECTED_ROOT_SUFFIXES
+                and active.get("_EXEMPT_LIBRARY_MARKERS") == _EXEMPT_LIBRARY_MARKERS):
             _META_FINDER = finder
             _GUARD_INSTALLED = True
             return False
