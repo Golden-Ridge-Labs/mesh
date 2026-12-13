@@ -1549,7 +1549,8 @@ def _evaluate_candidate_plan(
     if is_mma_exec and has_c and not is_offload and ref is not None:
         cu_issue_cyc = (2.0 * float(ref.tile_m * ref.tile_n * ref.tile_k)) / max(1.0, float(ref.ops_per_cycle))
         comp_req_warps = max(float(cu.warp_schedulers), float(cu.mma_latency_cycles + cu.sram_latency_cycles) / max(1.0, cu_issue_cyc))
-        mma_atoms_tg = float(bm * bn) / max(1.0, float(ref.tile_m * ref.tile_n))
+        atom_area = max(1.0, float(ref.tile_m * ref.tile_n))
+        mma_atoms_tg = float(bm * bn) / atom_area
         eff_mma_warps = active_tgs_eff * min(float(num_subgroups), mma_atoms_tg)
         if cu.explicit_smem_staging or (apple_nax and is_2c and workspace.cache_elements):
             eff_mma_streams = active_tgs_eff * mma_atoms_tg
@@ -1573,7 +1574,7 @@ def _evaluate_candidate_plan(
         t_smax = (prog.batch * prog.m * prog.k * cm) / (sfu_tf * occ_eff * wave_eff * 1e6)
         if apple_nax:
             # Each value block repeats QK and softmax, then contracts both BF16 planes of P.
-            qk_atoms = bm * bk / (ref.tile_m * ref.tile_n)
+            qk_atoms = bm * bk / atom_area
             qk_warps = active_tgs_eff * min(num_subgroups, qk_atoms)
             qk_occ = min(1.0, qk_warps / cu.warp_schedulers) * min(1.0, active_tgs_eff * qk_atoms / comp_req_warps)
             t_qk *= occ_eff / qk_occ
@@ -1641,7 +1642,7 @@ def _evaluate_candidate_plan(
         fl = (elem_alu + elem_sfu) * n_work
         t_comp = ((elem_alu * n_work) / (alu_tf * occ_eff * wave_eff * 1e6)) + ((elem_sfu * n_work) / (sfu_tf * occ_eff * wave_eff * 1e6))
         ot = prog.epilogue.out_type
-        def read_elements(operand):
+        def read_elements(operand: TensorType) -> int:
             count = math.prod(max(1, int(d)) for d in operand.shape)
             if isinstance(prog.op, PointwiseOp) and operand.layout is not None:
                 count = min(count, operand.layout.footprint_elements)

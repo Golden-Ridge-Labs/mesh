@@ -25,7 +25,7 @@ from collections import deque
 from functools import partial
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace as dc_replace
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 from .abi_schema import (
     ATOM_SPEC_BY_NAME,
@@ -1124,12 +1124,13 @@ def _infer_node_spec(idx: int, ir_node: IRNode, values: Mapping[str, IRValue], *
     d_k, kv_len, causal = int((ad.D_k if ad.D_k is not None else ad.head_dim if ad.head_dim is not None else 128)), int((ad.KV_len if ad.KV_len is not None else ad.kv_len if ad.kv_len is not None else 0)), bool((ad.causal if ad.causal is not None else True))
     d_v = int((ad.D_v if ad.D_v is not None else d_k))
 
-    pullback = (_build_index_map_pullback_layout(ir_node, tuple(fin.shape), tuple(fout.shape), 1)
+    input_shape = fin.shape if fin is not None else ()
+    pullback = (_build_index_map_pullback_layout(ir_node, input_shape, tuple(fout.shape), 1)
                 if isinstance(op, IndexMapOp) and fin is not None and fout is not None else None)
     if pullback is not None:
         batch = math.prod(pullback.shape[:-2])
         m_dim, n_dim = (1, pullback.shape[0]) if len(pullback.shape) == 1 else pullback.shape[-2:]
-        k_dim = fin.shape[-1] if fin.shape else 1
+        k_dim = input_shape[-1] if input_shape else 1
     elif ec is not None: batch, m_dim, n_dim, k_dim = max(1, int(ec.total_batch)), max(1, int(ec.M)), max(1, int(ec.N)), max(1, int(ec.K))
     elif sc is not None: batch, m_dim, kv_len, d_k, d_v, n_dim, k_dim, causal = max(1, int(sc.total_batch)), max(1, int(sc.Q_len)), max(1, int(sc.KV_len)), max(1, int(sc.D_k)), max(1, int(sc.D_v)), max(1, int(sc.D_v)), max(1, int(sc.KV_len)), bool(sc.causal)
     elif tp is not None:
@@ -2294,7 +2295,7 @@ def _select_allocation(dp_state, backptrs, topo, ir_graph, domains, *, rate_capp
 
 
 def _pointwise_reads_layout(prog: TileMonoidProgram | None, isa: LoweringISA,
-                            src: PhysicalEdgeRepr, dst: PhysicalEdgeRepr, slot: int) -> bool:
+                            src: PhysicalEdgeRepr, dst: PhysicalEdgeRepr, slot: int) -> TypeGuard[TileMonoidProgram]:
     return (prog is not None and isinstance(prog.op, PointwiseOp) and slot < len(prog.inputs)
             and isa in (LoweringISA.APPLE_SIMT, LoweringISA.SM120_SIMT)
             and src in (STD_BF16_STATE, STD_F32_STATE) and dst in (STD_BF16_STATE, STD_F32_STATE)
@@ -2726,10 +2727,11 @@ def solve_graph_lowering_plan(
                     rows = chu.output_row_support.n_active if chu.output_row_support else sp_u.n
                     bits += rows * sp_u.k * effective_bpe(chu.weight_codec, k_dim=sp_u.k, rows=rows)
                 u_eng, t_dur = ("dma_nhi" if isinstance(sp_u.op, TransferOp) else isa_engine_id(chu.isa)), float(chu.node_est_us)
-                view = readers = None
+                view: PendingView | None = None
+                readers: list[TensorType] | None = None
                 if (u in views and chu.input_state == chu.output_state
                         and chu.input_state in (STD_BF16_STATE, STD_F32_STATE)):
-                    view = t_dur, chu.tile_program.inputs[0].layout
+                    view = t_dur, cast(TileMonoidProgram, chu.tile_program).inputs[0].layout
                     t_dur = 0.0
                 t_start, ssum, pipelined_end = float(eng_avail.get(u_eng, 0.0)), 0.0, None
                 next_encoded, activation_savings, fused_duration = still_encoded, 0.0, None
@@ -2755,16 +2757,16 @@ def solve_graph_lowering_plan(
                 for e in inc:
                     ssp, (src_st, src_eng, prior_view) = specs[e.src_idx], fmap[e.src_idx]
                     if prior_view is not None:
-                        pending_us, layout = prior_view
-                        slot = sp_u.ir_node.inputs.index(e.val_name)
+                        pending_us, pullback = prior_view
+                        slot = ir_graph.nodes[u].inputs.index(e.val_name)
                         if src_st == chu.input_state and view is not None:
-                            view = view[0] + pending_us, layout.compose(view[1])
+                            view = view[0] + pending_us, pullback.compose(view[1])
                         elif src_st == chu.input_state and _pointwise_reads_layout(
                                 chu.tile_program, chu.isa, chu.input_state, chu.output_state, slot):
                             activation_savings += pending_us
                             if readers is None:
                                 readers = list(chu.tile_program.inputs)
-                            readers[slot] = _project_operand(layout, readers[slot])
+                            readers[slot] = _project_operand(pullback, readers[slot])
                         else:
                             t_dur += pending_us
                     p_start, p_end, p_bm, p_bn = pred_times.get(e.src_idx, (0.0, cur_ms, 32, 64))
@@ -2815,9 +2817,10 @@ def solve_graph_lowering_plan(
                     elif fused_duration is None:
                         t_start = max(t_start, p_end + s_seam + s_ho)
                 if readers is not None:
-                    projected = dc_replace(chu.tile_program, inputs=tuple(readers))
-                    priced = price_pointwise_layout(projected, node, chu.plan)
-                    saved = chu.plan.est_us - priced.est_us
+                    projected = dc_replace(cast(TileMonoidProgram, chu.tile_program), inputs=tuple(readers))
+                    original_tile = cast(ParetoTilePlan, chu.plan)
+                    priced = price_pointwise_layout(projected, node, original_tile)
+                    saved = original_tile.est_us - priced.est_us
                     t_dur -= saved
                     activation_savings += saved
                 t_end = pipelined_end if pipelined_end is not None else (t_start + t_dur)
@@ -2846,24 +2849,24 @@ def solve_graph_lowering_plan(
         # predecessor times and tile geometry, so those remain in the key.
         if len(nstate) > 1 and (error_budget is not None or timed_producers):
             from .native_frontier import survivor_indices
-            groups = {}
-            for key, (_, _, engines, times) in nstate.items():
-                err = key[-1]
-                signature = (key[:-2], tuple(sorted(engines)), tuple(sorted(times.items())),
-                             err.witness_tier, err.min_acc_bits, err.row_rmse_buckets,
-                             tuple(x for x in err.sources if x in shared_sources))
-                groups.setdefault(signature, []).append(key)
+            groups: dict[tuple, list[FrontierKey]] = {}
+            for prefix, (_, _, engines, times) in nstate.items():
+                error = prefix[-1]
+                signature = (prefix[:-2], tuple(sorted(engines)), tuple(sorted(times.items())),
+                             error.witness_tier, error.min_acc_bits, error.row_rmse_buckets,
+                             tuple(x for x in error.sources if x in shared_sources))
+                groups.setdefault(signature, []).append(prefix)
             for keys in groups.values():
                 if len(keys) < 2:
                     continue
-                def costs(k):
+                def costs(k: FrontierKey) -> tuple[float, ...]:
                     ms, work, engines, _ = nstate[k]
                     return (ms, work, k[-2], k[-1].kl_divergence, k[-1].rel_rmse_bound,
                             *(engines[e] for e in sorted(engines)))
                 keep = set(survivor_indices((costs(k) for k in keys), 0.0))
-                for i, key in enumerate(keys):
+                for i, prefix in enumerate(keys):
                     if i not in keep:
-                        del nstate[key], sbp[key]
+                        del nstate[prefix], sbp[prefix]
         dp_state = nstate; backptrs.append(sbp)
     if weight_caps:
         limit = min(weight_caps)
@@ -5968,9 +5971,10 @@ def _lower_physical_graph(
                     if (hi_src := hi_edge_of.get(src_e)) is not None:
                         cop_ad = cop_ad.updated(act_hi_edge=hi_src)
                 if isinstance(new_op_c, PointwiseOp):
-                    priced = price_pointwise_layout(new_ctp, node, cop.plan)
+                    original_tile = cast(ParetoTilePlan, cop.plan)
+                    priced = price_pointwise_layout(new_ctp, node, original_tile)
                     new_ctp = dc_replace(new_ctp, selected_plan=priced)
-                    cop = dc_replace(cop, est_us=round(cop.est_us + priced.est_us - cop.plan.est_us, 4), plan=priced)
+                    cop = dc_replace(cop, est_us=round(cop.est_us + priced.est_us - original_tile.est_us, 4), plan=priced)
                 final_ops[ci] = dc_replace(cop, in_edges=tuple(new_in_edges), tile_program=new_ctp, attrs=cop_ad)
             elided_pullbacks[op_m.op_id] = {
                 "kind": kind_m,

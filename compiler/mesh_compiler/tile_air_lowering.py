@@ -59,6 +59,7 @@ from .tile_monoid_ir import (
     AffineGuard,
     CanonicalEpiloguePlan,
     ContractNode,
+    DualViewPayloadMorphism,
     FpContract,
     LayoutMorphism,
     MapCoordNode,
@@ -1027,7 +1028,7 @@ def _emit_c1_online_softmax_streaming(
 
     dk_b, dv_b, l2, l21, o_slots, oa, ob, klut, vlut = _init_kv_attn_state(em, kv_micro, D_k, D_v, tile_plan, "st")
     k_str, v_str = (dk_b, dv_b) if kv_micro is not None else (D_k, D_v)
-    def batch_strides(key, rows, width, pitch):
+    def batch_strides(key: str, rows: int, width: int, pitch: int) -> tuple[int, ...]:
         strides = meta.get(key, (rows * width,))
         return tuple(s * pitch // width for s in strides)
     batch_ir, bases = _emit_batch_decode("%b_idx", meta.get("batch_dims", (B,)), [
@@ -1419,17 +1420,17 @@ def emit_attention_cache_tile(
             dp = em.op(tag + "dv", f"bitcast bfloat addrspace(3)* {dp} to {ty} addrspace(3)*")
         em.emit(f"  store {ty} {value}, {ty} addrspace(3)* {dp}, align {align}")
 
-    def key_row(row: str, _) -> None:
+    def key_row(row: str, dual: DualViewPayloadMorphism) -> None:
         token = em.i32_add("%k0", row)
         base = em.i64_mul(source_row(token), pitch, "ubase")
-        def load(d):
+        def load(d: str) -> str:
             return em.load_elem_f32("%U", em.i64_offset(base, d), prog.inputs[1].primary_atom, "u")
         inv = None
         if dual.apply_k_norm:
-            def square(d, acc):
+            def square(d: str, acc: tuple[str, ...]) -> tuple[str]:
                 x = load(d)
                 return (em.f32_fma(acc[0], x, x),)
-            def inverse_rms():
+            def inverse_rms() -> str:
                 sq, = em.emit_for_loop("%lane", width, 32, square, carried=(("sq", "float", _F32_ZERO),), pfx="norm")
                 total = em.air_f32("simd_sum", sq, attr="#15", pfx="rsq")
                 ms = em.f32_mul(total, _f32_llvm_hex(1.0 / width))
@@ -1437,7 +1438,7 @@ def emit_attention_cache_tile(
             if tile < width:
                 # QK accumulates in registers, leaving the score buffer free until the last slice.
                 scores = f"@_fa_sms_{name}", workspace.bq * workspace.bkv, em.zext32(row)
-                def save_rms():
+                def save_rms() -> None:
                     scale = inverse_rms()
                     em.emit_if("%is_l0", lambda: em.tg_store_f32(*scores, scale), pfx="save_rms")
                 em.emit_if(em.i32_cmp("eq", start, 0), save_rms, pfx="first_chunk")
@@ -1447,15 +1448,15 @@ def emit_attention_cache_tile(
                 inv = inverse_rms()
         pos = em.op("pos", f"uitofp i32 {token} to float")
         theta = _f32_llvm_hex(-2.0 * math.log2(dual.rope_theta) / width)
-        def column(col, _):
+        def column(col: str, _: tuple[str, ...]) -> None:
             d = em.i32_add(start, col)
-            def unrotated():
+            def unrotated() -> str:
                 x = load(d)
                 if inv is not None:
                     weight = em.load_elem_f32("%W_K", em.zext32(d), prog.inputs[2].primary_atom, "wk")
                     x = em.f32_mul(em.f32_mul(x, inv), weight)
                 return x
-            def rotate():
+            def rotate() -> str:
                 if dual.rope_layout == "half":
                     _, pi = _emit_udiv_urem_const(em, d, width // 2, "kp")
                     d0, d1 = pi, em.i32_add(pi, width // 2)
@@ -1475,19 +1476,19 @@ def emit_attention_cache_tile(
             store(em.i32_add(em.i32_mul(row, tile), col), em.op("key", f"fptrunc float {key} to bfloat"))
         em.emit_for_loop("%lane", "%dk_len", 32, column, pfx="kcol")
 
-    def decode(i: str, _) -> None:
+    def decode(i: str, codec: CodecMicroProgram) -> None:
         row, local_block = _emit_udiv_urem_const(em, i, blocks, tag + "rc")
         slot = source_row(em.i32_add("%k0", row, tag + "tok"))
         block = em.i32_add(em.i32_lshr(start, 6, tag + "start"), local_block, tag + "block")
         row_blocks = math.ceil(width / 64)
-        def unpack():
+        def unpack() -> None:
             block64 = em.zext32(block, tag + "block64")
             addr = em.i64_add(em.i64_mul(slot, row_blocks, tag + "base"), block64, tag + "addr")
-            pair = _splice_codec_air_decode_block(em, micro, operand + "_", addr, block64, tag + "decode")
+            pair = _splice_codec_air_decode_block(em, codec, operand + "_", addr, block64, tag + "decode")
             col = em.i32_add(em.i32_mul(local_block, 64, tag + "blk"), em.i32_mul("%lane", 2, tag + "pair"), tag + "off")
             if tile < 64:
                 col = em.i32_sub(col, em.i32_and(start, 63, tag + "skip"), tag + "local", flags="")
-            def publish():
+            def publish() -> None:
                 value = "undef"
                 for j, x in enumerate(pair):
                     bf = em.op(tag + "bf", f"fptrunc float {x} to bfloat")
@@ -1497,10 +1498,10 @@ def emit_attention_cache_tile(
         live = em.i32_cmp("ult", block, row_blocks, tag + "live") if row_blocks % blocks else "true"
         em.emit_if(live, unpack, pfx=tag + "unpack")
 
-    def copy(i: str, _) -> None:
+    def copy(i: str, _: tuple[str, ...]) -> None:
         row, local = _emit_udiv_urem_const(em, i, tile // vec, tag + "rc")
         col = em.i32_add(start, em.i32_mul(local, vec, tag + "local"), tag + "col")
-        def publish():
+        def publish() -> None:
             slot = source_row(em.i32_add("%k0", row, tag + "tok"))
             src = em.i64_offset(em.i64_mul(slot, pitch, tag + "base"), col, 1, tag + "src")
             buf = "U" if dual else operand
@@ -1513,10 +1514,11 @@ def emit_attention_cache_tile(
         em.emit_if(em.i32_cmp("ult", col, width, tag + "valid") if width % tile else "true", publish, pfx=tag + "active")
 
     if dual and operand == "K":
-        em.emit_for_loop("%sg", "%k_len", threads // 32, key_row, pfx="krow")
+        em.emit_for_loop("%sg", "%k_len", threads // 32, lambda row, _: key_row(row, dual), pfx="krow")
     elif micro:
         blocks = math.ceil(tile / 64)
-        em.emit_for_loop("%sg", em.i32_mul("%k_len", blocks, tag + "count"), threads // 32, decode, pfx=tag + "decode")
+        em.emit_for_loop("%sg", em.i32_mul("%k_len", blocks, tag + "count"), threads // 32,
+                         lambda i, _: decode(i, micro), pfx=tag + "decode")
     else:
         vec = math.gcd(8, pitch, width, tile)
         em.emit_for_loop("%tid", em.i32_mul("%k_len", tile // vec, tag + "count"), threads, copy, pfx=tag + "copy")

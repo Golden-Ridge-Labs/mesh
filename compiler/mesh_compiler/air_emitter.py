@@ -3467,6 +3467,8 @@ class AirModuleBuilder:
         def _sm_row_body(is_inner: bool) -> str:
             t = "in" if is_inner else "bd"
             loads, svs, exps, sts = [], [], [], []
+            mx: str
+            total: str
             if not is_inner:
                 svs += [f"  %qg_{t} = add nuw i32 %q0, %r_{t}", f"  %kg0_{t} = add nuw i32 %k0, %lane"]
             for sl in range(cols_per_lane):
@@ -3690,11 +3692,12 @@ qk_done:"""
         batch_strides = sc.batch_strides_o if sc else (Q_len * D_v,)
         row_stride, col_stride = (sc.stride_o_m, sc.stride_o_d) if sc else (D_v, 1)
         save_lse = sc and sc.save_lse
-        axes = (("q", Q_len), ("b", total_batch))
+        axes: tuple[tuple[str, int | None], ...] = (("q", Q_len), ("b", total_batch))
         if bv_tile is not None:
             axes += (("v", None),)
         partial, stats = ("PARTIAL_O", "PARTIAL_LSE") if sc else ("O_part", "LSE")
-        args = (("buf_r", "float", partial), ("buf_r", "float", stats), ("buf_w", _atom_llvm_ty(atom)[1], "O"))
+        args: tuple[tuple[str, str, str], ...] = (
+            ("buf_r", "float", partial), ("buf_r", "float", stats), ("buf_w", _atom_llvm_ty(atom)[1], "O"))
         if save_lse:
             args += (("buf_w", "float", "LSE"),)
         args += (("tid", "", "tid"), (f"group_u{len(axes)}", "", "group"))
@@ -3707,11 +3710,11 @@ qk_done:"""
         em.emit_block(bdec)
         base = em.linear_offset_i64([("%b", num_splits * Q_len), ("%q", 1)])
 
-        def combine(s, state):
+        def combine(s: str, state: tuple[str, ...]) -> tuple[str, ...]:
             m, l, o = state
             row = em.i64_offset(base, s, Q_len)
             lse = em.load_elem_f32(f"%{stats}", row, TensorAtom.FP32)
-            def merge():
+            def merge() -> tuple[str, str, str]:
                 mn, ln, alpha, weight = _emit_online_softmax_step(em, m, l, lse)
                 idx = em.i64_offset(em.i64_mul(row, D_v), d)
                 value = em.load_elem_f32(f"%{partial}", idx, TensorAtom.FP32)

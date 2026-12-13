@@ -608,7 +608,7 @@ def _emit_python_ref(prog: TileMonoidProgram, plan: ParetoTilePlan, node: NodeAr
             d_sp = max(1, int(meta_sp.get("d_state", prog.n)))
             is_next_sp = (prog.op.kind == "shift_next")
             def _flatten(obj: Any) -> list[float]:
-                if isinstance(obj, (list, tuple)) or getattr(obj, "ndim", 0):
+                if isinstance(obj, (list, tuple)) or getattr(obj, "ndim", 0) > 0:
                     acc_f: list[float] = []
                     for item in obj:
                         acc_f.extend(_flatten(item))

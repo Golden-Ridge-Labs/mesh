@@ -13,7 +13,7 @@ import math
 import operator
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.fx as fx
@@ -87,7 +87,8 @@ LM_HEAD_TOPK_CE_BWD_TARGETS = _op_set(("mesh", "vllm_sasser"), "lm_head_topk_ce_
 OPT_ADAMW_TARGETS = _op_set(("mesh", "vllm_sasser"), "opt_adamw_step")
 OPT_MUON_NS_TARGETS = _op_set(("mesh", "vllm_sasser"), "opt_muon_ns_step")
 _DRAFT_MASK_MODE_MAP = {"parallel": 0, "causal": 1, "block_recurrent": 2}
-_SOURCE_TYPES = {
+_SourceType = tuple[int, CodecExpr | None, CodecDescriptor | None]
+_SOURCE_TYPES: dict[str, _SourceType] = {
     "bfloat16": (_a.MG_DTYPE_BF16, ATOM_WIRE_BF16, _BF16_DESC),
     "float16": (_a.MG_DTYPE_F16, ATOM_FP16, _FP16_DESC),
     "float32": (_a.MG_DTYPE_F32, ATOM_FP32, _FP32_DESC),
@@ -133,7 +134,7 @@ def extract_const_float(val: Any) -> float | None: return float(val) if (isinsta
 def leading_m_from_dims(dims: tuple[int | None, ...]) -> int: return 1 if len(dims) <= 1 else (-1 if any(d is None for d in dims[:-1]) else math.prod(int(d) for d in dims[:-1] if d is not None))
 def shapes_structurally_equal(raw_a: tuple[Any, ...] | None, raw_b: tuple[Any, ...] | None) -> bool: return raw_a is not None and raw_b is not None and len(raw_a) == len(raw_b) and all((a is b) or (a == b if isinstance(a, int) and isinstance(b, int) else str(a) == str(b)) for a, b in zip(raw_a, raw_b))
 
-def _source_type(dt: torch.dtype | None):
+def _source_type(dt: torch.dtype | None) -> _SourceType:
     return _SOURCE_TYPES.get(str(dt).removeprefix("torch."), (SOURCE_DTYPE, None, None))
 
 def torch_to_mg_dtype(dt: torch.dtype | None) -> int:
@@ -417,12 +418,12 @@ def _emit_index_map(c: _LiftCtx, src: str, dst: str, kind: IndexMapKind, **attrs
                          attrs=NodeAnnotations(fx_node=dst, shape=out.shape, torch_dtype=out.source_dtype,
                                                device=c.dev, **attrs)))
 
-def _lift_index_map(kind: IndexMapKind):
+def _lift_index_map(kind: IndexMapKind) -> Callable[[fx.Node, _LiftCtx], bool]:
     def lift(n: fx.Node, c: _LiftCtx) -> bool:
-        src = n.args[0].name
+        src = cast(fx.Node, n.args[0]).name
         attrs = {}
         if kind == IndexMapKind.SLICE:
-            def arg(i, key, default=None):
+            def arg(i: int, key: str, default: int | None = None) -> Any:
                 return n.args[i] if len(n.args) > i else n.kwargs.get(key, default)
             shape = c.values[src].shape
             dim = int(arg(1, "dim", 0)) % len(shape)
@@ -433,8 +434,8 @@ def _lift_index_map(kind: IndexMapKind):
     return lift
 
 def _lift_broadcast_in_dim(n: fx.Node, c: _LiftCtx) -> bool:
-    src = n.args[0].name
-    dims = n.args[2] if len(n.args) > 2 else n.kwargs["broadcast_dimensions"]
+    src = cast(fx.Node, n.args[0]).name
+    dims = cast(Sequence[int], n.args[2] if len(n.args) > 2 else n.kwargs["broadcast_dimensions"])
     shape = [1] * len(c.values[n.name].shape)
     for axis, extent in zip(dims, c.values[src].shape):
         shape[axis] = extent
@@ -446,9 +447,9 @@ def _lift_broadcast_in_dim(n: fx.Node, c: _LiftCtx) -> bool:
     _emit_index_map(c, src, n.name, IndexMapKind.BROADCAST)
     return True
 
-def _broadcast_inputs(n: fx.Node, c: _LiftCtx, *args: fx.Node) -> list[str]:
+def _broadcast_inputs(n: fx.Node, c: _LiftCtx, *args: fx.Node) -> list[str | None]:
     dst = c.values[n.name].shape
-    inputs = []
+    inputs: list[str | None] = []
     for i, arg in enumerate(args):
         name = arg.name
         src = c.values[name]
@@ -664,7 +665,7 @@ def _lift_sdpa(n: fx.Node, c: _LiftCtx) -> bool:
     group = hq // hkv
     # Expose the shared-head axis as a zero stride on K and V.
     batch_dims = (*axes[:-1], hkv, group) if group > 1 else axes
-    def strides(shape):
+    def strides(shape: tuple[int, ...]) -> tuple[int, ...]:
         padded = (1,) * (len(axes) + 2 - len(shape)) + shape
         leading = tuple(st if size != 1 else 0 for size, st in zip(padded[:-2], row_major_strides(padded)))
         if group == 1:
@@ -911,11 +912,11 @@ _METHOD_LIFTERS: dict[str, Callable[[fx.Node, _LiftCtx], bool]] = {
     "amin": _lift_row_reduction(MIN_COMBINE_IR, "amin"),
     "logsumexp": _lift_row_reduction(ONLINE_LSE_COMBINE_IR, "lse"),
 }
-def _lift_scalar(kind: PointwiseKind, *, rhs_index: int = 1, rhs_name: str = "other"):
+def _lift_scalar(kind: PointwiseKind, *, rhs_index: int = 1, rhs_name: str = "other") -> Callable[[fx.Node, _LiftCtx], bool]:
     def lift(n: fx.Node, c: _LiftCtx) -> bool:
         if not n.args or not isinstance(n.args[0], fx.Node) or set(n.kwargs) - {rhs_name}:
             return False
-        inputs = [n.args[0].name]
+        inputs: list[str | None] = [n.args[0].name]
         expr = scalar_expr_from_op(kind)
         if isinstance(expr, ScalarBinary):
             rhs = n.args[rhs_index] if len(n.args) > rhs_index else n.kwargs.get(rhs_name)
