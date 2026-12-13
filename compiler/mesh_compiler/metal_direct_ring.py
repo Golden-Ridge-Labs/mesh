@@ -2162,7 +2162,7 @@ def compile_mesh0_aot_collective_metallib(
 
     if await_mode == AwaitMode.NOOP:
         ir_fold = f"\ndefine void @{fold_name}({', '.join(f_params)}) local_unnamed_addr #0 {{\nentry:\n  ret void\n}}\n"
-        fold_threads = 32
+        fold_threads = sp_kick.max_wg_size
     elif is_comp:
         bpp = resolve_wire_page_spec(wc)[0]
         if await_mode in (AwaitMode.REDUCE, AwaitMode.REDUCE_RX_ONLY):

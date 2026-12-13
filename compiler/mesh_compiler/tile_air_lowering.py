@@ -1388,7 +1388,8 @@ def _lower_c2_matrix_scan_kernel(prog: TileMonoidProgram, kernel_name: str, plan
 
 
 # ---------------------------------------------------------------------------
-def _gather_token(em: _AirFuncEmitter, spec: IndexGatherSpec, token: str, tag: str) -> str:
+def _gather_token(em: _AirFuncEmitter, spec: IndexGatherSpec, token: str, tag: str, *, query: str | None = None) -> str:
+    """Resolve a logical position for staging, applying self visibility only at score time."""
     ctx = em.i32_cmp("ult", token, "%ctx_len", tag + "ctx")
     slot = em.i32_sel(ctx, token, 0, tag + "slot")
     idx = em.i64_offset("%ctx_base", slot, 1, tag + "offset")
@@ -1401,7 +1402,19 @@ def _gather_token(em: _AirFuncEmitter, spec: IndexGatherSpec, token: str, tag: s
         pos = em.i32_sel(ok, pos, -1, tag + "masked")
     if spec.has_self_kv:
         local = em.i32_sub(token, "%ctx_len", tag + "local", flags="")
-        return em.i32_sel(ctx, pos, em.i32_add("%q_base", local, tag + "self", flags=""), tag + "token")
+        self_pos = em.i32_add("%q_base", local, tag + "self", flags="")
+        if query is not None:
+            q_block, q_slot = _emit_udiv_urem_const(em, query, spec.block_size, tag + "qb")
+            k_block, k_slot = _emit_udiv_urem_const(em, local, spec.block_size, tag + "kb")
+            visible = em.i32_cmp("eq", k_block, q_block, tag + "same")
+            mode = spec.topology_id
+            if mode:
+                if mode == 2:
+                    q_slot = _emit_udiv_urem_const(em, q_slot, spec.sub_block_size, tag + "qr")[0]
+                    k_slot = _emit_udiv_urem_const(em, k_slot, spec.sub_block_size, tag + "kr")[0]
+                visible = em.i1_and(visible, em.i32_cmp("ule", k_slot, q_slot, tag + "past"), tag + "visible")
+            self_pos = em.i32_sel(visible, self_pos, -1, tag + "masked_self")
+        return em.i32_sel(ctx, pos, self_pos, tag + "token")
     return pos
 
 
@@ -1410,7 +1423,7 @@ def emit_attention_cache_tile(
     prog: TileMonoidProgram, micro: CodecMicroProgram | None, threads: int, batch_offset: str,
     gather: IndexGatherSpec | None = None,
 ) -> str:
-    """Stage just the current columns, addressing the source in full logical rows."""
+    """Stage the current columns. Paged head strides count full token rows, including padding."""
     em = _AirFuncEmitter(name)
     tag = operand.lower()
     em.cur_block = "do_qk" if operand == "K" else "sync_rc"
@@ -1436,8 +1449,9 @@ def emit_attention_cache_tile(
         idx = em.i64_offset("%table_base", page, 1, tag + "idx")
         ptr = em.op(tag + "ptr", f"getelementptr inbounds i32, i32 addrspace(1)* %BLOCK_TABLES, i64 {idx}")
         physical = em.op(tag + "phys", f"load i32, i32 addrspace(1)* {ptr}, align 4")
-        return em.linear_offset_i64([(physical, meta["num_kv_heads"] * ind.page_size),
-                                     ("%kv_head", ind.page_size), (off, 1)], tag + "slot")
+        head_stride = (gather.kv_head_stride if gather else 0) or ind.page_size
+        return em.linear_offset_i64([(physical, meta["num_kv_heads"] * head_stride),
+                                     ("%kv_head", head_stride), (off, 1)], tag + "slot")
 
     def store(dst: str, value: str, ty: str = "bfloat", align: int = 2) -> None:
         dp = em.tg_gep(cache, capacity, "bfloat", em.zext32(dst, tag + "dst64"), tag + "dp")

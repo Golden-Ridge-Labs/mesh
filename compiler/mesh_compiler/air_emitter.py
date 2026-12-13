@@ -3463,11 +3463,12 @@ class AirModuleBuilder:
                 return f"  %{tag}_cd = fmul fast float {src}, {_f32_llvm_hex(float(sc.scale) / float(sc.softcap))}\n  %{tag}_ct = call fast float @air.fast_tanh.f32(float %{tag}_cd) #11\n  {dst} = fmul fast float %{tag}_ct, {_f32_llvm_hex(float(sc.softcap) * LOG2E)}"
             return f"  {dst} = fmul fast float {src}, {scale_l2_hex}"
 
-        def _bound_mask(vin: str, vout: str, kg: str, qg: str, tag: str) -> str:
-            ls, mv = [f"  %{tag}_oob = icmp uge i32 {kg}, {kv_limit}"], f"%{tag}_oob"
+        def _bound_mask(vin: str, vout: str, slot: str, qg: str, tag: str) -> str:
+            ls, mv = [f"  %{tag}_oob = icmp uge i32 {slot}, {kv_limit}"], f"%{tag}_oob"
+            kg = slot
             if gather:
                 lookup = _AirFuncEmitter(name)
-                kg = _gather_token(lookup, gather, kg, tag)
+                kg = _gather_token(lookup, gather, slot, tag, query=qg)
                 ls += [*lookup.lines, f"  %{tag}_invalid = icmp uge i32 {kg}, %len",
                        f"  %{tag}_skip = or i1 {mv}, %{tag}_invalid"]
                 mv = f"%{tag}_skip"
@@ -3475,7 +3476,12 @@ class AirModuleBuilder:
                 ls.append(f"  %{tag}_abs = add i32 {qg}, %q_base")
                 qg = f"%{tag}_abs"
             if sc.causal:
-                ls += [f"  %{tag}_qlim = add i32 {qg}, {1 if paged else int(sc.causal_diag)}", f"  %{tag}_cau = icmp sge i32 {kg}, %{tag}_qlim", f"  %{tag}_m1 = or i1 {mv}, %{tag}_cau"]
+                ls += [f"  %{tag}_qlim = add i32 {qg}, {1 if paged else int(sc.causal_diag)}", f"  %{tag}_cau = icmp sge i32 {kg}, %{tag}_qlim"]
+                causal_mask = f"%{tag}_cau"
+                if gather and gather.has_self_kv:
+                    ls += [f"  %{tag}_is_ctx = icmp ult i32 {slot}, %ctx_len", f"  %{tag}_ctx_cau = and i1 %{tag}_is_ctx, {causal_mask}"]
+                    causal_mask = f"%{tag}_ctx_cau"
+                ls.append(f"  %{tag}_m1 = or i1 {mv}, {causal_mask}")
                 mv = f"%{tag}_m1"
             if sc.window_size > 0:
                 win_pred = "sgt" if paged else "sge"
