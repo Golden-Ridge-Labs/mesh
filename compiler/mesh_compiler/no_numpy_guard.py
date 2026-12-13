@@ -137,6 +137,19 @@ def install_no_numpy_guard() -> bool:
     with _GUARD_LOCK:
         if _GUARD_INSTALLED:
             return False
+        # A site .pth and a staged checkout can load this file under different names.
+        # Stacking the hooks makes one see the other as the caller of library imports.
+        active = getattr(builtins.__import__, "__globals__", {})
+        finder = active.get("_META_FINDER")
+        if (getattr(builtins.__import__, "__code__", None) == _guarded_import.__code__
+                and getattr(importlib.import_module, "__code__", None) == _guarded_import_module.__code__
+                and finder is not None and finder in sys.meta_path
+                and finder.find_spec.__code__ == _NoNumpyMetaPathFinder.find_spec.__code__
+                and all(getattr(active.get(fn.__name__), "__code__", None) == fn.__code__
+                        for fn in (_find_caller_frame_info, _is_numpy_name, _path_in_protected_namespace, _is_exempt_third_party))):
+            _META_FINDER = finder
+            _GUARD_INSTALLED = True
+            return False
         _META_FINDER = _NoNumpyMetaPathFinder()
         sys.meta_path.insert(0, _META_FINDER)
         _ORIG_IMPORT = builtins.__import__
