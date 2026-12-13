@@ -61,6 +61,7 @@ from .tile_monoid_ir import (
     ContractNode,
     DualViewPayloadMorphism,
     FpContract,
+    IndirectTileDomain,
     LayoutMorphism,
     MapCoordNode,
     MonoidFoldNode,
@@ -1067,7 +1068,14 @@ def _dual_key_pair(em, dv, wk_atom, d0_64, d1_64, k0, k1, inv_rms, k_pos_f, pv, 
     return k0, k1
 
 
-def _paged_query_bounds(em: _AirFuncEmitter, prog: TileMonoidProgram, bh: str) -> tuple[str, str, str, str, int]:
+def _paged_gather_args(gather: IndexGatherSpec | None) -> tuple[tuple[str, str, str], ...]:
+    if gather is None:
+        return ()
+    args = (("buf_r", "i32", gather.ctx_idx_name),)
+    return args + (("buf_r", "i8", gather.ctx_valid_name),) if gather.ctx_valid_name else args
+
+
+def _paged_query_bounds(em: _AirFuncEmitter, prog: TileMonoidProgram, bh: str, gather: IndexGatherSpec | None = None) -> tuple[str, str, str, str, int]:
     ind = prog.indirect_domain
     meta = dict(prog.metadata)
     B = int(meta.get("batch_seqs", ind.group_count))
@@ -1084,7 +1092,14 @@ def _paged_query_bounds(em: _AirFuncEmitter, prog: TileMonoidProgram, bh: str) -
     sl_raw = em.load_uniform_g_i32("%SEQ_LENS", em.zext32(b_seq, "b64"), ind.ragged_extent.counts_buf, "slraw")
     sl_p0 = em.i32_sel(em.i32_cmp("sgt", sl_raw, 0, "slpos"), sl_raw, 0, "slp0")
     seq_len = em.i32_sel(em.i32_cmp("ule", sl_p0, S_max, "slle"), sl_p0, S_max, "seqlen")
-    q_abs = em.i32_add("%q_idx", em.i32_sel(em.i32_cmp("uge", seq_len, Q_len, "geq"), em.i32_sub(seq_len, Q_len, "slsq", flags=""), 0, "bpos"), "qabs")
+    prefix = em.i32_sel(em.i32_cmp("uge", seq_len, Q_len, "geq"), em.i32_sub(seq_len, Q_len, "slsq", flags=""), 0, "bpos")
+    if gather:
+        context, _ = gather.paged_extents(S_max, Q_len)
+        em.emit(f"  %ctx_len = add i32 0, {context}")
+        em.emit(f"  %ctx_base = mul nuw i64 {em.zext32(b_seq)}, {context}")
+        em.emit(f"  %q_base = add i32 0, {prefix}")
+        em.emit(f"  %len = add i32 0, {seq_len}")
+    q_abs = em.i32_add("%q_idx", prefix, "qabs")
     k_end = em.i32_sel(em.i32_cmp("ult", (qa_p1 := em.i32_add(q_abs, 1, "qap1")), seq_len, "ltsl"), qa_p1, seq_len, "kend") if causal else seq_len
     if window_size > 0:
         k_start = em.i32_sel(em.i32_cmp("ugt", q_abs, window_size, "gtw"), em.i32_sub(q_abs, window_size, "qamw", flags=""), 0, "kstart")
@@ -1095,6 +1110,34 @@ def _paged_query_bounds(em: _AirFuncEmitter, prog: TileMonoidProgram, bh: str) -
         k_start = "0"
 
     return k_start, k_end, pt_b_base, hkv_idx, Hkv
+
+
+def _paged_gather_range(em: _AirFuncEmitter, gather: IndexGatherSpec, kv_len: int, q_len: int,
+                        splits: int, split_idx: str) -> tuple[str | int, str | int]:
+    """Partition logical slots before lookup so repeated and out-of-order keys retain their multiplicity."""
+    _, slots = gather.paged_extents(kv_len, q_len)
+    start, stop = _emit_split_chunk_bounds(em, split_idx, math.ceil(slots / splits), slots, "ctx") if splits > 1 else (0, slots)
+    return start, em.i32_sel(em.i32_cmp("ugt", "%len", 0), stop, 0)
+
+
+def _paged_gather_position(em: _AirFuncEmitter, gather: IndexGatherSpec, slot: str, lo: str, hi: str,
+                           causal: bool) -> tuple[str, str]:
+    """Apply physical bounds to context keys and let the gather topology govern self causality."""
+    pos = _gather_token(em, gather, slot, "pg", query="%q_idx")
+    if causal and gather.has_self_kv:
+        hi = em.i32_sel(em.i32_cmp("ult", slot, "%ctx_len"), hi, "%len")
+    valid = em.i32_cmp("ult", pos, hi)
+    if lo != "0":
+        valid = em.i1_and(valid, em.i32_cmp("uge", pos, lo))
+    return pos, valid
+
+
+def _paged_simt_slot(em: _AirFuncEmitter, ind: IndirectTileDomain, pos: str, table: str, head: str,
+                     heads: int, gather: IndexGatherSpec | None) -> str:
+    page, off = _emit_udiv_urem_const(em, pos, ind.page_size, "pg")
+    phys = em.load_uniform_g_i32("%BLOCK_TABLES", em.i64_offset(table, page), ind.page_table_buf or "", "phys")
+    stride = (gather.kv_head_stride if gather else 0) or ind.page_size
+    return em.linear_offset_i64([(phys, heads * stride), (head, stride), (off, 1)], "slot")
 
 
 def _lower_c1_online_softmax_dual_view_kernel(
@@ -1116,8 +1159,11 @@ def _lower_c1_online_softmax_dual_view_kernel(
     if dv.apply_k_norm:
         dyn_l.append(("buf_r", _atom_llvm_ty(wk_atom)[1], "W_K"))
     ind = prog.indirect_domain
+    meta = dict(prog.metadata)
+    gather = None
     if ind is not None:
-        dyn_l.extend((("buf_r", "i32", "BLOCK_TABLES"), ("buf_r", "i32", "SEQ_LENS")))
+        gather = getattr(prog.source_contract, "index_gather", None) or meta.get("index_gather")
+        dyn_l.extend((("buf_r", "i32", "BLOCK_TABLES"), ("buf_r", "i32", "SEQ_LENS"), *_paged_gather_args(gather)))
     partial = prog.split_stage == SplitStage.PARTIAL
     splits = prog.fold.split_factor if partial else 1
     axes = [("q_idx", Q_len)]
@@ -1158,20 +1204,24 @@ def _lower_c1_online_softmax_dual_view_kernel(
         d0 = em.i32_shl(p_var, 1, f"{pfx}_d0")
         return d0, em.i32_or(d0, 1, f"{pfx}_d1")
 
-    start, end = _emit_split_chunk_bounds(em, "%s_idx", math.ceil(KV_len / splits), KV_len, "kv") if partial else (0, KV_len)
     if ind is not None:
-        lo, hi, table, head, heads = _paged_query_bounds(em, prog, "%b_idx")
-        start = em.i32_sel(em.i32_cmp("ugt", lo, start), lo, start)
-        end = em.i32_sel(em.i32_cmp("ult", hi, end), hi, end)
+        lo, hi, table, head, heads = _paged_query_bounds(em, prog, "%b_idx", gather)
+    if gather:
+        start, end = _paged_gather_range(em, gather, KV_len, Q_len, splits, "%s_idx")
+    else:
+        start, end = _emit_split_chunk_bounds(em, "%s_idx", math.ceil(KV_len / splits), KV_len, "kv") if partial else (0, KV_len)
+        if ind is not None:
+            start = em.i32_sel(em.i32_cmp("ugt", lo, start), lo, start)
+            end = em.i32_sel(em.i32_cmp("ult", hi, end), hi, end)
 
     def _kv_step(k_phi: str, carried: tuple[str, ...]) -> tuple[str, str]:
         m_cur, l_cur = carried
         guard_ok = _emit_affine_guard_i1(em, score_map.guard, "%q_idx", k_phi, "dv_g", interior_unmasked=_prog_interior_unmasked(prog), k_bound_known=KV_len) if score_map and ind is None else "true"
+        if gather:
+            k_phi, guard_ok = _paged_gather_position(em, gather, k_phi, lo, hi, meta.get("causal", True))
         def _do_kv() -> tuple[str, str]:
             if ind is not None:
-                page, off = _emit_udiv_urem_const(em, k_phi, ind.page_size, "pg")
-                phys = em.load_uniform_g_i32("%BLOCK_TABLES", em.i64_offset(table, page), ind.page_table_buf, "phys")
-                u_row = em.linear_offset_i64([(phys, heads * ind.page_size * D), (head, ind.page_size * D), (off, D)], "ur")
+                u_row = em.i64_mul(_paged_simt_slot(em, ind, k_phi, table, head, heads, gather), D, "ur")
             else:
                 u_row = em.i64_offset(u_b_base, k_phi, D, "ur")
             pairs: list[tuple[str, str, str, str, str, str]] = []
@@ -1579,6 +1629,7 @@ def _lower_indirect_paged_kv_kernel(
     meta = dict(prog.metadata)
     if prog.dual_view_kv is not None and kv_micro is None:
         return _lower_c1_online_softmax_dual_view_kernel(prog, kernel_name, plan, tile_plan=tile_plan)
+    gather = getattr(prog.source_contract, "index_gather", None) or meta.get("index_gather")
     Q_len, P = prog.m, ind.page_size
     D_k, D_v = int(meta.get("D_k", qk_node.k)), int(meta.get("D_v", pv_node.n))
     save_lse = _save_lse_flag(prog)
@@ -1597,54 +1648,69 @@ def _lower_indirect_paged_kv_kernel(
     rows.append(("%q_idx", 1))
     kv_args = ([*_codec_air_dyn_args(kv_micro, "K_"), *_codec_air_dyn_args(kv_micro, "V_")] if kv_micro is not None
                else [("buf_r", _atom_llvm_ty(k_atom)[1], "K_CACHE"), ("buf_r", _atom_llvm_ty(v_atom)[1], "V_CACHE")])
-    dyn_l: list[tuple[str, str, str]] = [("buf_r", _atom_llvm_ty(q_atom)[1], "Q"), *kv_args, ("buf_r", "i32", "BLOCK_TABLES"), ("buf_r", "i32", "SEQ_LENS"), ("buf_w", _atom_llvm_ty(o_atom)[1], o_name)]
+    dyn_l: list[tuple[str, str, str]] = [("buf_r", _atom_llvm_ty(q_atom)[1], "Q"), *kv_args, ("buf_r", "i32", "BLOCK_TABLES"), ("buf_r", "i32", "SEQ_LENS"), *_paged_gather_args(gather), ("buf_w", _atom_llvm_ty(o_atom)[1], o_name)]
     if save_lse:
         dyn_l.append(("buf_w", "float", lse_name))
     dyn_args = tuple(dyn_l + [("lane", "", "lane"), (f"group_u{len(axes)}", "", "group")])
 
     em = _AirFuncEmitter(kernel_name)
     ret_blk = em.extract_group_and_guard(len(axes), tuple(axes), do_pfx="do_q")
-    k_start, k_end, pt_b_base, hkv_idx, Hkv = _paged_query_bounds(em, prog, "%bh_idx")
+    k_start, k_end, pt_b_base, hkv_idx, Hkv = _paged_query_bounds(em, prog, "%bh_idx", gather)
     q_base = em.linear_offset_i64([("%bh_idx", Q_len * D_k), ("%q_idx", D_k)], "qb")
     o_base = em.linear_offset_i64([(idx, stride * D_v) for idx, stride in rows], "ob")
     m_slot, l_slot = em.alloca_f32(_NEG_SENTINEL_F32, "m_slot"), em.alloca_f32(_F32_ZERO, "l_slot")
     dk_b, dv_b, l2, l21, o_slots, oa, ob, klut, vlut = _init_kv_attn_state(em, kv_micro, D_k, D_v, tile_plan, "pg")
     k_str, v_str = (dk_b, dv_b) if kv_micro is not None else (D_k, D_v)
-    pg_start = "0" if k_start == "0" else _emit_udiv_urem_const(em, k_start, P, "pgs")[0]
-    pg_has = em.i32_cmp("ugt", k_end, k_start, "pghas")
-    pg_last, _ = _emit_udiv_urem_const(em, em.i32_sel(pg_has, em.i32_sub(k_end, 1, "kem1", flags=""), 0, "kes"), P, "pgl")
-    pg_end = em.i32_sel(pg_has, em.i32_add(pg_last, 1, "pgp1"), pg_start, "pgend")
 
-    if is_split_stage1:
-        pages = em.i32_sub(pg_end, pg_start, "pages")
-        def boundary(idx: str) -> str:
-            count = _emit_udiv_urem_const(em, em.i32_mul(pages, idx, "pgmul"), splits, "pgdiv")[0]
-            return em.i32_add(pg_start, count, "pgbound")
-        pg_start, pg_end = boundary("%split_idx"), boundary(em.i32_add("%split_idx", 1, "nextsplit"))
+    def _accumulate(slot64: str) -> None:
+        m_new, l_new = _emit_kv_attn_token_step(
+            em, m_cur=em.load_slot(m_slot, "pmo"), l_cur=em.load_slot(l_slot, "plo"),
+            q_base=q_base, q_atom=q_atom, k_buf="%K_CACHE", v_buf="%V_CACHE",
+            k_row=em.i64_mul(slot64, k_str, "pkr"), v_row=em.i64_mul(slot64, v_str, "pvr"),
+            k_atom=k_atom, v_atom=v_atom, d_k=D_k, d_v=D_v, score_map=score_map, kv_micro=kv_micro,
+            dk_blocks=dk_b, dv_blocks=dv_b, lane2=l2, lane2_1=l21, o_slots=o_slots, o_slots_a=oa, o_slots_b=ob,
+            k_tg_lut=klut, v_tg_lut=vlut, pfx="pg",
+        )
+        em.store_slot(m_slot, m_new); em.store_slot(l_slot, l_new)
 
-    def _page_step(pg_phi: str, _: tuple[str, ...]) -> None:
-        phys_pg = em.load_uniform_g_i32("%BLOCK_TABLES", em.i64_offset(pt_b_base, pg_phi, 1, "pti"), ind.page_table_buf or "", "physpg")
-        pg_kbase, slot_pg_base = em.i32_mul(pg_phi, P, "pgkb"), em.linear_offset_i64([(phys_pg, Hkv * P), (hkv_idx, P)], "spgb")
-        def _slot_step(po_phi: str, __: tuple[str, ...]) -> None:
-            k_pos = em.i32_add(pg_kbase, po_phi, "kpos")
-            k_valid = em.i32_cmp("ult", k_pos, k_end, "klt")
-            if k_start != "0":
-                k_valid = em.i1_and(em.i32_cmp("uge", k_pos, k_start, "kge"), k_valid, "kval")
-            def _do_slot() -> None:
-                slot64 = em.i64_add(slot_pg_base, em.zext32(po_phi, "po64"), "slot64")
-                m_new, l_new = _emit_kv_attn_token_step(
-                    em, m_cur=em.load_slot(m_slot, "pmo"), l_cur=em.load_slot(l_slot, "plo"),
-                    q_base=q_base, q_atom=q_atom, k_buf="%K_CACHE", v_buf="%V_CACHE",
-                    k_row=em.i64_mul(slot64, k_str, "pkr"), v_row=em.i64_mul(slot64, v_str, "pvr"),
-                    k_atom=k_atom, v_atom=v_atom, d_k=D_k, d_v=D_v, score_map=score_map, kv_micro=kv_micro,
-                    dk_blocks=dk_b, dv_blocks=dv_b, lane2=l2, lane2_1=l21, o_slots=o_slots, o_slots_a=oa, o_slots_b=ob,
-                    k_tg_lut=klut, v_tg_lut=vlut, pfx="pg",
-                )
-                em.store_slot(m_slot, m_new); em.store_slot(l_slot, l_new)
-            em.emit_if(k_valid, _do_slot, pfx="po")
-        em.emit_for_loop(0, P, 1, _slot_step, pfx="po")
+    if gather:
+        start, stop = _paged_gather_range(em, gather, int(meta.get("max_seq_len", prog.k)), Q_len, splits, "%split_idx")
 
-    em.emit_for_loop(pg_start, pg_end, 1, _page_step, pfx="pg")
+        def _gather_step(slot: str, _: tuple[str, ...]) -> None:
+            pos, valid = _paged_gather_position(em, gather, slot, k_start, k_end, meta.get("causal", True))
+            def _load() -> None:
+                _accumulate(_paged_simt_slot(em, ind, pos, pt_b_base, hkv_idx, Hkv, gather))
+            em.emit_if(valid, _load, pfx="visible")
+
+        em.emit_for_loop(start, stop, 1, _gather_step, pfx="gather")
+    else:
+        pg_start = "0" if k_start == "0" else _emit_udiv_urem_const(em, k_start, P, "pgs")[0]
+        pg_has = em.i32_cmp("ugt", k_end, k_start, "pghas")
+        pg_last, _ = _emit_udiv_urem_const(em, em.i32_sel(pg_has, em.i32_sub(k_end, 1, "kem1", flags=""), 0, "kes"), P, "pgl")
+        pg_end = em.i32_sel(pg_has, em.i32_add(pg_last, 1, "pgp1"), pg_start, "pgend")
+
+        if is_split_stage1:
+            pages = em.i32_sub(pg_end, pg_start, "pages")
+            def boundary(idx: str) -> str:
+                count = _emit_udiv_urem_const(em, em.i32_mul(pages, idx, "pgmul"), splits, "pgdiv")[0]
+                return em.i32_add(pg_start, count, "pgbound")
+            pg_start, pg_end = boundary("%split_idx"), boundary(em.i32_add("%split_idx", 1, "nextsplit"))
+
+        def _page_step(pg_phi: str, _: tuple[str, ...]) -> None:
+            phys_pg = em.load_uniform_g_i32("%BLOCK_TABLES", em.i64_offset(pt_b_base, pg_phi, 1, "pti"), ind.page_table_buf or "", "physpg")
+            pg_kbase, slot_pg_base = em.i32_mul(pg_phi, P, "pgkb"), em.linear_offset_i64([(phys_pg, Hkv * P), (hkv_idx, P)], "spgb")
+            def _slot_step(po_phi: str, __: tuple[str, ...]) -> None:
+                k_pos = em.i32_add(pg_kbase, po_phi, "kpos")
+                k_valid = em.i32_cmp("ult", k_pos, k_end, "klt")
+                if k_start != "0":
+                    k_valid = em.i1_and(em.i32_cmp("uge", k_pos, k_start, "kge"), k_valid, "kval")
+                def _do_slot() -> None:
+                    slot64 = em.i64_add(slot_pg_base, em.zext32(po_phi, "po64"), "slot64")
+                    _accumulate(slot64)
+                em.emit_if(k_valid, _do_slot, pfx="po")
+            em.emit_for_loop(0, P, 1, _slot_step, pfx="po")
+
+        em.emit_for_loop(pg_start, pg_end, 1, _page_step, pfx="pg")
     _emit_softmax_finalize(em, em.load_slot(m_slot, "mfin"), em.load_slot(l_slot, "lfin"), f"%{o_name}", o_base, o_atom, D_v, save_lse, f"%{lse_name}", lambda: em.linear_offset_i64(rows, "plsei"), ret_blk, plan, o_slots=None if kv_micro is not None else o_slots, o_slots_ab=(oa, ob, dv_b, l2, l21) if kv_micro is not None else None, pfx="post")
     return em.finish_kernel(dyn_args, ret_blk)
 
