@@ -619,7 +619,7 @@ class MixedRadixPack(_MicroIRMixin):
     k_window: int = 64; active_fraction: float = 1.0; is_adjoint: bool = False
     q_a_max: int = 1; q_w_max: int = 1; hw_a_bits: int = 8; hw_w_bits: int = 8; acc_bits: int = 32
     carry_free_mma: bool = True; lane_radices: tuple[int, ...] = (); scale_fmt: ScaleFmt = ScaleFmt.PER_ROW_FP32
-    unsigned_intra_block: bool = False; phase_bits: int = 1
+    unsigned_intra_block: bool = False; phase_bits: int = 1; storage_packing: str = "direct"
     def children(self) -> tuple[CodecExpr, ...]: return (self.inner,)
     def __post_init__(self) -> None:
         if int(self.row_pack) < 1 or int(self.col_pack) < 1 or int(self.base_a) < 1 or int(self.base_w) < (2 if self.col_pack > 1 else 1):
@@ -630,6 +630,13 @@ class MixedRadixPack(_MicroIRMixin):
             raise ValueError(f"lane_radices length {len(self.lane_radices)} != col_pack {self.col_pack}")
         if int(self.phase_bits) not in (1, 2, 3, 4):
             raise ValueError(f"MixedRadixPack phase_bits must be in {{1,2,3,4}}, got {self.phase_bits}")
+        if self.storage_packing not in ("direct", "trit5", "swar_tans"):
+            raise ValueError(f"MixedRadixPack storage_packing must be 'direct', 'trit5', or 'swar_tans', got {self.storage_packing!r}")
+        if self.storage_packing in ("trit5", "swar_tans"):
+            if not self.carry_free_mma or int(self.col_pack) != 2 or int(self.q_w_max) != 1:
+                raise ValueError(f"SWAR storage_packing={self.storage_packing!r} requires carry_free_mma=True, col_pack=2, q_w_max=1; got {self}")
+            if int(self.base_w) < 3 or int(self.base_w) > 64:
+                raise ValueError(f"SWAR storage_packing={self.storage_packing!r} requires 3 <= base_w <= 64, got base_w={self.base_w}")
     @property
     def effective_radices(self) -> tuple[int, ...]:
         if self.lane_radices:
@@ -662,7 +669,8 @@ class MixedRadixPack(_MicroIRMixin):
         ph_s = f",p{self.phase_bits}" if int(self.phase_bits) > 1 else ""
         pfx = "UMixedRadix" if self.unsigned_intra_block else "MixedRadix"
         scale = f",bk={INT8_SCALE_LAYOUTS[self.scale_fmt][0]}" if self.scale_fmt == ScaleFmt.BLK64_FP32 else ""
-        return f"{pfx}[{self.row_pack}x{self.col_pack},b=({self.base_a},{self.base_w}),q=({self.q_a_max},{self.q_w_max}),kw={self.k_window}{af_s}{ph_s}{scale}]{'^T' if self.is_adjoint else ''}({self.inner.label()})"
+        sp_s = f",{self.storage_packing}" if self.storage_packing != "direct" else ""
+        return f"{pfx}[{self.row_pack}x{self.col_pack},b=({self.base_a},{self.base_w}),q=({self.q_a_max},{self.q_w_max}),kw={self.k_window}{af_s}{ph_s}{scale}{sp_s}]{'^T' if self.is_adjoint else ''}({self.inner.label()})"
 
 
 @dataclass(frozen=True)
@@ -1212,6 +1220,19 @@ def _bpe_of(expr: CodecExpr, bulk: bool, width: int | None = None, rows: int | N
         return 8 * expr.stages * (data + scales + align_up_bytes(expr.lut_entries)) / (rows * width)
     if isinstance(expr, (StreamLutCode, LogRangeCode)): return expr.effective_rate_bpe
     if isinstance(expr, MixedRadixPack):
+        if expr.storage_packing != "direct":
+            if expr.storage_packing == "trit5":
+                data_bpe = (13.0 * 8.0 / 64.0) if (not width or (width % 64) == 0) else (8.0 * math.ceil(width / 5) / width)
+            elif expr.storage_packing == "swar_tans":
+                data_bpe = 1.75
+            else:
+                raise NotImplementedError(f"TODO: MixedRadixPack storage_packing={expr.storage_packing!r} bpe accounting")
+            if width and expr.carry_free_mma:
+                block = INT8_SCALE_LAYOUTS[expr.scale_fmt][0] if expr.scale_fmt == ScaleFmt.BLK64_FP32 else width
+                scale_bits = 32.0 * (1 + int(expr.unsigned_intra_block)) * math.ceil(width / block)
+                return data_bpe + (0.0 if bulk else scale_bits / width)
+            scale_bpe = 0.0 if (bulk or expr.scale_fmt in (ScaleFmt.NONE, ScaleFmt.PER_ROW_FP32)) else (16.0 / 64.0)
+            return data_bpe + scale_bpe
         if width and expr.carry_free_mma:
             if rows:
                 data_bpe = 8.0 * math.ceil(rows / expr.col_pack) / rows
@@ -1621,6 +1642,12 @@ def codec_expr_structure(expr: CodecExpr) -> CodecStructure:
     if isinstance(expr, MixedRadixPack):
         b = codec_expr_structure(expr.inner)
         m, af, gk = codec_roofline_factors(expr)
+        if expr.storage_packing == "trit5":
+            unp = ((HwOperand.I8, 1.5), (HwOperand.BF16, 3.0))
+            return replace(b, bpe_payload=effective_bpe(expr), unpack_ops_by_operand=unp, sram_lut_bytes=1024, supports_had_passthrough=True, macs_per_hw_op=m, acc_guard_k=gk, active_fraction=af)
+        if expr.storage_packing == "swar_tans":
+            unp = ((HwOperand.I8, 2.2), (HwOperand.BF16, 3.8))
+            return replace(b, bpe_payload=effective_bpe(expr), unpack_ops_by_operand=unp, sram_lut_bytes=128, supports_had_passthrough=True, macs_per_hw_op=m, acc_guard_k=gk, active_fraction=af)
         unp = ((HwOperand.I8, 0.0), (HwOperand.BF16, 2.0)) if expr.carry_free_mma else ((HwOperand.I8, 2.2), (HwOperand.BF16, 3.0), (HwOperand.F16, 3.0))
         return replace(b, bpe_payload=effective_bpe(expr), unpack_ops_by_operand=unp, supports_had_passthrough=True, macs_per_hw_op=m, acc_guard_k=gk, active_fraction=af)
     if isinstance(expr, OrthoWrap):
@@ -1880,7 +1907,9 @@ def codec_expr_tag(expr: CodecExpr) -> str:
         base = f"{'had_' if has_had else ''}slut{core.bits_per_index}b{st_s}"
     elif isinstance(core, LogRangeCode): base = core.wire_tag()
     elif isinstance(core, OzakiCrtCode): base = core.wire_tag()
-    elif isinstance(core, MixedRadixPack): base = f"{'had_' if has_had else ''}{'umr' if core.unsigned_intra_block else 'mr'}{core.row_pack}x{core.col_pack}_{codec_expr_tag(core.inner)}"
+    elif isinstance(core, MixedRadixPack):
+        sp_s = f"_{core.storage_packing}" if core.storage_packing != "direct" else ""
+        base = f"{'had_' if has_had else ''}{'umr' if core.unsigned_intra_block else 'mr'}{core.row_pack}x{core.col_pack}{sp_s}_{codec_expr_tag(core.inner)}"
     elif isinstance(core, SubspaceSplitSum): base = f"subspace{core.rank_r}_{codec_expr_tag(core.subspace)}__{codec_expr_tag(core.complement)}"
     elif isinstance(core, BlockSplitSum): base = "empty_split"
     else: raise TypeError(type(core))
