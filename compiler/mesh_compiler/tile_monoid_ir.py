@@ -510,17 +510,52 @@ class DualViewPayloadMorphism:
     storage_compression_ratio = property(lambda self: 2.0)
     rope_sign = property(lambda self: -1.0 if self.rope_inverse else 1.0)
 
+def _codec_page_is_int8(page: CodecPage) -> bool:
+    from .codec_algebra import AtomKind, SparseOutlierSplit, primary_codec_leaf
+    expr = getattr(getattr(page, "encoder", None), "source_expr", None)
+    if expr is None:
+        return False
+    core = expr.unwrap_transforms().core
+    if isinstance(core, SparseOutlierSplit):
+        core = core.bulk.unwrap_transforms().core
+    leaf = primary_codec_leaf(core)
+    return getattr(leaf, "kind", None) == AtomKind.INT8
+
+
+_PAGE_MAP_OPS = (PointwiseOp, FrameCastOp, RowFoldOp, ContractOp, Stream2COp, TransferOp)
+
+
 @dataclass(frozen=True)
 class PageMap:
-    op: PointwiseOp
+    op: TileOp
     inputs: tuple[tuple[str, TensorAtom, CodecPage | None], ...]
     output: CodecPage | None
     atom: TensorAtom
     lanes: int
+    in_lanes: int = 0
 
     @property
-    def blocks(self):
-        return (self.lanes+63)//64
+    def blocks(self) -> int:
+        return (self.lanes + 63) // 64
+
+    @property
+    def input_lanes(self) -> int:
+        return self.in_lanes if self.in_lanes > 0 else self.lanes
+
+    @property
+    def is_elementwise(self) -> bool:
+        return isinstance(self.op, (PointwiseOp, FrameCastOp))
+
+    @property
+    def has_int8_page(self) -> bool:
+        if self.atom == TensorAtom.INT8_SYM:
+            return True
+        if self.output is not None and _codec_page_is_int8(self.output):
+            return True
+        return any(
+            atom == TensorAtom.INT8_SYM or (pg is not None and _codec_page_is_int8(pg))
+            for _, atom, pg in self.inputs
+        )
 
 
 @dataclass(frozen=True)
@@ -560,14 +595,27 @@ class TileMonoidProgram:
 
     @property
     def page_map(self) -> PageMap | None:
-        if not isinstance(self.op, (PointwiseOp, FrameCastOp)):
+        if not isinstance(self.op, _PAGE_MAP_OPS):
             return None
-        if not (self.input_pages or self.output_page or isinstance(self.op, PointwiseOp) and self.op.phase):
+        has_in_pages = any(p is not None for p in self.input_pages)
+        has_phase = isinstance(self.op, PointwiseOp) and bool(self.op.phase)
+        if not (has_in_pages or self.output_page is not None or has_phase):
             return None
-        op = self.op if isinstance(self.op, PointwiseOp) else PointwiseOp()
-        args = tuple((name, self.inputs[i].primary_atom, self.input_pages[i] if self.input_pages else None)
-                     for i,name in enumerate(op.input_vars))
-        return PageMap(op, args, self.output_page, self.epilogue.out_type.primary_atom, self.batch*self.m*self.n)
+        if isinstance(self.op, (PointwiseOp, FrameCastOp)):
+            op: TileOp = self.op if isinstance(self.op, PointwiseOp) else PointwiseOp()
+            names = op.input_vars
+            in_lanes = self.batch * self.m * self.n
+        else:
+            op = self.op
+            names = tuple(t.name for t in self.inputs)
+            in_lanes = self.batch * self.m * max(1, self.k)
+        args = tuple(
+            (name, self.inputs[i].primary_atom, self.input_pages[i] if i < len(self.input_pages) else None)
+            for i, name in enumerate(names)
+            if i < len(self.inputs)
+        )
+        out_atom = self.epilogue.out_type.primary_atom if self.epilogue.out_type is not None else (self.inputs[0].primary_atom if self.inputs else TensorAtom.BF16)
+        return PageMap(op, args, self.output_page, out_atom, self.batch * self.m * self.n, in_lanes)
 
     monoid = property(lambda self: self.fold.monoid)
     outputs = property(lambda self: (self.epilogue.out_type,) if self.epilogue.out_type is not None else ())
@@ -1284,7 +1332,10 @@ def reject_dense_int8_materialization(prog: TileMonoidProgram) -> None:
     if kc is not None and not prog.is_two_contract_stream and is_forbidden_dense_int8_codec(kc):
         raise ValueError(f"Forbidden dense INT8 kv_codec materialization on {prog.name!r}: {kc.label()}")
     if has_c and wc is None and kc is None:
-        for inp in prog.inputs:
+        for idx_i, inp in enumerate(prog.inputs):
+            pg_i = prog.input_pages[idx_i] if idx_i < len(prog.input_pages) else None
+            if pg_i is not None and not is_forbidden_dense_int8_codec(pg_i.encoder.source_expr):
+                continue
             if len(inp.domain.strata) == 1 and inp.domain.strata[0].atom is TensorAtom.INT8_SYM:
                 raise ValueError(f"Forbidden uniform dense INT8_SYM tensor {inp.name!r} across all tiles in {prog.name!r}; compose via MixedRadixPack, BlockSplitSum, SparseOutlierSplit, StreamLutCode, or ResidualCode")
 

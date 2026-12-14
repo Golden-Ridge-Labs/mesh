@@ -375,14 +375,23 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
         "rows": (b * m) if role in (StageRole.REPR_CONVERT, StageRole.RMS_NORM, StageRole.ROPE, StageRole.POINTWISE, StageRole.MONOID_FOLD) else m, "q_len": m, "sq": m, "kv_len": k, "skv": k, "l": k,
         "n": nel if ("m" not in pn_low and "rows" not in pn_low) else n, "n_out": n, "v": n, "cols": n, "dim": n, "h": n,
         "d": k if ("v" in pn_low and "d" in pn_low) else n, "head_dim": n, "dk": int(meta.get("D_k", n)), "dv": int(meta.get("D_v", n)),
-        "k": k, "in_dim": k, "out_dim": n, "split_k": sk, "split_kv": int(tcfg.get("split_kv", sk)), "splits": sk, "n_parts": sk, "numel": nel, "total": nel,
+        "k": k, "kv": k, "in_dim": k, "out_dim": n, "split_k": sk, "split_kv": int(tcfg.get("split_kv", sk)), "splits": sk, "n_parts": sk, "numel": nel, "total": nel,
+        "num_blocks": (nel + 63) // 64,
         "pub_epoch": int(meta.get("pub_epoch", 1) or 1),
+        "dyadic_m": int(meta.get("dyadic_m", getattr(attrs, "dyadic_m", 0) or 0)),
+        "dyadic_shift": int(meta.get("dyadic_shift", getattr(attrs, "dyadic_shift", 0) or 0)),
+        "prng_seed": int(meta.get("prng_seed", getattr(attrs, "prng_seed", 0x9E3779B9) or 0x9E3779B9)) & 0xFFFFFFFF,
+        "k_hi": int(meta.get("outlier_split_k", getattr(attrs, "outlier_split_k", 0) or 0)),
         "flags": rc_flags, "eps": _fscalar("eps", 1e-6), "scale": _fscalar("scale", 1.0),
+        "temperature": _fscalar("temperature", 1.0),
+        "gumbel_window": _fscalar("gumbel_window", 16.0),
         "alpha": float(cep.alpha) if (cep is not None and cep.alpha != 1.0) else _fscalar("alpha", 1.0),
         "beta": float(cep.beta) if (cep is not None and cep.beta != 0.0) else _fscalar("beta", 0.0),
         "softcap": float(cep.softcap) if (cep is not None and cep.softcap != 0.0) else _fscalar("softcap", 0.0),
         "scale_a": _fscalar("scale_a", float(in0_s) if in0_s is not None else 1.0, "a_scale"),
         "scale_b": _fscalar("scale_b", float(in1_s) if in1_s is not None else 1.0, "b_scale"),
+        "scale_w": _fscalar("scale_w", float(in1_s) if in1_s is not None else 1.0, "w_scale"),
+        "scale_o": _fscalar("scale_o", 1.0, "o_scale"),
     }
     if (idom := getattr(tp, "indirect_domain", None)) is not None:
         imode, gcnt = getattr(idom, "mode", ""), int(getattr(idom, "group_count", 1))
@@ -613,15 +622,36 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         wc = solved_wc if solved_wc is not None else (getattr(tx, "codec", None) or attrs.wire_codec_expr or attrs.wire_codec)
         if wc is None:
             raise UnsupportedMeshIROpError(f"Transfer op {sop.op_id!r} missing solved wire_codec (got {wc!r}; silent bf16 fallback forbidden)")
+        tp_tx = getattr(sop, "tile_program", None)
+        pm_tx = tp_tx.page_map if tp_tx is not None else None
+        tx_page = (pm_tx.output or next((p for _, _, p in pm_tx.inputs if p is not None), None)) if (pm_tx is not None and pm_tx.has_int8_page) else None
+        in_st_tx, out_st_tx = getattr(sop, "in_state", None), getattr(sop, "out_state", None)
+        is_i8_wc = False
+        if isinstance(wc, CodecExpr):
+            from .codec_algebra import AtomKind, SparseOutlierSplit, primary_codec_leaf
+            _wc_core = wc.unwrap_transforms().core
+            if isinstance(_wc_core, SparseOutlierSplit):
+                _wc_core = _wc_core.bulk.unwrap_transforms().core
+            is_i8_wc = getattr(primary_codec_leaf(_wc_core), "kind", None) == AtomKind.INT8
+        elif isinstance(wc, str):
+            is_i8_wc = wc.strip().lower() in ("int8", "i8", "had8", "int8_sym", "had8_i8")
+        is_i8_transfer = bool(
+            tx_page is not None
+            or is_i8_wc
+            or (in_st_tx is not None and getattr(in_st_tx, "is_i8", False))
+            or (out_st_tx is not None and getattr(out_st_tx, "is_i8", False))
+        )
         rows_pre, cols_pre = resolve_transfer_rows_cols(sop, solved, tx)
-        elem_b_pre = 4 if wc == ATOM_FP32 else 2
+        tx_page_bytes = int(tx_page.layout.extent(max(1, rows_pre * cols_pre))) if tx_page is not None else 0
+        elem_b_pre = 1 if is_i8_transfer else (4 if wc == ATOM_FP32 else 2)
         cex, active_ranks = apply_discharged_transfer_plans(
             cex, rank=self.rank, world_size=self.world_size,
-            total_rows=max(1, rows_pre), row_bytes=max(elem_b_pre, cols_pre * elem_b_pre),
+            total_rows=1 if tx_page is not None else max(1, rows_pre),
+            row_bytes=max(4, tx_page_bytes) if tx_page is not None else max(elem_b_pre, cols_pre * elem_b_pre),
         )
         if active_ranks is not None and self.rank not in active_ranks:
             if in_s != out_s:
-                cp_nb = max(4, rows_pre * cols_pre * elem_b_pre)
+                cp_nb = max(4, tx_page_bytes if tx_page is not None else (rows_pre * cols_pre * elem_b_pre))
                 descs.append(self._build_cu_func_op_desc(_make_copy_bytes_kernel_source(), grid=(max(1, (cp_nb + 63) // 64), 1, 1), block=(64, 1, 1), args=[0, 0, int(cp_nb)], in_slot_params=[(in_s, 0)], out_slot_params=[(out_s, 1)], stream_lane=0))
             return
         transfer = sop.tile_program.op
@@ -634,12 +664,45 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             SUM_COMBINE_IR, WELFORD_COMBINE_IR,
         )
         rows, cols = resolve_transfer_rows_cols(sop, solved, tx)
+        orig_rows, orig_cols = rows, cols
         is_matrix_scan_ir = (combine_ir == MATRIX_SCAN_COMBINE_IR) or raw_mon is MonoidKind.MATRIX_SCAN
         builtin_hw_irs = (SUM_COMBINE_IR, MAX_COMBINE_IR, MIN_COMBINE_IR, OVERWRITE_COMBINE_IR, ONLINE_SOFTMAX_COMBINE_IR, ONLINE_LSE_COMBINE_IR, WELFORD_COMBINE_IR, AFFINE_SCAN_COMBINE_IR)
         is_custom_or_matrix_ir = bool(is_matrix_scan_ir or (combine_ir is not None and combine_ir not in builtin_hw_irs))
         monoid_fold_ksrc: Any = None
+        i8_fold_ksrc: Any = None
+        i8_fold_has_sb: bool = False
+        i8_fold_is_blk64: bool = False
+        i8_fold_has_tail: bool = False
         fold_row_f32: int = 0
-        if is_custom_or_matrix_ir:
+        aux_in_s = ensure_slot(sop.in_edges[1]) if len(sop.in_edges) > 1 else -1
+        aux_out_s = ensure_slot(sop.out_edges[1]) if len(sop.out_edges) > 1 else aux_in_s
+        if is_i8_transfer and not is_custom_or_matrix_ir:
+            from .algebra import monoid_of_combine
+            mid = monoid_of_combine(combine_ir) if combine_ir is not None else raw_mon
+            if mid not in (MonoidKind.OVERWRITE, MonoidKind.SUM, MonoidKind.C0_ADD, MonoidKind.C0_MAX, MonoidKind.C0_MIN):
+                raise NotImplementedError(f"TODO: SM120 Tier-2 4x_i8 SWAR TransferOp fold for monoid={mid!r} (op={sop.op_id!r})")
+            cid = int(TileWireCodec.RAW_U8)
+            i8_fold_has_sb = (tx_page is None and aux_in_s >= 0)
+            i8_fold_is_blk64 = bool(in_st_tx is not None and getattr(in_st_tx, "has_blk64_scale", False))
+            i8_fold_has_tail = bool(tx_page is None and aux_in_s < 0 and (i8_fold_is_blk64 or bool(dict(getattr(tp_tx, "metadata", ()) or ()).get("has_tail_scale", False))))
+            if tx_page is not None:
+                tx_kind_pre = transfer.collective_kind.canonical
+                if tx_kind_pre in (CollectiveAlgebra.ALL_TO_ALL, CollectiveAlgebra.ALLGATHER, CollectiveAlgebra.ALL_GATHER) and self.world_size > 1 and (tx_page_bytes % self.world_size) == 0:
+                    rows, cols = self.world_size, tx_page_bytes // self.world_size
+                else:
+                    rows, cols = 1, tx_page_bytes
+            elif i8_fold_has_tail:
+                from .abi_schema import tail_scale_offset_bytes
+                tot_el_i8 = max(1, rows * cols)
+                tail_tot_b = tail_scale_offset_bytes(tot_el_i8, elem_bytes=1) + ((tot_el_i8 + 63) // 64) * 4
+                rows, cols = 1, tail_tot_b
+            if mid != MonoidKind.OVERWRITE and transfer.collective_kind.canonical not in (CollectiveAlgebra.ALL_TO_ALL, CollectiveAlgebra.ALLGATHER, CollectiveAlgebra.ALL_GATHER):
+                from .sm120_jit_codegen import emit_sm120_i8_transfer_fold_cuda
+                i8_fold_ksrc = emit_sm120_i8_transfer_fold_cuda(
+                    monoid_kind=mid, page=tx_page,
+                    has_sideband_scale=i8_fold_has_sb, is_blk64_scale=i8_fold_is_blk64, has_tail_scale=i8_fold_has_tail,
+                )
+        elif is_custom_or_matrix_ir:
             from .sm120_jit_codegen import emit_sm120_monoid_fold_cuda
             eff_cir = combine_ir if combine_ir is not None else MATRIX_SCAN_COMBINE_IR
             mat_k_v = max(2, int(attrs.mat_k or attrs.D_k or rows)) if is_matrix_scan_ir else 0
@@ -660,10 +723,10 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             mid = monoid_of_combine(combine_ir) if combine_ir is not None else raw_mon
             cid = int(resolve_tile_wire_codec(wc))
         # Wire C1/C2 auxiliary carrier slots & monoid flags (online_softmax/LSE/welford/affine_scan) into SM120 tile descriptors
-        aux_in_s = ensure_slot(sop.in_edges[1]) if len(sop.in_edges) > 1 else -1
-        aux_out_s = ensure_slot(sop.out_edges[1]) if len(sop.out_edges) > 1 else aux_in_s
         aux_row_bytes = int(getattr(tp_mon, "aux_bytes_per_row", 0) or (getattr(combine_ir, "scalar_carrier_bytes", 0) if combine_ir is not None else 0))
-        if aux_in_s >= 0 and aux_row_bytes <= 0:
+        if is_i8_transfer and aux_in_s >= 0:
+            aux_row_bytes = max(4, ((orig_cols + 63) // 64) * 4 if i8_fold_is_blk64 else 4)
+        elif aux_in_s >= 0 and aux_row_bytes <= 0:
             aux_row_bytes = 4
         if mid == MonoidKind.AFFINE_SCAN and not bool((attrs.is_block_scalar_gain if attrs.is_block_scalar_gain is not None else True)):
             aux_row_bytes = max(aux_row_bytes, int(cols) * 4)
@@ -771,13 +834,13 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         any_stage_used_nic = False
         n_stages = max(1, len(stages))
         last_lane = lane
-        elem_b_sm = 4 if (is_custom_or_matrix_ir or wc == ATOM_FP32) else 2
+        elem_b_sm = 1 if is_i8_transfer else (4 if (is_custom_or_matrix_ir or wc == ATOM_FP32) else 2)
         row_b_sm = max(1, int(cols) * elem_b_sm)
         in_edge_obj = solved.edges.get(sop.in_edges[0]) if sop.in_edges else None
         out_edge_obj = solved.edges.get(sop.out_edges[0]) if sop.out_edges else None
-        in_total_rows = max(1, int(getattr(in_edge_obj, "num_elems", rows * cols) or (rows * cols)) // max(1, cols))
-        out_total_rows = max(1, int(getattr(out_edge_obj, "num_elems", rows * cols) or (rows * cols)) // max(1, cols))
-        out_edge_bytes = max(1, int(getattr(out_edge_obj, "num_elems", rows * cols) or (rows * cols)) * elem_b_sm)
+        in_total_rows = rows if (tx_page is not None or i8_fold_has_tail) else max(1, int(getattr(in_edge_obj, "num_elems", rows * cols) or (rows * cols)) // max(1, cols))
+        out_total_rows = rows if (tx_page is not None or i8_fold_has_tail) else max(1, int(getattr(out_edge_obj, "num_elems", rows * cols) or (rows * cols)) // max(1, cols))
+        out_edge_bytes = max(1, tx_page_bytes if tx_page is not None else (rows * cols if i8_fold_has_tail else (int(getattr(out_edge_obj, "num_elems", rows * cols) or (rows * cols)) * elem_b_sm)))
         is_sharded_coll = tx_kind in (CollectiveAlgebra.REDUCESCATTER, CollectiveAlgebra.REDUCE_SCATTER, CollectiveAlgebra.ALL_TO_ALL)
         is_gather_coll = tx_kind in (CollectiveAlgebra.ALLGATHER, CollectiveAlgebra.ALL_GATHER)
         prev_stage_mask = 0
@@ -1221,7 +1284,40 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                         rx_hop_nic = _peer_hop_uses_nic(rx_p, self.rank)
                         if rx_hop_nic:
                             any_stage_used_nic = True
-                        if monoid_fold_ksrc is not None:
+                        if i8_fold_ksrc is not None:
+                            strip_nb = max(4, rx_rows * max(1, s_cols) * elem_b_sm)
+                            peer_unpacked_s = alloc_staging_slot(f"{sop.op_id}__i8_peer_rx_st{st_idx}_s{s_i}_p{rx_p}", strip_nb, slab_op_id=str(sop.op_id))
+                            peer_aux_s = -1
+                            if i8_fold_has_sb and cur_fold_aux_in >= 0:
+                                peer_aux_s = alloc_staging_slot(f"{sop.op_id}__i8_peer_aux_st{st_idx}_s{s_i}_p{rx_p}", max(4, s_aux_bytes), slab_op_id=str(sop.op_id))
+                            if rx_hop_nic:
+                                rx_nic_u4 = _nic_u4_for_peer(rx_p)
+                                rx_nic_vc, rx_nic_rail = _nic_hop_vc_rail(rx_p, self.rank, vc_eff, s_i)
+                                nic_out_l = [peer_unpacked_s, peer_aux_s] if peer_aux_s >= 0 else [peer_unpacked_s]
+                                descs.append(_make_op_desc(int(Sm120GraphOpKind.NIC_AWAIT_FOLD), flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=int(TileMonoidOp.OVERWRITE), vc_id=rx_nic_vc, tile_flags=tflags_rx, stream_lane=s_lane, explicit_join=False), in_slots=[-1, -1, -1], out_slots=nic_out_l, u=[rx_rows, wire_row_elems, aux_row_bytes, rx_nic_rail, rx_nic_u4, int(TileMonoidOp.OVERWRITE), s_lane]))
+                            else:
+                                prx_p, lfg_p = rx_peer_slot_map[rx_p]
+                                rseq_p = rx_seq_slots[rx_p]
+                                if peer_aux_s >= 0:
+                                    aprx_base = rx_aux_slot_map[rx_p]
+                                    s_aux_prx = aprx_base if aux_peer_bo == 0 else ensure_slot(f"{sop.op_id}__st{st_idx}_s{s_i}__i8_aux_prx_r{rx_p}", role=BufferRole.AUX_PRX, alias_base=aprx_base, alias_off=aux_peer_bo, nbytes=s_aux_bytes)
+                                    descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=int(TileMonoidOp.OVERWRITE), vc_id=vc_eff, tile_flags=tflags_rx, stream_lane=s_lane, explicit_join=False), in_slots=[-1, prx_p, -1, s_aux_prx, -1, lfg_p, rseq_p], out_slots=[peer_unpacked_s, peer_aux_s], u=[rx_rows, wire_row_elems, rx_src_bo, 0, peer_bo, int(TileMonoidOp.OVERWRITE), s_lane]))
+                                else:
+                                    descs.append(_make_op_desc(SM120_GRAPH_OP_TILE_AWAIT_FOLD, flags=pack_sm120_tile_fold_op_flags(wire_codec=cid, index_mode=SM120_TILE_IDX_CONTIG, monoid_op=int(TileMonoidOp.OVERWRITE), vc_id=vc_eff, tile_flags=tflags_rx, stream_lane=s_lane, explicit_join=False), in_slots=[-1, prx_p, -1, -1, -1, lfg_p, rseq_p], out_slots=[peer_unpacked_s], u=[rx_rows, wire_row_elems, rx_src_bo, 0, peer_bo, int(TileMonoidOp.OVERWRITE), s_lane]))
+                            fold_in_strip = cur_fold_in_s if rx_src_bo == 0 else ensure_slot(f"{sop.op_id}__i8_in_st{st_idx}_s{s_i}_p{rx_p}", role=BufferRole.MONOID_IN, alias_base=cur_fold_in_s, alias_off=rx_src_bo, nbytes=strip_nb)
+                            fold_out_strip = eff_blk_out_s if rx_dst_bo == 0 else ensure_slot(f"{sop.op_id}__i8_out_st{st_idx}_s{s_i}_p{rx_p}", role=BufferRole.MONOID_OUT, alias_base=eff_blk_out_s, alias_off=rx_dst_bo, nbytes=strip_nb)
+                            tx_seed = (int(getattr(attrs, "prng_seed", 0x9E3779B9) or 0x9E3779B9) ^ (st_idx * 0x9E3779B9 + rp_idx * 0x85EBCA6B)) & 0xFFFFFFFF
+                            if tx_page is not None:
+                                n_blks_pg = max(1, (orig_rows * orig_cols + 63) // 64)
+                                descs.append(self._build_cu_func_op_desc(i8_fold_ksrc, grid=(n_blks_pg, 1, 1), args=[0, 0, 0, n_blks_pg, tx_seed], in_slot_params=[(fold_in_strip, 0), (peer_unpacked_s, 1)], out_slot_params=[(fold_out_strip, 2)], stream_lane=s_lane))
+                            elif i8_fold_has_sb and peer_aux_s >= 0:
+                                grid_x = (rx_rows * max(1, s_cols) + 63) // 64 if i8_fold_is_blk64 else max(1, rx_rows)
+                                descs.append(self._build_cu_func_op_desc(i8_fold_ksrc, grid=(grid_x, 1, 1), args=[0, 0, 0, 0, 0, 0, rx_rows, max(1, s_cols), tx_seed], in_slot_params=[(fold_in_strip, 0), (cur_fold_aux_in, 1), (peer_unpacked_s, 2), (peer_aux_s, 3)], out_slot_params=[(fold_out_strip, 4), (s_aux_out, 5)], stream_lane=s_lane))
+                            else:
+                                f_r, f_c = (orig_rows, orig_cols) if i8_fold_has_tail else (rx_rows, max(1, s_cols))
+                                n_blks_i8 = max(1, (f_r * f_c + 63) // 64)
+                                descs.append(self._build_cu_func_op_desc(i8_fold_ksrc, grid=(n_blks_i8, 1, 1), args=[0, 0, 0, f_r, f_c, tx_seed], in_slot_params=[(fold_in_strip, 0), (peer_unpacked_s, 1)], out_slot_params=[(fold_out_strip, 2)], stream_lane=s_lane))
+                        elif monoid_fold_ksrc is not None:
                             total_strip_f32 = rx_rows * max(1, s_cols)
                             if fold_row_f32 <= 0 or (total_strip_f32 % fold_row_f32) != 0:
                                 raise ValueError(

@@ -5660,6 +5660,13 @@ def _lower_physical_graph(
                 (BlockSplitSum, ResidualCode, SubspaceSplitSum, SparseOutlierSplit, RecurrentCarryCodec, KVCacheCodec),
             )
             page_codec = ch.tile_program.output_page if ch.tile_program else None
+            if (
+                page_codec is None
+                and oi_out == 0
+                and node.supports_isa(LoweringISA.SM120_SIMT)
+                and isinstance(sp.op, (PointwiseOp, FrameCastOp, RowFoldOp, ContractOp, Stream2COp, TransferOp))
+            ):
+                page_codec = eff_edge_st.codec_page
             if page_codec is not None:
                 page_codecs[onm] = page_codec
             elif len(eff_edge_st.streams) > 1 or is_comp_out:
@@ -5667,6 +5674,8 @@ def _lower_physical_graph(
         out_names = tuple(out_names_list)
 
         op_in_state, op_plan, op_isa, tp_obj = ch.input_state, ch.plan, ch.isa, ch.tile_program
+        if tp_obj is not None and raw_out_names and raw_out_names[0] in page_codecs and tp_obj.output_page is None:
+            tp_obj = dc_replace(tp_obj, output_page=page_codecs[raw_out_names[0]])
         if tp_obj is not None and any(e in page_codecs for e in rewired_in):
             tp_obj = dc_replace(tp_obj, input_pages=tuple(page_codecs.get(e) for e in rewired_in))
         if support := ch.output_row_support:

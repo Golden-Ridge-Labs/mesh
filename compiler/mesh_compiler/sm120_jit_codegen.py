@@ -9,9 +9,10 @@ from .operation_types import IndirectDirection
 
 from .operation_types import ActivationKind, BindingRole, IndexMapKind, PointwiseKind, ScalarBinaryOp, ScalarCmpOp, ScalarUnaryOp, StageRole
 
-from .codec_types import BUFFER_ABI, BufferDtype, ScaleGranularity, Direction, ExecCodomain
+from .codec_types import BUFFER_ABI, BufferDtype, ScaleGranularity, Direction, ExecCodomain, StreamRole
 
 import hashlib
+import inspect
 import math
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -20,9 +21,11 @@ from typing import Any, assert_never
 
 from .abi_schema import TAIL_SCALE_ALIGN_BYTES, emit_tail_scale_offset_c_expr, tail_scale_offset_bytes
 from .algebra import (
-    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, ONLINE_LSE_COMBINE_IR, WELFORD_COMBINE_IR,
-    FrameCastOp, IndexMapOp, MonoidCombineIR, PointwiseOp, RowFoldOp,
+    ALG_C0_COMM, ALG_C1_LIFTED, ALG_C2_INTERVAL, GUMBEL_MAX_COMBINE_IR, ONLINE_LSE_COMBINE_IR,
+    ONLINE_SOFTMAX_COMBINE_IR, WELFORD_COMBINE_IR,
+    ContractOp, FrameCastOp, IndexMapOp, MonoidCombineIR, PointwiseOp, RowFoldOp,
     ScalarBinary, ScalarConst, ScalarExpr, ScalarSelect, ScalarUnary, ScalarVar, ScanOp,
+    Stream2COp, TransferOp,
     classify_monoid_algebra, scalar_expr_from_op, scalar_expr_unary_activation, tile_op_label,
 )
 from .basis_gauge_types import (
@@ -1389,6 +1392,2053 @@ def _emit_row_transform_kernel(
     )
 
 
+_SM120_SWAR_I8_HELPERS = r"""
+static __device__ __forceinline__ int32_t sm120_swar_dp4a_s8(uint32_t a, uint32_t b, int32_t c) {
+    int32_t d;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+
+static __device__ __forceinline__ uint32_t sm120_swar_load_u32(const int8_t* p, int32_t rem) {
+    if (rem >= 4 && ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u)) {
+        return *reinterpret_cast<const uint32_t*>(p);
+    }
+    uint32_t w = 0u;
+    if (rem > 0) w |= static_cast<uint32_t>(static_cast<uint8_t>(p[0]));
+    if (rem > 1) w |= static_cast<uint32_t>(static_cast<uint8_t>(p[1])) << 8;
+    if (rem > 2) w |= static_cast<uint32_t>(static_cast<uint8_t>(p[2])) << 16;
+    if (rem > 3) w |= static_cast<uint32_t>(static_cast<uint8_t>(p[3])) << 24;
+    return w;
+}
+
+static __device__ __forceinline__ void sm120_swar_store_u32(int8_t* p, uint32_t w, int32_t rem) {
+    if (rem >= 4 && ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u)) {
+        *reinterpret_cast<uint32_t*>(p) = w;
+        return;
+    }
+    if (rem > 0) p[0] = static_cast<int8_t>(w & 0xFFu);
+    if (rem > 1) p[1] = static_cast<int8_t>((w >> 8) & 0xFFu);
+    if (rem > 2) p[2] = static_cast<int8_t>((w >> 16) & 0xFFu);
+    if (rem > 3) p[3] = static_cast<int8_t>((w >> 24) & 0xFFu);
+}
+
+static __device__ __forceinline__ bool sm120_swar_f32_decompose_q15(float s, uint32_t& m_q15, int32_t& exp_p2) {
+    const uint32_t u = __float_as_uint(s) & 0x7FFFFFFFu;
+    const uint32_t e_raw = (u >> 23) & 0xFFu;
+    if (e_raw == 0u) {
+        m_q15 = 0u;
+        exp_p2 = -126;
+        return false;
+    }
+    m_q15 = 0x8000u | ((u >> 8) & 0x7FFFu);
+    exp_p2 = static_cast<int32_t>(e_raw) - 127;
+    return true;
+}
+
+static __device__ __forceinline__ float sm120_swar_u32_exp_to_f32(uint32_t v, int32_t exp_p2) {
+    if (v == 0u) return 0.0f;
+    const int32_t lz = __clz(v);
+    const int32_t ieee_e = exp_p2 + (31 - lz) + 127;
+    if (ieee_e <= 0) return 0.0f;
+    if (ieee_e >= 255) return __uint_as_float(0x7F7FFFFFu);
+    const uint32_t sh = (lz <= 8) ? (v >> (8 - lz)) : (v << (lz - 8));
+    return __uint_as_float((static_cast<uint32_t>(ieee_e) << 23) | (sh & 0x7FFFFFu));
+}
+
+static __device__ __forceinline__ float sm120_swar_i32_exp_to_f32(int32_t v, int32_t exp_p2) {
+    if (v == 0) return 0.0f;
+    const uint32_t sign = (v < 0) ? 0x80000000u : 0u;
+    const uint32_t mag = (v < 0) ? (0u - static_cast<uint32_t>(v)) : static_cast<uint32_t>(v);
+    return __uint_as_float(sign | __float_as_uint(sm120_swar_u32_exp_to_f32(mag, exp_p2)));
+}
+
+static __device__ __forceinline__ void sm120_swar_mul_q15(
+    uint32_t ma, int32_t ea, uint32_t mb, int32_t eb, uint32_t& mo, int32_t& eo
+) {
+    if (ma == 0u || mb == 0u) {
+        mo = 0u;
+        eo = -126;
+        return;
+    }
+    uint32_t p = static_cast<uint32_t>((static_cast<uint64_t>(ma) * static_cast<uint64_t>(mb)) >> 15);
+    int32_t e = ea + eb;
+    if (p >= 0x10000u) {
+        p >>= 1;
+        e += 1;
+    }
+    mo = p;
+    eo = e;
+}
+
+static __device__ __forceinline__ void sm120_swar_rsqrt_u64(
+    uint64_t x, int32_t x_exp, uint32_t& out_m_q15, int32_t& out_exp
+) {
+    static constexpr uint16_t RSQRT_LUT[48] = {
+        32268, 31332, 30474, 29682, 28949, 28268, 27632, 27038,
+        26481, 25956, 25462, 24994, 24552, 24132, 23733, 23354,
+        22992, 22646, 22315, 21999, 21695, 21404, 21124, 20855,
+        20596, 20346, 20106, 19873, 19649, 19431, 19221, 19018,
+        18821, 18630, 18444, 18264, 18090, 17920, 17755, 17594,
+        17438, 17285, 17137, 16992, 16851, 16714, 16579, 16448
+    };
+    if (x == 0ull) {
+        out_m_q15 = 0x8000u;
+        out_exp = 0;
+        return;
+    }
+    const int32_t msb = 63 - __clzll(static_cast<long long>(x));
+    const int32_t total_msb = msb + x_exp;
+    const int32_t k_even = total_msb & ~1;
+    const int32_t rem = total_msb - k_even;
+    const int32_t sh = msb - (14 + rem);
+    const uint32_t m_q14 = (sh >= 0) ? static_cast<uint32_t>(x >> sh) : static_cast<uint32_t>(x << (-sh));
+    uint32_t idx = (m_q14 >> 10);
+    idx = (idx < 16u) ? 0u : ((idx > 63u) ? 47u : (idx - 16u));
+    uint32_t y = static_cast<uint32_t>(RSQRT_LUT[idx]);
+    const uint64_t y2 = static_cast<uint64_t>(y) * static_cast<uint64_t>(y);
+    const uint64_t my2_q15 = (static_cast<uint64_t>(m_q14) * (y2 >> 15)) >> 14;
+    const int64_t three_minus = (3LL << 15) - static_cast<int64_t>(my2_q15);
+    y = (three_minus > 0LL) ? static_cast<uint32_t>((static_cast<uint64_t>(y) * static_cast<uint64_t>(three_minus)) >> 16) : y;
+    int32_t e_out = -(k_even >> 1);
+    while (y < 0x8000u && y != 0u) {
+        y <<= 1;
+        e_out -= 1;
+    }
+    while (y >= 0x10000u) {
+        y >>= 1;
+        e_out += 1;
+    }
+    out_m_q15 = y;
+    out_exp = e_out;
+}
+
+static __device__ __forceinline__ void sm120_swar_recip_u64(
+    uint64_t x, int32_t x_exp, uint32_t& out_m_q15, int32_t& out_exp
+) {
+    static constexpr uint16_t RECIP_LUT[32] = {
+        32264, 31301, 30394, 29537, 28728, 27962, 27236, 26546,
+        25891, 25267, 24672, 24105, 23564, 23046, 22550, 22075,
+        21620, 21183, 20764, 20361, 19973, 19600, 19240, 18893,
+        18559, 18236, 17924, 17623, 17332, 17050, 16777, 16513
+    };
+    if (x == 0ull) {
+        out_m_q15 = 0u;
+        out_exp = -126;
+        return;
+    }
+    const int32_t msb = 63 - __clzll(static_cast<long long>(x));
+    const int32_t sh = msb - 15;
+    const uint32_t m_q15 = (sh >= 0) ? static_cast<uint32_t>(x >> sh) : static_cast<uint32_t>(x << (-sh));
+    uint32_t idx = (m_q15 >> 10);
+    idx = (idx < 32u) ? 0u : ((idx > 63u) ? 31u : (idx - 32u));
+    uint32_t y = static_cast<uint32_t>(RECIP_LUT[idx]);
+    const uint32_t my_q15 = static_cast<uint32_t>((static_cast<uint64_t>(m_q15) * static_cast<uint64_t>(y)) >> 15);
+    const uint32_t two_minus = ((2u << 15) > my_q15) ? ((2u << 15) - my_q15) : 1u;
+    y = static_cast<uint32_t>((static_cast<uint64_t>(y) * static_cast<uint64_t>(two_minus)) >> 15);
+    int32_t e_out = -(msb + x_exp);
+    while (y < 0x8000u && y != 0u) {
+        y <<= 1;
+        e_out -= 1;
+    }
+    while (y >= 0x10000u) {
+        y >>= 1;
+        e_out += 1;
+    }
+    out_m_q15 = y;
+    out_exp = e_out;
+}
+
+static __device__ __forceinline__ int32_t sm120_swar_ln_u64_q44(uint64_t x, int32_t x_exp) {
+    static constexpr uint8_t LN_LUT_Q44[16] = {0, 1, 2, 3, 4, 5, 5, 6, 7, 7, 8, 9, 9, 10, 10, 11};
+    if (x == 0ull) return -4096;
+    const int32_t msb = 63 - __clzll(static_cast<long long>(x));
+    const int32_t e_tot = msb + x_exp;
+    const int32_t sh = msb - 4;
+    const uint32_t f4 = ((sh >= 0) ? static_cast<uint32_t>(x >> sh) : static_cast<uint32_t>(x << (-sh))) & 0xFu;
+    const int32_t ln2_part = (e_tot * 2839 + ((e_tot >= 0) ? 128 : -128)) >> 8;
+    return ln2_part + static_cast<int32_t>(LN_LUT_Q44[f4]);
+}
+
+static __device__ __forceinline__ uint32_t sm120_swar_hash32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x;
+}
+
+static __device__ __forceinline__ uint32_t sm120_swar_prmt32_u8x4(
+    uint32_t idx4,
+    uint32_t t0l, uint32_t t0h, uint32_t t1l, uint32_t t1h,
+    uint32_t t2l, uint32_t t2h, uint32_t t3l, uint32_t t3h
+) {
+    const uint32_t sel = (idx4 & 7u)
+        | (((idx4 >> 8) & 7u) << 4)
+        | (((idx4 >> 16) & 7u) << 8)
+        | (((idx4 >> 24) & 7u) << 12);
+    const uint32_t v0 = __byte_perm(t0l, t0h, sel);
+    const uint32_t v1 = __byte_perm(t1l, t1h, sel);
+    const uint32_t v2 = __byte_perm(t2l, t2h, sel);
+    const uint32_t v3 = __byte_perm(t3l, t3h, sel);
+    const uint32_t b3 = (idx4 & 0x08080808u) << 4;
+    const uint32_t m3 = (b3 - (b3 >> 7)) | b3;
+    const uint32_t b4 = (idx4 & 0x10101010u) << 3;
+    const uint32_t m4 = (b4 - (b4 >> 7)) | b4;
+    const uint32_t v01 = (v0 & ~m3) | (v1 & m3);
+    const uint32_t v23 = (v2 & ~m3) | (v3 & m3);
+    return (v01 & ~m4) | (v23 & m4);
+}
+
+static __device__ __forceinline__ void sm120_swar_abs_relu_i8x4(uint32_t x4, uint32_t& relu_q4, uint32_t& abs_q4) {
+    const uint32_t s = x4 & 0x80808080u;
+    const uint32_t neg_mask = (s - (s >> 7)) | s;
+    relu_q4 = x4 & ~neg_mask;
+    abs_q4 = (x4 ^ neg_mask) + (s >> 7);
+}
+
+static __device__ __forceinline__ uint32_t sm120_swar_silu_i8x4(
+    uint32_t x4, uint32_t sx_m15, int32_t sx_e, uint32_t inv_sx_m15, int32_t inv_sx_e
+) {
+    uint32_t relu_q4, abs_q4;
+    sm120_swar_abs_relu_i8x4(x4, relu_q4, abs_q4);
+    const int32_t sh_u = 11 - sx_e;
+    const int32_t sh_inv = 24 - inv_sx_e;
+    uint32_t idx_lo4 = 0u, idx_hi4 = 0u, frac4 = 0u, zero_mask = 0u, oob_mask = 0u;
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t aq = (abs_q4 >> (l * 8)) & 0xFFu;
+        uint32_t u_q4 = 0u;
+        if (sh_u <= 0) {
+            u_q4 = (aq == 0u) ? 0u : 128u;
+        } else if (sh_u < 31) {
+            u_q4 = static_cast<uint32_t>((static_cast<uint64_t>(aq) * static_cast<uint64_t>(sx_m15) + (1ull << (sh_u - 1))) >> sh_u);
+        }
+        if (u_q4 == 0u) zero_mask |= (0xFFu << (l * 8));
+        const uint32_t idx = u_q4 >> 2;
+        if (idx >= 32u) oob_mask |= (0xFFu << (l * 8));
+        const uint32_t ilo = (idx < 31u) ? idx : 31u;
+        const uint32_t ihi = (idx < 31u) ? (idx + 1u) : 31u;
+        idx_lo4 |= (ilo << (l * 8));
+        idx_hi4 |= (ihi << (l * 8));
+        frac4 |= ((u_q4 & 3u) << (l * 8));
+    }
+    const uint32_t glo4 = sm120_swar_prmt32_u8x4(
+        idx_lo4, 0x7B613800u, 0x858C8F8Au, 0x55616E7Au, 0x2C353E49u,
+        0x15191F25u, 0x090B0E11u, 0x04050608u, 0x02020303u
+    );
+    const uint32_t ghi4 = sm120_swar_prmt32_u8x4(
+        idx_hi4, 0x7B613800u, 0x858C8F8Au, 0x55616E7Au, 0x2C353E49u,
+        0x15191F25u, 0x090B0E11u, 0x04050608u, 0x02020303u
+    );
+    uint32_t g_q4 = 0u;
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t shl = static_cast<uint32_t>(l * 8);
+        const uint32_t aq = (abs_q4 >> shl) & 0xFFu;
+        const uint32_t half_aq = (aq + 1u) >> 1;
+        uint32_t gq = 0u;
+        if ((zero_mask >> shl) & 1u) {
+            gq = half_aq;
+        } else if (!((oob_mask >> shl) & 1u)) {
+            const uint32_t glo = (glo4 >> shl) & 0xFFu;
+            const uint32_t ghi = (ghi4 >> shl) & 0xFFu;
+            const uint32_t fr = (frac4 >> shl) & 3u;
+            const uint32_t g_q9 = (glo * (4u - fr) + ghi * fr + 2u) >> 2;
+            if (sh_inv <= 0) {
+                gq = half_aq;
+            } else if (sh_inv < 40) {
+                const uint64_t num = static_cast<uint64_t>(g_q9) * static_cast<uint64_t>(inv_sx_m15) + (1ull << (sh_inv - 1));
+                const uint64_t qv = num >> sh_inv;
+                gq = (qv > static_cast<uint64_t>(half_aq)) ? half_aq : static_cast<uint32_t>(qv);
+            }
+        }
+        g_q4 |= ((gq & 0x7Fu) << shl);
+    }
+    return ((relu_q4 ^ 0x80808080u) - g_q4) ^ 0x80808080u;
+}
+
+static __device__ __forceinline__ uint32_t sm120_swar_e5m2_from_q52_4x(uint32_t u4) {
+    return 0x3C3C3C3Cu - u4;
+}
+
+static __device__ __forceinline__ uint32_t sm120_swar_e5m2_to_q16(uint32_t b) {
+    const uint32_t exp5 = (b >> 2) & 0x1Fu;
+    const uint32_t mant2 = b & 3u;
+    return (exp5 == 0u) ? mant2 : ((4u | mant2) << (exp5 - 1u));
+}
+
+static __device__ __forceinline__ uint32_t sm120_swar_gumbel_q44_4x(uint32_t u4) {
+    const uint32_t idx4 = (u4 >> 3) & 0x1F1F1F1Fu;
+    const uint32_t gc = sm120_swar_prmt32_u8x4(
+        idx4, 0xF3F1EEE9u, 0xFAF9F7F5u, 0x00FEFDFBu, 0x05040201u,
+        0x0B0A0807u, 0x13110F0Du, 0x1E1B1815u, 0x42312822u
+    );
+    const uint32_t sel_t = (u4 & 7u)
+        | (((u4 >> 8) & 7u) << 4)
+        | (((u4 >> 16) & 7u) << 8)
+        | (((u4 >> 24) & 7u) << 12);
+    const uint32_t gt = __byte_perm(0x413D3B38u, 0x64524A45u, sel_t);
+    const uint32_t t_hi = ((idx4 + 0x01010101u) & 0x20202020u) << 2;
+    const uint32_t m_tail = (t_hi - (t_hi >> 7)) | t_hi;
+    return (gc & ~m_tail) | (gt & m_tail);
+}
+
+static __device__ __forceinline__ uint32_t sm120_swar_min_shift_for_i8(uint32_t max_abs) {
+    if (max_abs <= 127u) return 0u;
+    uint32_t q = (max_abs - 1u) / 127u;
+    uint32_t sh = 32u - static_cast<uint32_t>(__clz(q));
+    if (sh < 24u && max_abs > (127u << sh)) sh += 1u;
+    return sh;
+}
+
+static __device__ __forceinline__ uint32_t sm120_swar_sr_quant_i8x4(
+    int32_t v0, int32_t v1, int32_t v2, int32_t v3, uint32_t sh, uint32_t h0, uint32_t h1
+) {
+    const int32_t vs[4] = {v0, v1, v2, v3};
+    const uint32_t rs[4] = {h0 & 0xFFFFu, h0 >> 16, h1 & 0xFFFFu, h1 >> 16};
+    const uint32_t mask = (sh == 0u) ? 0u : ((sh >= 16u) ? 0xFFFFu : ((1u << sh) - 1u));
+    uint32_t out = 0u;
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int32_t v = vs[l];
+        const uint32_t mag = (v < 0) ? (0u - static_cast<uint32_t>(v)) : static_cast<uint32_t>(v);
+        uint32_t qm = (sh == 0u) ? mag : ((mag + (rs[l] & mask)) >> sh);
+        if (qm > 127u) qm = 127u;
+        const int32_t qi = (v < 0) ? -static_cast<int32_t>(qm) : static_cast<int32_t>(qm);
+        out |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi))) << (l * 8));
+    }
+    return out;
+}
+
+static __device__ __forceinline__ uint32_t sm120_swar_warp_max_u32(uint32_t v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint32_t o = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        if (o > v) v = o;
+    }
+    return v;
+}
+
+static __device__ __forceinline__ int32_t sm120_swar_warp_max_i32(int32_t v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const int32_t o = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        if (o > v) v = o;
+    }
+    return v;
+}
+
+static __device__ __forceinline__ int32_t sm120_swar_warp_sum_i32(int32_t v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+}
+
+static __device__ __forceinline__ uint64_t sm120_swar_warp_sum_u64(uint64_t v) {
+    unsigned long long acc = static_cast<unsigned long long>(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+    }
+    return static_cast<uint64_t>(acc);
+}
+
+static __device__ __forceinline__ uint16_t sm120_swar_add_bf16_bits(uint16_t a, uint16_t b) {
+    const float fa = __uint_as_float(static_cast<uint32_t>(a) << 16);
+    const float fb = __uint_as_float(static_cast<uint32_t>(b) << 16);
+    const uint32_t bits = __float_as_uint(fa + fb);
+    return static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+}
+"""
+
+
+@dataclass(frozen=True)
+class _Int8PageLayoutInfo:
+    bpp: int
+    page_bytes: int
+    data_off: int
+    data_bb: int
+    scale_off: int
+    scale_bb: int
+    scale_dtype: BufferDtype
+    sp_idx_off: int = -1
+    sp_idx_bb: int = 0
+    sp_val_off: int = -1
+    sp_val_bb: int = 0
+    sp_val_dtype: BufferDtype | None = None
+
+    @property
+    def has_outliers(self) -> bool:
+        return self.sp_idx_off >= 0 and self.sp_val_off >= 0 and self.sp_idx_bb > 0
+
+
+def _inspect_int8_page(page: Any) -> _Int8PageLayoutInfo:
+    from .codec_algebra import AtomKind, SparseOutlierSplit, primary_codec_leaf
+    expr = getattr(getattr(page, "encoder", None), "source_expr", None)
+    if expr is None:
+        raise NotImplementedError("TODO: SM120 Tier-2 4x_i8 SWAR page kernel requires CodecPage.encoder.source_expr")
+    core = expr.unwrap_transforms().core
+    if isinstance(core, SparseOutlierSplit):
+        core = core.bulk.unwrap_transforms().core
+    leaf = primary_codec_leaf(core)
+    if getattr(leaf, "kind", None) != AtomKind.INT8:
+        raise NotImplementedError(f"TODO: SM120 Tier-2 4x_i8 SWAR page kernel does not yet support non-INT8 codec leaf {leaf!r}")
+    lay = page.layout
+    smap = lay.stream_map()
+    role_by_name = {b.name: b.role for b in page.encoder.outputs}
+    data_spec = scale_spec = sp_idx_spec = sp_val_spec = None
+    for nm, (dt, bb, off, _al) in smap.items():
+        role = role_by_name.get(nm)
+        if role in (StreamRole.OUTPUT, StreamRole.PAYLOAD) and data_spec is None:
+            data_spec = (BufferDtype(dt), int(bb), int(off))
+        elif role in (StreamRole.SCALE, StreamRole.GLOBAL_SCALE, StreamRole.BLK64_SCALE, StreamRole.ROW_SCALE) and scale_spec is None:
+            scale_spec = (BufferDtype(dt), int(bb), int(off))
+        elif role == StreamRole.SPARSE_IDX and sp_idx_spec is None:
+            sp_idx_spec = (BufferDtype(dt), int(bb), int(off))
+        elif role == StreamRole.SPARSE_VAL and sp_val_spec is None:
+            sp_val_spec = (BufferDtype(dt), int(bb), int(off))
+    if data_spec is None or data_spec[1] != 64:
+        raise NotImplementedError(f"TODO: SM120 Tier-2 4x_i8 SWAR page kernel requires 64B INT8 payload stream (got {data_spec!r} for {expr!r})")
+    if scale_spec is None or scale_spec[0] != BufferDtype.F32:
+        raise NotImplementedError(f"TODO: SM120 Tier-2 4x_i8 SWAR page kernel requires F32 block scale stream (got {scale_spec!r} for {expr!r})")
+    return _Int8PageLayoutInfo(
+        bpp=int(lay.blocks_per_page),
+        page_bytes=int(lay.page_bytes),
+        data_off=data_spec[2],
+        data_bb=data_spec[1],
+        scale_off=scale_spec[2],
+        scale_bb=scale_spec[1],
+        scale_dtype=scale_spec[0],
+        sp_idx_off=sp_idx_spec[2] if sp_idx_spec is not None else -1,
+        sp_idx_bb=sp_idx_spec[1] if sp_idx_spec is not None else 0,
+        sp_val_off=sp_val_spec[2] if sp_val_spec is not None else -1,
+        sp_val_bb=sp_val_spec[1] if sp_val_spec is not None else 0,
+        sp_val_dtype=sp_val_spec[0] if sp_val_spec is not None else None,
+    )
+
+
+def _page_slot_addr_expr(buf: str, blk_expr: str, info: _Int8PageLayoutInfo) -> tuple[str, str]:
+    pg_base = f"({buf} + (static_cast<size_t>({blk_expr}) / {info.bpp}u) * {info.page_bytes}u)"
+    slot = f"(static_cast<uint32_t>({blk_expr}) % {info.bpp}u)"
+    return (
+        f"reinterpret_cast<const uint32_t*>({pg_base} + {info.data_off}u + {slot} * 64u)",
+        f"reinterpret_cast<const float*>({pg_base} + {info.scale_off}u)[{slot}]",
+    )
+
+
+def _page_slot_addr_expr_mut(buf: str, blk_expr: str, info: _Int8PageLayoutInfo) -> tuple[str, str]:
+    pg_base = f"({buf} + (static_cast<size_t>({blk_expr}) / {info.bpp}u) * {info.page_bytes}u)"
+    slot = f"(static_cast<uint32_t>({blk_expr}) % {info.bpp}u)"
+    return (
+        f"reinterpret_cast<uint32_t*>({pg_base} + {info.data_off}u + {slot} * 64u)",
+        f"reinterpret_cast<float*>({pg_base} + {info.scale_off}u)[{slot}]",
+    )
+
+
+def _emit_swar_i8_rms_norm_kernel(
+    prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *,
+    plan: ParetoTilePlan | None = None, in_page: Any = None, out_page: Any = None,
+) -> Sm120JitKernelSource:
+    """Emit SM120 Tier-2 4x_i8 SWAR __dp4a Hadamard RMSNorm (INT32 acc + LUT rsqrt, zero I2F)."""
+    n_warps = _plan_num_warps(plan)
+    meta, ep_pd = dict(prog.metadata), dict(prog.epilogue.params)
+    _, st_pd = _step_params(prog)
+    eps = float(meta.get("eps", ep_pd.get("eps", st_pd.get("eps", 1e-6))))
+    gemma_offset = bool(meta.get("gemma_offset", ep_pd.get("gemma_offset", st_pd.get("gemma_offset", False))))
+    has_tail_in = bool(meta.get("has_tail_scale", False) or meta.get("src_scale_mode") == ScaleGranularity.BLOCK64)
+    has_tail_out = bool(meta.get("has_tail_scale", False) or meta.get("scale_mode") == ScaleGranularity.BLOCK64)
+    in_info = _inspect_int8_page(in_page) if in_page is not None else None
+    out_info = _inspect_int8_page(out_page) if out_page is not None else None
+    w_atom = prog.inputs[1].primary_atom if len(prog.inputs) > 1 else TensorAtom.INT8_SYM
+    if w_atom != TensorAtom.INT8_SYM and len(prog.inputs) > 1:
+        raise NotImplementedError(f"TODO: SM120 Tier-2 4x_i8 SWAR RMSNorm requires INT8_SYM weight (got {w_atom!r})")
+    al = TAIL_SCALE_ALIGN_BYTES
+    x_ty = "uint8_t" if in_info is not None else "int8_t"
+    o_ty = "uint8_t" if out_info is not None else "int8_t"
+    params: list[tuple[str, str, str]] = [
+        (f"const {x_ty}* __restrict__ X", "X", "ptr"),
+        ("const int8_t* __restrict__ W", "W", "ptr"),
+        (f"{o_ty}* __restrict__ O", "O", "ptr"),
+        ("int32_t rows", "rows", "i32"),
+        ("int32_t dim", "dim", "i32"),
+        ("float scale_a", "scale_a", "f32"),
+        ("float scale_w", "scale_w", "f32"),
+        ("float scale_o", "scale_o", "f32"),
+    ]
+    pbinds = [("X", "in_edge", "0"), ("W", "in_edge", "1"), ("O", "out_edge", "0")]
+    body: list[str] = [
+        f"    __shared__ uint64_t sm_ss[{n_warps}];",
+        f"    __shared__ int32_t sm_emax[{n_warps}];",
+        "    __shared__ uint32_t sm_rstd_m; __shared__ int32_t sm_rstd_e;",
+        "    const int32_t row = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(gridDim.x) + static_cast<int32_t>(blockIdx.x);",
+        "    if (row >= rows || dim <= 0) return;",
+        "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
+        f"    const int32_t n_blk64 = (dim + 63) >> 6, num_warps = {n_warps};",
+        "    const int64_t row_off = static_cast<int64_t>(row) * dim;",
+        "    const int64_t total_elems = static_cast<int64_t>(rows) * dim; (void)total_elems; (void)row_off;",
+        "    const int64_t row_blk_base = static_cast<int64_t>(row) * n_blk64;",
+    ]
+    if has_tail_in and in_info is None:
+        body.append(f"    const float* x_tail_sc = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(X) + {emit_tail_scale_offset_c_expr('total_elems', elem_bytes=1, align=al)});")
+    if has_tail_out and out_info is None:
+        body.append(f"    float* o_tail_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(O) + {emit_tail_scale_offset_c_expr('total_elems', elem_bytes=1, align=al)});")
+    if in_info is not None:
+        blk_d_expr, blk_s_expr = _page_slot_addr_expr("X", "gblk", in_info)
+        load_scale_stmt = f"const float blk_s = {blk_s_expr};"
+        load_x4_stmt = f"const uint32_t x4 = {blk_d_expr}[lane];"
+    elif has_tail_in:
+        load_scale_stmt = "const float blk_s = x_tail_sc[gblk];"
+        load_x4_stmt = "const uint32_t x4 = sm120_swar_load_u32(X + row_off + c4, dim - c4);"
+    else:
+        load_scale_stmt = "const float blk_s = scale_a;"
+        load_x4_stmt = "const uint32_t x4 = sm120_swar_load_u32(X + row_off + c4, dim - c4);"
+    body.extend([
+        "    int32_t local_emax = -126;",
+        "    for (int32_t blk = warp; blk < n_blk64; blk += num_warps) {",
+        "        const int64_t gblk = row_blk_base + blk;",
+        f"        {load_scale_stmt}",
+        "        uint32_t bm15; int32_t be;",
+        "        if (sm120_swar_f32_decompose_q15(blk_s, bm15, be) && be > local_emax) local_emax = be;",
+        "    }",
+        "    local_emax = sm120_swar_warp_max_i32(local_emax);",
+        "    if (lane == 0) sm_emax[warp] = local_emax;",
+        "    __syncthreads();",
+        "    if (warp == 0) {",
+        f"        int32_t rm = (lane < {n_warps}) ? sm_emax[lane] : -126;",
+        "        rm = sm120_swar_warp_max_i32(rm);",
+        "        if (lane == 0) sm_emax[0] = rm;",
+        "    }",
+        "    __syncthreads();",
+        "    const int32_t row_emax = sm_emax[0];",
+        "    uint64_t ss_acc = 0ull;",
+        "    for (int32_t blk = warp; blk < n_blk64; blk += num_warps) {",
+        "        const int64_t gblk = row_blk_base + blk;",
+        f"        {load_scale_stmt}",
+        "        uint32_t bm15; int32_t be;",
+        "        const bool nz = sm120_swar_f32_decompose_q15(blk_s, bm15, be);",
+        "        int32_t b_sq = 0;",
+        "        if (lane < 16) {",
+        "            const int32_t c4 = (blk << 6) + (lane << 2);",
+        "            if (c4 < dim) {",
+        f"                {load_x4_stmt}",
+        "                b_sq = sm120_swar_dp4a_s8(x4, x4, 0);",
+        "            }",
+        "        }",
+        "        b_sq = sm120_swar_warp_sum_i32(b_sq);",
+        "        if (lane == 0 && nz && b_sq > 0) {",
+        "            const uint32_t m8 = bm15 >> 7;",
+        "            const uint32_t m8_sq = m8 * m8;",
+        "            const int32_t d_e = (row_emax - be) << 1;",
+        "            if (d_e >= 0 && d_e < 48) {",
+        "                ss_acc += (static_cast<uint64_t>(static_cast<uint32_t>(b_sq)) * static_cast<uint64_t>(m8_sq)) >> d_e;",
+        "            }",
+        "        }",
+        "    }",
+        "    if (lane == 0) sm_ss[warp] = ss_acc;",
+        "    __syncthreads();",
+        "    if (warp == 0) {",
+        f"        uint64_t tot_ss = sm120_swar_warp_sum_u64((lane < {n_warps}) ? sm_ss[lane] : 0ull);",
+        "        if (lane == 0) {",
+        f"            uint32_t eps_m15; int32_t eps_e; sm120_swar_f32_decompose_q15({_fmt_f32(eps)}, eps_m15, eps_e);",
+        "            const int32_t ss_exp = (row_emax << 1) - 16;",
+        "            const int32_t eps_sh = (eps_e - 15) - ss_exp;",
+        "            uint64_t eps_scaled = 1ull;",
+        "            if (eps_m15 != 0u) {",
+        "                const uint64_t ed = static_cast<uint64_t>(eps_m15) * static_cast<uint64_t>(dim);",
+        "                if (eps_sh >= 0 && eps_sh < 32) eps_scaled = ed << eps_sh;",
+        "                else if (eps_sh < 0 && (-eps_sh) < 48) eps_scaled = ed >> (-eps_sh);",
+        "            }",
+        "            const uint64_t denom = tot_ss + (eps_scaled > 0ull ? eps_scaled : 1ull);",
+        "            uint32_t r_m15; int32_t r_e;",
+        "            sm120_swar_rsqrt_u64(denom, ss_exp, r_m15, r_e);",
+        "            uint32_t inv_sqd_m; int32_t inv_sqd_e;",
+        "            sm120_swar_rsqrt_u64(static_cast<uint64_t>(dim), 0, inv_sqd_m, inv_sqd_e);",
+        "            uint32_t sqd_m; int32_t sqd_e;",
+        "            sm120_swar_recip_u64(static_cast<uint64_t>(inv_sqd_m), inv_sqd_e - 15, sqd_m, sqd_e);",
+        "            uint32_t rs_m; int32_t rs_e;",
+        "            sm120_swar_mul_q15(r_m15, r_e, sqd_m, sqd_e, rs_m, rs_e);",
+        "            sm_rstd_m = rs_m; sm_rstd_e = rs_e;",
+        "        }",
+        "    }",
+        "    __syncthreads();",
+        "    const uint32_t rstd_m15 = sm_rstd_m; const int32_t rstd_e = sm_rstd_e;",
+        "    uint32_t sw_m15; int32_t sw_e;",
+        "    const bool has_sw = sm120_swar_f32_decompose_q15(scale_w, sw_m15, sw_e);",
+        "    uint32_t so_m15; int32_t so_e;",
+        "    const bool has_so = sm120_swar_f32_decompose_q15(scale_o, so_m15, so_e);",
+        "    uint32_t inv_so_m15 = 0x8000u; int32_t inv_so_e = 0;",
+        "    if (has_so) sm120_swar_recip_u64(static_cast<uint64_t>(so_m15), so_e - 15, inv_so_m15, inv_so_e);",
+        "    for (int32_t blk = warp; blk < n_blk64; blk += num_warps) {",
+        "        const int64_t gblk = row_blk_base + blk;",
+        f"        {load_scale_stmt}",
+        "        uint32_t bm15; int32_t be;",
+        "        const bool b_nz = sm120_swar_f32_decompose_q15(blk_s, bm15, be);",
+        "        uint32_t comb_m; int32_t comb_e;",
+        "        sm120_swar_mul_q15(bm15, be, rstd_m15, rstd_e, comb_m, comb_e);",
+        "        if (W != nullptr && has_sw) sm120_swar_mul_q15(comb_m, comb_e, sw_m15, sw_e, comb_m, comb_e);",
+        "        int32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;",
+        "        uint32_t lmax = 0u;",
+        "        const int32_t c4 = (blk << 6) + (lane << 2);",
+        "        if (lane < 16 && c4 < dim && b_nz) {",
+        f"            {load_x4_stmt}",
+        "            const uint32_t w4 = (W != nullptr) ? sm120_swar_load_u32(W + c4, dim - c4) : 0x01010101u;",
+        f"            const int32_t g_add = {1 if gemma_offset else 0};",
+        "            const int32_t x0 = static_cast<int8_t>(x4 & 0xFFu), x1 = static_cast<int8_t>((x4 >> 8) & 0xFFu);",
+        "            const int32_t x2 = static_cast<int8_t>((x4 >> 16) & 0xFFu), x3 = static_cast<int8_t>((x4 >> 24) & 0xFFu);",
+        "            const int32_t w0 = static_cast<int8_t>(w4 & 0xFFu) + g_add, w1 = static_cast<int8_t>((w4 >> 8) & 0xFFu) + g_add;",
+        "            const int32_t w2 = static_cast<int8_t>((w4 >> 16) & 0xFFu) + g_add, w3 = static_cast<int8_t>((w4 >> 24) & 0xFFu) + g_add;",
+        "            p0 = x0 * w0; p1 = x1 * w1; p2 = x2 * w2; p3 = x3 * w3;",
+        "            const uint32_t a0 = (p0 < 0) ? (0u - static_cast<uint32_t>(p0)) : static_cast<uint32_t>(p0);",
+        "            const uint32_t a1 = (p1 < 0) ? (0u - static_cast<uint32_t>(p1)) : static_cast<uint32_t>(p1);",
+        "            const uint32_t a2 = (p2 < 0) ? (0u - static_cast<uint32_t>(p2)) : static_cast<uint32_t>(p2);",
+        "            const uint32_t a3 = (p3 < 0) ? (0u - static_cast<uint32_t>(p3)) : static_cast<uint32_t>(p3);",
+        "            lmax = max(max(a0, a1), max(a2, a3));",
+        "        }",
+    ])
+    if out_info is not None or has_tail_out:
+        body.extend([
+            "        const uint32_t bmax = sm120_swar_warp_max_u32(lmax);",
+            "        const uint32_t sh = sm120_swar_min_shift_for_i8(bmax);",
+            "        uint32_t o4 = 0u;",
+            "        if (lane < 16 && c4 < dim && bmax > 0u) {",
+            "            const uint32_t rnd = (sh > 0u) ? (1u << (sh - 1u)) : 0u;",
+            "            const int32_t pv[4] = {p0, p1, p2, p3};",
+            "            #pragma unroll",
+            "            for (int l = 0; l < 4; ++l) {",
+            "                const uint32_t mag = (pv[l] < 0) ? (0u - static_cast<uint32_t>(pv[l])) : static_cast<uint32_t>(pv[l]);",
+            "                uint32_t qm = (sh == 0u) ? mag : ((mag + rnd) >> sh);",
+            "                if (qm > 127u) qm = 127u;",
+            "                const int32_t qi = (pv[l] < 0) ? -static_cast<int32_t>(qm) : static_cast<int32_t>(qm);",
+            "                o4 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi))) << (l * 8);",
+            "            }",
+            "        }",
+        ])
+        if out_info is not None:
+            od_expr, os_expr = _page_slot_addr_expr_mut("O", "gblk", out_info)
+            body.extend([
+                f"        if (lane < 16) {od_expr}[lane] = o4;",
+                f"        if (lane == 0) {os_expr} = (bmax > 0u) ? sm120_swar_u32_exp_to_f32(comb_m, comb_e - 15 + static_cast<int32_t>(sh)) : 0.0f;",
+            ])
+        else:
+            body.extend([
+                "        if (lane < 16 && c4 < dim) sm120_swar_store_u32(O + row_off + c4, o4, dim - c4);",
+                "        if (lane == 0) o_tail_sc[gblk] = (bmax > 0u) ? sm120_swar_u32_exp_to_f32(comb_m, comb_e - 15 + static_cast<int32_t>(sh)) : 0.0f;",
+            ])
+    else:
+        body.extend([
+            "        uint32_t q_m15; int32_t q_e;",
+            "        sm120_swar_mul_q15(comb_m, comb_e, inv_so_m15, inv_so_e, q_m15, q_e);",
+            "        const int32_t q_sh = 15 - q_e;",
+            "        uint32_t o4 = 0u;",
+            "        if (lane < 16 && c4 < dim && b_nz) {",
+            "            const int32_t pv[4] = {p0, p1, p2, p3};",
+            "            #pragma unroll",
+            "            for (int l = 0; l < 4; ++l) {",
+            "                const uint32_t mag = (pv[l] < 0) ? (0u - static_cast<uint32_t>(pv[l])) : static_cast<uint32_t>(pv[l]);",
+            "                uint32_t qm = 0u;",
+            "                if (q_sh <= 0) qm = (mag > 0u) ? 127u : 0u;",
+            "                else if (q_sh < 48) {",
+            "                    const uint64_t val = (static_cast<uint64_t>(mag) * static_cast<uint64_t>(q_m15) + (1ull << (q_sh - 1))) >> q_sh;",
+            "                    qm = (val > 127ull) ? 127u : static_cast<uint32_t>(val);",
+            "                }",
+            "                const int32_t qi = (pv[l] < 0) ? -static_cast<int32_t>(qm) : static_cast<int32_t>(qm);",
+            "                o4 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi))) << (l * 8);",
+            "            }",
+            "            sm120_swar_store_u32(O + row_off + c4, o4, dim - c4);",
+            "        }",
+        ])
+    body.append("    }")
+    rows_total = max(1, int(prog.batch) * int(prog.m))
+    return _emit_kernel(
+        kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind,
+        monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops, default_block=(n_warps * _SM120_WARP_SIZE, 1, 1),
+        smem_bytes=0, features=["swar_i8", "dp4a_rms_norm", "lut_rsqrt", f"gemma_offset={int(gemma_offset)}"],
+        stage_role=StageRole.RMS_NORM, output_param_names=("O",), weight_param_names=("W",),
+        extra_helpers=(_SM120_SWAR_I8_HELPERS,), transfer_mode=transfer_mode,
+        tile_config=(("num_warps", n_warps),), launch_grid=(rows_total, 1, 1), ptr_bindings=tuple(pbinds),
+    )
+
+
+def _emit_swar_i8_softmax_kernel(
+    prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *,
+    plan: ParetoTilePlan | None = None, in_page: Any = None, out_page: Any = None,
+) -> Sm120JitKernelSource:
+    """Emit SM120 Tier-2 4x_i8 SWAR Q5.2 + 0x3C3C3C3C -> FP8 E5M2 Softmax (or integer LSE, zero I2F)."""
+    n_warps = _plan_num_warps(plan)
+    meta = dict(prog.metadata)
+    cir = prog.monoid.resolved_combine_ir
+    is_lse_only = (cir == ONLINE_LSE_COMBINE_IR or prog.monoid.combine_kind == MonoidKind.ONLINE_LSE) and int(prog.n) == 1
+    out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else TensorAtom.INT8_SYM
+    out_is_e5m2 = (bool(meta.get("out_fp8_e5m2", False)) or out_atom == TensorAtom.FP8_E4M3) and out_page is None and not is_lse_only
+    in_info = _inspect_int8_page(in_page) if in_page is not None else None
+    out_info = _inspect_int8_page(out_page) if out_page is not None else None
+    has_tail_in = bool(meta.get("has_tail_scale", False) or meta.get("src_scale_mode") == ScaleGranularity.BLOCK64)
+    has_tail_out = bool(meta.get("has_tail_scale", False) or meta.get("scale_mode") == ScaleGranularity.BLOCK64)
+    al = TAIL_SCALE_ALIGN_BYTES
+    x_ty = "uint8_t" if in_info is not None else "int8_t"
+    o_ty = "float" if is_lse_only else ("uint8_t" if (out_info is not None or out_is_e5m2) else "int8_t")
+    params: list[tuple[str, str, str]] = [
+        (f"const {x_ty}* __restrict__ X", "X", "ptr"),
+        (f"{o_ty}* __restrict__ O", "O", "ptr"),
+        ("int32_t rows", "rows", "i32"),
+        ("int32_t k", "k", "i32"),
+        ("float scale", "scale", "f32"),
+        ("float scale_a", "scale_a", "f32"),
+    ]
+    pbinds = (("X", "in_edge", "0"), ("O", "out_edge", "0"))
+    body: list[str] = [
+        f"    __shared__ int32_t sm_max[{n_warps}];",
+        f"    __shared__ int32_t sm_emax[{n_warps}];",
+        f"    __shared__ uint64_t sm_sum[{n_warps}];",
+        "    __shared__ uint32_t sm_inv_m; __shared__ int32_t sm_inv_e;",
+        "    const int32_t row = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(gridDim.x) + static_cast<int32_t>(blockIdx.x);",
+        "    if (row >= rows || k <= 0) return;",
+        "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
+        f"    const int32_t n_blk64 = (k + 63) >> 6, num_warps = {n_warps};",
+        "    const int64_t row_off = static_cast<int64_t>(row) * k;",
+        "    const int64_t total_elems = static_cast<int64_t>(rows) * k; (void)total_elems; (void)row_off;",
+        "    const int64_t row_blk_base = static_cast<int64_t>(row) * n_blk64;",
+        "    uint32_t sc_m15; int32_t sc_e;",
+        "    if (!sm120_swar_f32_decompose_q15(scale, sc_m15, sc_e)) { sc_m15 = 0x8000u; sc_e = 0; }",
+    ]
+    if has_tail_in and in_info is None:
+        body.append(f"    const float* x_tail_sc = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(X) + {emit_tail_scale_offset_c_expr('total_elems', elem_bytes=1, align=al)});")
+    if has_tail_out and out_info is None and not is_lse_only and not out_is_e5m2:
+        body.append(f"    float* o_tail_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(O) + {emit_tail_scale_offset_c_expr('total_elems', elem_bytes=1, align=al)});")
+    if in_info is not None:
+        blk_d_expr, blk_s_expr = _page_slot_addr_expr("X", "gblk", in_info)
+        load_scale_stmt = f"const float blk_s = {blk_s_expr};"
+        load_x4_stmt = f"const uint32_t x4 = {blk_d_expr}[lane];"
+    elif has_tail_in:
+        load_scale_stmt = "const float blk_s = x_tail_sc[gblk];"
+        load_x4_stmt = "const uint32_t x4 = sm120_swar_load_u32(X + row_off + c4, k - c4);"
+    else:
+        load_scale_stmt = "const float blk_s = scale_a;"
+        load_x4_stmt = "const uint32_t x4 = sm120_swar_load_u32(X + row_off + c4, k - c4);"
+    # Align all logits in the row to a common Q8 fixed-point exponent row_emax so both uniform & paged blk64 scales work seamlessly!
+    body.extend([
+        "    int32_t loc_emax = -126;",
+        "    for (int32_t blk = warp; blk < n_blk64; blk += num_warps) {",
+        "        const int64_t gblk = row_blk_base + blk;",
+        f"        {load_scale_stmt}",
+        "        uint32_t bm15; int32_t be;",
+        "        if (sm120_swar_f32_decompose_q15(blk_s, bm15, be) && be > loc_emax) loc_emax = be;",
+        "    }",
+        "    loc_emax = sm120_swar_warp_max_i32(loc_emax);",
+        "    if (lane == 0) sm_emax[warp] = loc_emax;",
+        "    __syncthreads();",
+        "    if (warp == 0) {",
+        f"        int32_t rm = (lane < {n_warps}) ? sm_emax[lane] : -126;",
+        "        rm = sm120_swar_warp_max_i32(rm);",
+        "        if (lane == 0) sm_emax[0] = rm;",
+        "    }",
+        "    __syncthreads();",
+        "    const int32_t row_emax = sm_emax[0];",
+        "    int32_t loc_max = -2147483647;",
+        "    for (int32_t blk = warp; blk < n_blk64; blk += num_warps) {",
+        "        const int64_t gblk = row_blk_base + blk;",
+        f"        {load_scale_stmt}",
+        "        uint32_t bm15; int32_t be;",
+        "        const bool nz = sm120_swar_f32_decompose_q15(blk_s, bm15, be);",
+        "        const int32_t de = row_emax - be;",
+        "        const int32_t w8 = (nz && de >= 0 && de < 16) ? static_cast<int32_t>((bm15 >> 7) >> de) : 0;",
+        "        const int32_t c4 = (blk << 6) + (lane << 2);",
+        "        if (lane < 16 && c4 < k) {",
+        f"            {load_x4_stmt}",
+        "            #pragma unroll",
+        "            for (int l = 0; l < 4; ++l) {",
+        "                if (c4 + l < k) {",
+        "                    const int32_t v = static_cast<int32_t>(static_cast<int8_t>((x4 >> (l * 8)) & 0xFFu)) * w8;",
+        "                    if (v > loc_max) loc_max = v;",
+        "                }",
+        "            }",
+        "        }",
+        "    }",
+        "    loc_max = sm120_swar_warp_max_i32(loc_max);",
+        "    if (lane == 0) sm_max[warp] = loc_max;",
+        "    __syncthreads();",
+        "    if (warp == 0) {",
+        f"        int32_t rm = (lane < {n_warps}) ? sm_max[lane] : -2147483647;",
+        "        rm = sm120_swar_warp_max_i32(rm);",
+        "        if (lane == 0) sm_max[0] = rm;",
+        "    }",
+        "    __syncthreads();",
+        "    const int32_t row_max_q = sm_max[0];",
+        "    // Convert diff_q * 2^(row_emax - 8) * scale * log2(e) * 4 into Q5.2 u in [0, 60]",
+        "    uint32_t l2e_m15; int32_t l2e_e;",
+        "    sm120_swar_mul_q15(sc_m15, sc_e, 47274u, 0, l2e_m15, l2e_e); // log2(e) ~= 47274 / 32768",
+        "    const int32_t q52_sh = 21 - (row_emax + l2e_e);",
+        "    uint64_t loc_sum = 0ull;",
+        "    for (int32_t blk = warp; blk < n_blk64; blk += num_warps) {",
+        "        const int64_t gblk = row_blk_base + blk;",
+        f"        {load_scale_stmt}",
+        "        uint32_t bm15; int32_t be;",
+        "        const bool nz = sm120_swar_f32_decompose_q15(blk_s, bm15, be);",
+        "        const int32_t de = row_emax - be;",
+        "        const int32_t w8 = (nz && de >= 0 && de < 16) ? static_cast<int32_t>((bm15 >> 7) >> de) : 0;",
+        "        const int32_t c4 = (blk << 6) + (lane << 2);",
+        "        if (lane < 16 && c4 < k) {",
+        f"            {load_x4_stmt}",
+        "            uint32_t u4 = 0u;",
+        "            #pragma unroll",
+        "            for (int l = 0; l < 4; ++l) {",
+        "                uint32_t u_q52 = 60u;",
+        "                if (c4 + l < k) {",
+        "                    const int32_t v = static_cast<int32_t>(static_cast<int8_t>((x4 >> (l * 8)) & 0xFFu)) * w8;",
+        "                    const uint32_t diff = static_cast<uint32_t>(row_max_q - v);",
+        "                    if (q52_sh <= 0) u_q52 = (diff == 0u) ? 0u : 60u;",
+        "                    else if (q52_sh < 40) {",
+        "                        const uint64_t t = (static_cast<uint64_t>(diff) * static_cast<uint64_t>(l2e_m15) + (1ull << (q52_sh - 1))) >> q52_sh;",
+        "                        u_q52 = (t > 60ull) ? 60u : static_cast<uint32_t>(t);",
+        "                    } else u_q52 = 0u;",
+        "                }",
+        "                u4 |= (u_q52 << (l * 8));",
+        "            }",
+        "            const uint32_t e5m2_4x = sm120_swar_e5m2_from_q52_4x(u4);",
+        "            #pragma unroll",
+        "            for (int l = 0; l < 4; ++l) {",
+        "                if (c4 + l < k) loc_sum += static_cast<uint64_t>(sm120_swar_e5m2_to_q16((e5m2_4x >> (l * 8)) & 0xFFu));",
+        "            }",
+        "        }",
+        "    }",
+        "    loc_sum = sm120_swar_warp_sum_u64(loc_sum);",
+        "    if (lane == 0) sm_sum[warp] = loc_sum;",
+        "    __syncthreads();",
+        "    if (warp == 0) {",
+        f"        uint64_t tot_sum = sm120_swar_warp_sum_u64((lane < {n_warps}) ? sm_sum[lane] : 0ull);",
+        "        if (lane == 0) {",
+        "            if (tot_sum == 0ull) tot_sum = 1ull;",
+        "            sm_sum[0] = tot_sum;",
+        "            uint32_t im; int32_t ie;",
+        "            sm120_swar_recip_u64(tot_sum, -16, im, ie);",
+        "            sm_inv_m = im; sm_inv_e = ie;",
+        "        }",
+        "    }",
+        "    __syncthreads();",
+    ])
+    if is_lse_only:
+        body.extend([
+            "    if (tid == 0) {",
+            "        const int32_t ln_sum_q44 = sm120_swar_ln_u64_q44(sm_sum[0], -16);",
+            "        const int32_t sh_m = 19 - (row_emax + sc_e);",
+            "        int32_t max_q44 = 0;",
+            "        const uint32_t m_mag = (row_max_q < 0) ? (0u - static_cast<uint32_t>(row_max_q)) : static_cast<uint32_t>(row_max_q);",
+            "        if (sh_m > 0 && sh_m < 40) {",
+            "            const uint32_t mv = static_cast<uint32_t>((static_cast<uint64_t>(m_mag) * static_cast<uint64_t>(sc_m15) + (1ull << (sh_m - 1))) >> sh_m);",
+            "            max_q44 = (row_max_q < 0) ? -static_cast<int32_t>(mv) : static_cast<int32_t>(mv);",
+            "        }",
+            "        O[row] = sm120_swar_i32_exp_to_f32(max_q44 + ln_sum_q44, -4);",
+            "    }",
+        ])
+    else:
+        body.extend([
+            "    const uint32_t inv_m15 = sm_inv_m; const int32_t inv_e = sm_inv_e;",
+            "    // prob_q7 = round(e5m2_q16 * inv_sum * 127) where prob in [0, 1]",
+            "    const int32_t p_sh = 31 - inv_e;",
+            "    for (int32_t blk = warp; blk < n_blk64; blk += num_warps) {",
+            "        const int64_t gblk = row_blk_base + blk;",
+            f"        {load_scale_stmt}",
+            "        uint32_t bm15; int32_t be;",
+            "        const bool nz = sm120_swar_f32_decompose_q15(blk_s, bm15, be);",
+            "        const int32_t de = row_emax - be;",
+            "        const int32_t w8 = (nz && de >= 0 && de < 16) ? static_cast<int32_t>((bm15 >> 7) >> de) : 0;",
+            "        const int32_t c4 = (blk << 6) + (lane << 2);",
+            "        uint32_t o4 = 0u;",
+            "        if (lane < 16 && c4 < k) {",
+            f"            {load_x4_stmt}",
+            "            uint32_t u4 = 0u;",
+            "            #pragma unroll",
+            "            for (int l = 0; l < 4; ++l) {",
+            "                uint32_t u_q52 = 60u;",
+            "                if (c4 + l < k) {",
+            "                    const int32_t v = static_cast<int32_t>(static_cast<int8_t>((x4 >> (l * 8)) & 0xFFu)) * w8;",
+            "                    const uint32_t diff = static_cast<uint32_t>(row_max_q - v);",
+            "                    if (q52_sh <= 0) u_q52 = (diff == 0u) ? 0u : 60u;",
+            "                    else if (q52_sh < 40) {",
+            "                        const uint64_t t = (static_cast<uint64_t>(diff) * static_cast<uint64_t>(l2e_m15) + (1ull << (q52_sh - 1))) >> q52_sh;",
+            "                        u_q52 = (t > 60ull) ? 60u : static_cast<uint32_t>(t);",
+            "                    } else u_q52 = 0u;",
+            "                }",
+            "                u4 |= (u_q52 << (l * 8));",
+            "            }",
+            "            const uint32_t e5m2_4x = sm120_swar_e5m2_from_q52_4x(u4);",
+            "            #pragma unroll",
+            "            for (int l = 0; l < 4; ++l) {",
+            "                const uint32_t eq16 = sm120_swar_e5m2_to_q16((e5m2_4x >> (l * 8)) & 0xFFu);",
+        ])
+        if out_is_e5m2:
+            body.extend([
+                "                const uint64_t prod = static_cast<uint64_t>(eq16) * static_cast<uint64_t>(inv_m15);",
+                "                uint32_t out_b = 0u;",
+                "                if (prod > 0ull) {",
+                "                    const int32_t msb = 63 - __clzll(static_cast<long long>(prod));",
+                "                    const int32_t e_val = msb - 31 + inv_e + 15;",
+                "                    if (e_val >= 30) out_b = 0x7Bu;",
+                "                    else if (e_val >= 1) {",
+                "                        const uint32_t m2 = (msb >= 2) ? static_cast<uint32_t>((prod >> (msb - 2)) & 3ull) : 0u;",
+                "                        out_b = (static_cast<uint32_t>(e_val) << 2) | m2;",
+                "                    }",
+                "                }",
+                "                o4 |= ((out_b & 0xFFu) << (l * 8));",
+            ])
+        else:
+            body.extend([
+                "                uint32_t q7 = 0u;",
+                "                if (p_sh <= 0) q7 = (eq16 > 0u) ? 127u : 0u;",
+                "                else if (p_sh < 48) {",
+                "                    const uint64_t val = (static_cast<uint64_t>(eq16) * static_cast<uint64_t>(inv_m15) * 127ull + (1ull << (p_sh - 1))) >> p_sh;",
+                "                    q7 = (val > 127ull) ? 127u : static_cast<uint32_t>(val);",
+                "                }",
+                "                o4 |= ((q7 & 0x7Fu) << (l * 8));",
+            ])
+        body.append("            }")
+        body.append("        }")
+        if out_info is not None:
+            od_expr, os_expr = _page_slot_addr_expr_mut("O", "gblk", out_info)
+            body.extend([
+                f"        if (lane < 16) {od_expr}[lane] = o4;",
+                f"        if (lane == 0) {os_expr} = 0.0078740157f; // 1.0f / 127.0f",
+            ])
+        elif out_is_e5m2:
+            body.append("        if (lane < 16 && c4 < k) sm120_swar_store_u32(reinterpret_cast<int8_t*>(O) + row_off + c4, o4, k - c4);")
+        else:
+            body.append("        if (lane < 16 && c4 < k) sm120_swar_store_u32(O + row_off + c4, o4, k - c4);")
+            if has_tail_out:
+                body.append("        if (lane == 0) o_tail_sc[gblk] = 0.0078740157f;")
+        body.append("    }")
+    rows_total = max(1, int(prog.batch) * int(prog.m))
+    return _emit_kernel(
+        kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind,
+        monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops, default_block=(n_warps * _SM120_WARP_SIZE, 1, 1),
+        smem_bytes=0, features=["swar_i8", "q52_e5m2_softmax", "zero_i2f"],
+        stage_role=StageRole.MONOID_FOLD, output_param_names=("O",),
+        extra_helpers=(_SM120_SWAR_I8_HELPERS,), transfer_mode=transfer_mode,
+        tile_config=(("num_warps", n_warps),), launch_grid=(rows_total, 1, 1), ptr_bindings=pbinds,
+    )
+
+
+def _emit_swar_i8_gumbel_max_kernel(
+    prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *,
+    plan: ParetoTilePlan | None = None, in_page: Any = None,
+) -> Sm120JitKernelSource:
+    """Emit SM120 Tier-2 clipped-window 4x_i8 Gumbel-Max sampling (PRMT inverse-CDF LUT, zero logf/I2F)."""
+    n_warps = _plan_num_warps(plan)
+    meta = dict(prog.metadata)
+    n_out = max(1, int(prog.n))
+    out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else TensorAtom.INT8_SYM
+    out_is_i32 = bool(meta.get("out_int32", False)) or (n_out == 1 and out_atom != TensorAtom.FP32)
+    in_info = _inspect_int8_page(in_page) if in_page is not None else None
+    has_tail_in = bool(meta.get("has_tail_scale", False) or meta.get("src_scale_mode") == ScaleGranularity.BLOCK64)
+    al = TAIL_SCALE_ALIGN_BYTES
+    x_ty = "uint8_t" if in_info is not None else "int8_t"
+    o_ty = "int32_t" if out_is_i32 else "float"
+    params: list[tuple[str, str, str]] = [
+        (f"const {x_ty}* __restrict__ X", "X", "ptr"),
+        (f"{o_ty}* __restrict__ O", "O", "ptr"),
+        ("int32_t rows", "rows", "i32"),
+        ("int32_t k", "k", "i32"),
+        ("float scale_a", "scale_a", "f32"),
+        ("float temperature", "temperature", "f32"),
+        ("float gumbel_window", "gumbel_window", "f32"),
+        ("uint32_t prng_seed", "prng_seed", "u32"),
+    ]
+    pbinds = (("X", "in_edge", "0"), ("O", "out_edge", "0"))
+    body: list[str] = [
+        f"    __shared__ int32_t sm_max[{n_warps}];",
+        f"    __shared__ int32_t sm_emax[{n_warps}];",
+        f"    __shared__ int32_t sm_key[{n_warps}];",
+        f"    __shared__ int32_t sm_id[{n_warps}];",
+        f"    __shared__ uint64_t sm_sum[{n_warps}];",
+        "    const int32_t row = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(gridDim.x) + static_cast<int32_t>(blockIdx.x);",
+        "    if (row >= rows || k <= 0) return;",
+        "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
+        f"    const int32_t n_blk64 = (k + 63) >> 6, num_warps = {n_warps};",
+        "    const int64_t row_off = static_cast<int64_t>(row) * k;",
+        "    const int64_t total_elems = static_cast<int64_t>(rows) * k; (void)total_elems; (void)row_off;",
+        "    const int64_t row_blk_base = static_cast<int64_t>(row) * n_blk64;",
+        "    uint32_t tm15; int32_t te; uint32_t inv_t_m15 = 0x8000u; int32_t inv_t_e = 0;",
+        "    if (sm120_swar_f32_decompose_q15(temperature, tm15, te)) sm120_swar_recip_u64(static_cast<uint64_t>(tm15), te - 15, inv_t_m15, inv_t_e);",
+        "    uint32_t wm15; int32_t we;",
+        "    if (!sm120_swar_f32_decompose_q15(gumbel_window, wm15, we)) { wm15 = 0x8000u; we = 4; }",
+        "    const int32_t win_sh = 11 - we;",
+        "    const int32_t win_q44 = (win_sh <= 0) ? 256 : ((win_sh < 31) ? static_cast<int32_t>((wm15 + (1u << (win_sh - 1))) >> win_sh) : 16);",
+    ]
+    if has_tail_in and in_info is None:
+        body.append(f"    const float* x_tail_sc = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(X) + {emit_tail_scale_offset_c_expr('total_elems', elem_bytes=1, align=al)});")
+    if in_info is not None:
+        blk_d_expr, blk_s_expr = _page_slot_addr_expr("X", "gblk", in_info)
+        load_scale_stmt = f"const float blk_s = {blk_s_expr};"
+        load_x4_stmt = f"const uint32_t x4 = {blk_d_expr}[lane];"
+    elif has_tail_in:
+        load_scale_stmt = "const float blk_s = x_tail_sc[gblk];"
+        load_x4_stmt = "const uint32_t x4 = sm120_swar_load_u32(X + row_off + c4, k - c4);"
+    else:
+        load_scale_stmt = "const float blk_s = scale_a;"
+        load_x4_stmt = "const uint32_t x4 = sm120_swar_load_u32(X + row_off + c4, k - c4);"
+    body.extend([
+        "    int32_t loc_emax = -126;",
+        "    for (int32_t blk = warp; blk < n_blk64; blk += num_warps) {",
+        "        const int64_t gblk = row_blk_base + blk;",
+        f"        {load_scale_stmt}",
+        "        uint32_t bm15; int32_t be;",
+        "        if (sm120_swar_f32_decompose_q15(blk_s, bm15, be) && be > loc_emax) loc_emax = be;",
+        "    }",
+        "    loc_emax = sm120_swar_warp_max_i32(loc_emax);",
+        "    if (lane == 0) sm_emax[warp] = loc_emax;",
+        "    __syncthreads();",
+        "    if (warp == 0) {",
+        f"        int32_t rm = (lane < {n_warps}) ? sm_emax[lane] : -126;",
+        "        rm = sm120_swar_warp_max_i32(rm);",
+        "        if (lane == 0) sm_emax[0] = rm;",
+        "    }",
+        "    __syncthreads();",
+        "    const int32_t row_emax = sm_emax[0];",
+        "    int32_t loc_max = -2147483647;",
+        "    for (int32_t blk = warp; blk < n_blk64; blk += num_warps) {",
+        "        const int64_t gblk = row_blk_base + blk;",
+        f"        {load_scale_stmt}",
+        "        uint32_t bm15; int32_t be;",
+        "        const bool nz = sm120_swar_f32_decompose_q15(blk_s, bm15, be);",
+        "        const int32_t de = row_emax - be;",
+        "        const int32_t w8 = (nz && de >= 0 && de < 16) ? static_cast<int32_t>((bm15 >> 7) >> de) : 0;",
+        "        const int32_t c4 = (blk << 6) + (lane << 2);",
+        "        if (lane < 16 && c4 < k) {",
+        f"            {load_x4_stmt}",
+        "            #pragma unroll",
+        "            for (int l = 0; l < 4; ++l) {",
+        "                if (c4 + l < k) {",
+        "                    const int32_t v = static_cast<int32_t>(static_cast<int8_t>((x4 >> (l * 8)) & 0xFFu)) * w8;",
+        "                    if (v > loc_max) loc_max = v;",
+        "                }",
+        "            }",
+        "        }",
+        "    }",
+        "    loc_max = sm120_swar_warp_max_i32(loc_max);",
+        "    if (lane == 0) sm_max[warp] = loc_max;",
+        "    __syncthreads();",
+        "    if (warp == 0) {",
+        f"        int32_t rm = (lane < {n_warps}) ? sm_max[lane] : -2147483647;",
+        "        rm = sm120_swar_warp_max_i32(rm);",
+        "        if (lane == 0) sm_max[0] = rm;",
+        "    }",
+        "    __syncthreads();",
+        "    const int32_t row_max_q = sm_max[0];",
+        "    const int32_t q44_sh = 19 - (row_emax + inv_t_e);",
+        "    uint32_t l2e_m15; int32_t l2e_e;",
+        "    sm120_swar_mul_q15(inv_t_m15, inv_t_e, 47274u, 0, l2e_m15, l2e_e);",
+        "    const int32_t q52_sh = 21 - (row_emax + l2e_e);",
+        "    int32_t best_key = -2147483647;",
+        "    int32_t best_id = 0;",
+        "    uint64_t loc_sum = 0ull;",
+        "    const uint32_t row_seed = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(row) * 0x9E3779B9u));",
+        "    for (int32_t blk = warp; blk < n_blk64; blk += num_warps) {",
+        "        const int64_t gblk = row_blk_base + blk;",
+        f"        {load_scale_stmt}",
+        "        uint32_t bm15; int32_t be;",
+        "        const bool nz = sm120_swar_f32_decompose_q15(blk_s, bm15, be);",
+        "        const int32_t de = row_emax - be;",
+        "        const int32_t w8 = (nz && de >= 0 && de < 16) ? static_cast<int32_t>((bm15 >> 7) >> de) : 0;",
+        "        const int32_t c4 = (blk << 6) + (lane << 2);",
+        "        if (lane < 16 && c4 < k) {",
+        f"            {load_x4_stmt}",
+        "            const uint32_t u_rand4 = sm120_swar_hash32(row_seed ^ (static_cast<uint32_t>(c4 >> 2) * 0x85EBCA6Bu));",
+        "            const uint32_t g_q44_4 = sm120_swar_gumbel_q44_4x(u_rand4);",
+        "            uint32_t u52_4 = 0u;",
+        "            #pragma unroll",
+        "            for (int l = 0; l < 4; ++l) {",
+        "                const int32_t col = c4 + l;",
+        "                uint32_t u52 = 60u;",
+        "                if (col < k) {",
+        "                    const int32_t v = static_cast<int32_t>(static_cast<int8_t>((x4 >> (l * 8)) & 0xFFu)) * w8;",
+        "                    const uint32_t diff = static_cast<uint32_t>(row_max_q - v);",
+        "                    int32_t diff_q44 = 0;",
+        "                    if (q44_sh <= 0) diff_q44 = (diff == 0u) ? 0 : (win_q44 + 1);",
+        "                    else if (q44_sh < 40) {",
+        "                        const uint64_t dq = (static_cast<uint64_t>(diff) * static_cast<uint64_t>(inv_t_m15) + (1ull << (q44_sh - 1))) >> q44_sh;",
+        "                        diff_q44 = (dq > static_cast<uint64_t>(win_q44 + 1)) ? (win_q44 + 1) : static_cast<int32_t>(dq);",
+        "                    }",
+        "                    if (diff_q44 <= win_q44) {",
+        "                        const int32_t g_val = static_cast<int32_t>(static_cast<int8_t>((g_q44_4 >> (l * 8)) & 0xFFu));",
+        "                        const int32_t key_i = -diff_q44 + g_val;",
+        "                        if (key_i > best_key || (key_i == best_key && col < best_id)) {",
+        "                            best_key = key_i; best_id = col;",
+        "                        }",
+        "                    }",
+        "                    if (q52_sh <= 0) u52 = (diff == 0u) ? 0u : 60u;",
+        "                    else if (q52_sh < 40) {",
+        "                        const uint64_t t = (static_cast<uint64_t>(diff) * static_cast<uint64_t>(l2e_m15) + (1ull << (q52_sh - 1))) >> q52_sh;",
+        "                        u52 = (t > 60ull) ? 60u : static_cast<uint32_t>(t);",
+        "                    } else u52 = 0u;",
+        "                }",
+        "                u52_4 |= (u52 << (l * 8));",
+        "            }",
+        "            const uint32_t e5m2_4x = sm120_swar_e5m2_from_q52_4x(u52_4);",
+        "            #pragma unroll",
+        "            for (int l = 0; l < 4; ++l) {",
+        "                if (c4 + l < k) loc_sum += static_cast<uint64_t>(sm120_swar_e5m2_to_q16((e5m2_4x >> (l * 8)) & 0xFFu));",
+        "            }",
+        "        }",
+        "    }",
+        "    #pragma unroll",
+        "    for (int off = 16; off > 0; off >>= 1) {",
+        "        const int32_t pk = __shfl_xor_sync(0xFFFFFFFFu, best_key, off);",
+        "        const int32_t pi = __shfl_xor_sync(0xFFFFFFFFu, best_id, off);",
+        "        if (pk > best_key || (pk == best_key && pi < best_id)) { best_key = pk; best_id = pi; }",
+        "    }",
+        "    loc_sum = sm120_swar_warp_sum_u64(loc_sum);",
+        "    if (lane == 0) { sm_key[warp] = best_key; sm_id[warp] = best_id; sm_sum[warp] = loc_sum; }",
+        "    __syncthreads();",
+        "    if (warp == 0) {",
+        f"        int32_t wk = (lane < {n_warps}) ? sm_key[lane] : -2147483647;",
+        f"        int32_t wi = (lane < {n_warps}) ? sm_id[lane] : 2147483647;",
+        f"        uint64_t ws = sm120_swar_warp_sum_u64((lane < {n_warps}) ? sm_sum[lane] : 0ull);",
+        "        #pragma unroll",
+        "        for (int off = 16; off > 0; off >>= 1) {",
+        "            const int32_t pk = __shfl_xor_sync(0xFFFFFFFFu, wk, off);",
+        "            const int32_t pi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);",
+        "            if (pk > wk || (pk == wk && pi < wi)) { wk = pk; wi = pi; }",
+        "        }",
+        "        if (lane == 0) {",
+    ])
+    if out_is_i32 and n_out == 1:
+        body.append("            O[row] = wi;")
+    elif out_is_i32:
+        body.extend([
+            "            const int32_t ln_q44 = sm120_swar_ln_u64_q44(ws > 0ull ? ws : 1ull, -16);",
+            f"            O[static_cast<int64_t>(row) * {n_out} + 0] = wk;",
+            f"            if ({n_out} > 1) O[static_cast<int64_t>(row) * {n_out} + 1] = wi;",
+            f"            if ({n_out} > 2) O[static_cast<int64_t>(row) * {n_out} + 2] = ln_q44;",
+        ])
+    else:
+        body.extend([
+            "            const int32_t ln_q44 = sm120_swar_ln_u64_q44(ws > 0ull ? ws : 1ull, -16);",
+            "            int32_t max_q44 = 0;",
+            "            const uint32_t mm = (row_max_q < 0) ? (0u - static_cast<uint32_t>(row_max_q)) : static_cast<uint32_t>(row_max_q);",
+            "            if (q44_sh > 0 && q44_sh < 40) {",
+            "                const uint32_t mv = static_cast<uint32_t>((static_cast<uint64_t>(mm) * static_cast<uint64_t>(inv_t_m15) + (1ull << (q44_sh - 1))) >> q44_sh);",
+            "                max_q44 = (row_max_q < 0) ? -static_cast<int32_t>(mv) : static_cast<int32_t>(mv);",
+            "            }",
+            f"            O[static_cast<int64_t>(row) * {n_out} + 0] = sm120_swar_i32_exp_to_f32(max_q44 + wk, -4);",
+            f"            if ({n_out} > 1) O[static_cast<int64_t>(row) * {n_out} + 1] = sm120_swar_i32_exp_to_f32(wi, 0);",
+            f"            if ({n_out} > 2) O[static_cast<int64_t>(row) * {n_out} + 2] = sm120_swar_i32_exp_to_f32(max_q44 + ln_q44, -4);",
+        ])
+    body.extend(["        }", "    }"])
+    rows_total = max(1, int(prog.batch) * int(prog.m))
+    return _emit_kernel(
+        kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind,
+        monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops, default_block=(n_warps * _SM120_WARP_SIZE, 1, 1),
+        smem_bytes=0, features=["swar_i8", "clipped_window_gumbel_max", "prmt_inv_cdf", "zero_i2f"],
+        stage_role=StageRole.MONOID_FOLD, output_param_names=("O",),
+        extra_helpers=(_SM120_SWAR_I8_HELPERS,), transfer_mode=transfer_mode,
+        tile_config=(("num_warps", n_warps),), launch_grid=(rows_total, 1, 1), ptr_bindings=pbinds,
+    )
+
+
+def _emit_swar_i8_pointwise_kernel(
+    prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *,
+    plan: ParetoTilePlan | None = None, in_pages: tuple[Any, ...] = (), out_page: Any = None,
+) -> Sm120JitKernelSource:
+    """Emit SM120 Tier-2 4x_i8 SWAR Pointwise kernel (PRMT SiLU/SwiGLU, SR ResidualAdd + protected outliers, zero I2F)."""
+    pw_op = prog.op if isinstance(prog.op, PointwiseOp) else PointwiseOp()
+    kind = pw_op.kind
+    supported_unary = (PointwiseKind.SILU, PointwiseKind.RELU, PointwiseKind.ABS, PointwiseKind.NEG, PointwiseKind.COPY, PointwiseKind.CAST, PointwiseKind.ELEMENTWISE, PointwiseKind.POINTWISE, PointwiseKind.SCALE)
+    supported_binary = (PointwiseKind.SWIGLU, PointwiseKind.ADD, PointwiseKind.C0_ADD, PointwiseKind.RESIDUAL_ADD, PointwiseKind.ELEMWISE_ADD, PointwiseKind.RES_SCALE, PointwiseKind.SUB, PointwiseKind.MUL, PointwiseKind.MAX, PointwiseKind.MIN)
+    if kind not in (*supported_unary, *supported_binary):
+        raise NotImplementedError(f"TODO: SM120 Tier-2 4x_i8 SWAR pointwise kernel for op={kind!r} (expr={pw_op.expr!r})")
+    if pw_op.phase:
+        raise NotImplementedError(f"TODO: SM120 Tier-2 4x_i8 SWAR phase-codec pointwise kernel for op={kind!r}")
+    is_bin = kind in supported_binary
+    is_res_add = kind in (PointwiseKind.ADD, PointwiseKind.C0_ADD, PointwiseKind.RESIDUAL_ADD, PointwiseKind.ELEMWISE_ADD, PointwiseKind.RES_SCALE, PointwiseKind.SUB)
+    meta = dict(prog.metadata)
+    k_hi = max(0, int(meta.get("outlier_split_k", 0) or 0))
+    has_tail_in = bool(meta.get("has_tail_scale", False) or meta.get("src_scale_mode") == ScaleGranularity.BLOCK64)
+    has_tail_out = bool(meta.get("has_tail_scale", False) or meta.get("scale_mode") == ScaleGranularity.BLOCK64)
+    in0_page = in_pages[0] if len(in_pages) >= 1 else None
+    in1_page = in_pages[1] if len(in_pages) >= 2 else None
+    in0_info = _inspect_int8_page(in0_page) if in0_page is not None else None
+    in1_info = _inspect_int8_page(in1_page) if in1_page is not None else None
+    out_info = _inspect_int8_page(out_page) if out_page is not None else None
+    al = TAIL_SCALE_ALIGN_BYTES
+    rows_total = max(1, int(prog.batch) * int(prog.m))
+    cols_total = max(1, int(prog.n))
+    total_lanes = rows_total * cols_total
+    n_blks = (total_lanes + 63) // 64
+    x0_ty = "uint8_t" if in0_info is not None else "int8_t"
+    x1_ty = "uint8_t" if in1_info is not None else "int8_t"
+    o_ty = "uint8_t" if out_info is not None else "int8_t"
+    params: list[tuple[str, str, str]] = [(f"const {x0_ty}* __restrict__ X", "X", "ptr")]
+    pbinds: list[tuple[str, str, str]] = [("X", "in_edge", "0")]
+    if is_bin:
+        params.append((f"const {x1_ty}* __restrict__ Y", "Y", "ptr"))
+        pbinds.append(("Y", "in_edge", "1"))
+    params.append((f"{o_ty}* __restrict__ O", "O", "ptr"))
+    pbinds.append(("O", "out_edge", "0"))
+    if is_res_add and k_hi > 0:
+        params.extend([
+            ("const float* __restrict__ A_hi", "A_hi", "ptr"),
+            ("const float* __restrict__ B_hi", "B_hi", "ptr"),
+            ("float* __restrict__ O_hi", "O_hi", "ptr"),
+        ])
+        pbinds.extend([("A_hi", "in_edge", "2"), ("B_hi", "in_edge", "3"), ("O_hi", "out_edge", "1")])
+    params.extend([
+        ("int32_t rows", "rows", "i32"),
+        ("int32_t cols", "cols", "i32"),
+        ("float scale_a", "scale_a", "f32"),
+    ])
+    if is_bin:
+        params.append(("float scale_b", "scale_b", "f32"))
+    params.extend([
+        ("float scale_o", "scale_o", "f32"),
+        ("float alpha", "alpha", "f32"),
+        ("uint32_t prng_seed", "prng_seed", "u32"),
+    ])
+    if is_res_add and k_hi > 0:
+        params.append(("int32_t k_hi", "k_hi", "i32"))
+    body: list[str] = [
+        "    const int64_t blk = static_cast<int64_t>(blockIdx.x);",
+        "    const int32_t lane = static_cast<int32_t>(threadIdx.x);",
+        "    const int64_t total_elems = static_cast<int64_t>(rows) * cols;",
+        "    const int64_t blk_base = blk << 6;",
+        "    if (blk_base >= total_elems) return;",
+        "    const int64_t elem4 = blk_base + (static_cast<int64_t>(lane) << 2);",
+        "    const int32_t rem4 = (elem4 < total_elems) ? static_cast<int32_t>(min(4LL, total_elems - elem4)) : 0;",
+    ]
+    if has_tail_in and in0_info is None:
+        body.append(f"    const float* x_tail_sc = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(X) + {emit_tail_scale_offset_c_expr('total_elems', elem_bytes=1, align=al)});")
+    if is_bin and has_tail_in and in1_info is None:
+        body.append(f"    const float* y_tail_sc = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(Y) + {emit_tail_scale_offset_c_expr('total_elems', elem_bytes=1, align=al)});")
+    if has_tail_out and out_info is None:
+        body.append(f"    float* o_tail_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(O) + {emit_tail_scale_offset_c_expr('total_elems', elem_bytes=1, align=al)});")
+    if in0_info is not None:
+        xd_e, xs_e = _page_slot_addr_expr("X", "blk", in0_info)
+        body.extend([
+            f"    const float sa = {xs_e};",
+            f"    const uint32_t x4 = (lane < 16) ? {xd_e}[lane] : 0u;",
+        ])
+    elif has_tail_in:
+        body.extend([
+            "    const float sa = x_tail_sc[blk];",
+            "    const uint32_t x4 = (lane < 16 && rem4 > 0) ? sm120_swar_load_u32(X + elem4, rem4) : 0u;",
+        ])
+    else:
+        body.extend([
+            "    const float sa = scale_a;",
+            "    const uint32_t x4 = (lane < 16 && rem4 > 0) ? sm120_swar_load_u32(X + elem4, rem4) : 0u;",
+        ])
+    if is_bin:
+        if in1_info is not None:
+            yd_e, ys_e = _page_slot_addr_expr("Y", "blk", in1_info)
+            body.extend([
+                f"    const float sb = {ys_e};",
+                f"    const uint32_t y4 = (lane < 16) ? {yd_e}[lane] : 0u;",
+            ])
+        elif has_tail_in:
+            body.extend([
+                "    const float sb = y_tail_sc[blk];",
+                "    const uint32_t y4 = (lane < 16 && rem4 > 0) ? sm120_swar_load_u32(Y + elem4, rem4) : 0u;",
+            ])
+        else:
+            body.extend([
+                "    const float sb = scale_b;",
+                "    const uint32_t y4 = (lane < 16 && rem4 > 0) ? sm120_swar_load_u32(Y + elem4, rem4) : 0u;",
+            ])
+    body.extend([
+        "    uint32_t sa_m15; int32_t sa_e;",
+        "    const bool sa_nz = sm120_swar_f32_decompose_q15(sa, sa_m15, sa_e);",
+        "    uint32_t o4 = 0u;",
+        "    float out_s = sa;",
+    ])
+    feat_tag = f"swar_{kind.value}"
+    if kind == PointwiseKind.SILU:
+        feat_tag = "prmt_even_residual_silu"
+        body.extend([
+            "    uint32_t inv_sa_m15 = 0x8000u; int32_t inv_sa_e = 0;",
+            "    if (sa_nz) sm120_swar_recip_u64(static_cast<uint64_t>(sa_m15), sa_e - 15, inv_sa_m15, inv_sa_e);",
+            "    if (lane < 16) o4 = sa_nz ? sm120_swar_silu_i8x4(x4, sa_m15, sa_e, inv_sa_m15, inv_sa_e) : 0u;",
+            "    out_s = sa;",
+        ])
+    elif kind == PointwiseKind.SWIGLU:
+        feat_tag = "prmt_even_residual_swiglu"
+        body.extend([
+            "    uint32_t inv_sa_m15 = 0x8000u; int32_t inv_sa_e = 0;",
+            "    if (sa_nz) sm120_swar_recip_u64(static_cast<uint64_t>(sa_m15), sa_e - 15, inv_sa_m15, inv_sa_e);",
+            "    uint32_t sb_m15; int32_t sb_e;",
+            "    const bool sb_nz = sm120_swar_f32_decompose_q15(sb, sb_m15, sb_e);",
+            "    const uint32_t s4 = (lane < 16 && sa_nz) ? sm120_swar_silu_i8x4(x4, sa_m15, sa_e, inv_sa_m15, inv_sa_e) : 0u;",
+            "    int32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0; uint32_t lmax = 0u;",
+            "    if (lane < 16 && sa_nz && sb_nz) {",
+            "        p0 = static_cast<int32_t>(static_cast<int8_t>(s4 & 0xFFu)) * static_cast<int32_t>(static_cast<int8_t>(y4 & 0xFFu));",
+            "        p1 = static_cast<int32_t>(static_cast<int8_t>((s4 >> 8) & 0xFFu)) * static_cast<int32_t>(static_cast<int8_t>((y4 >> 8) & 0xFFu));",
+            "        p2 = static_cast<int32_t>(static_cast<int8_t>((s4 >> 16) & 0xFFu)) * static_cast<int32_t>(static_cast<int8_t>((y4 >> 16) & 0xFFu));",
+            "        p3 = static_cast<int32_t>(static_cast<int8_t>((s4 >> 24) & 0xFFu)) * static_cast<int32_t>(static_cast<int8_t>((y4 >> 24) & 0xFFu));",
+            "        const uint32_t a0 = (p0 < 0) ? (0u - static_cast<uint32_t>(p0)) : static_cast<uint32_t>(p0);",
+            "        const uint32_t a1 = (p1 < 0) ? (0u - static_cast<uint32_t>(p1)) : static_cast<uint32_t>(p1);",
+            "        const uint32_t a2 = (p2 < 0) ? (0u - static_cast<uint32_t>(p2)) : static_cast<uint32_t>(p2);",
+            "        const uint32_t a3 = (p3 < 0) ? (0u - static_cast<uint32_t>(p3)) : static_cast<uint32_t>(p3);",
+            "        lmax = max(max(a0, a1), max(a2, a3));",
+            "    }",
+            "    uint32_t prod_m; int32_t prod_e;",
+            "    sm120_swar_mul_q15(sa_m15, sa_e, sb_m15, sb_e, prod_m, prod_e);",
+        ])
+        if out_info is not None or has_tail_out:
+            body.extend([
+                "    const uint32_t bmax = sm120_swar_warp_max_u32(lmax);",
+                "    const uint32_t sh = sm120_swar_min_shift_for_i8(bmax);",
+                "    const uint32_t h0 = sm120_swar_hash32(prng_seed ^ static_cast<uint32_t>((blk << 4) + lane));",
+                "    const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+                "    if (lane < 16) o4 = (bmax > 0u) ? sm120_swar_sr_quant_i8x4(p0, p1, p2, p3, sh, h0, h1) : 0u;",
+                "    out_s = (bmax > 0u) ? sm120_swar_u32_exp_to_f32(prod_m, prod_e - 15 + static_cast<int32_t>(sh)) : 0.0f;",
+            ])
+        else:
+            body.extend([
+                "    uint32_t so_m; int32_t so_e; uint32_t inv_so_m = 0x8000u; int32_t inv_so_e = 0;",
+                "    if (sm120_swar_f32_decompose_q15(scale_o, so_m, so_e)) sm120_swar_recip_u64(static_cast<uint64_t>(so_m), so_e - 15, inv_so_m, inv_so_e);",
+                "    uint32_t qm; int32_t qe; sm120_swar_mul_q15(prod_m, prod_e, inv_so_m, inv_so_e, qm, qe);",
+                "    const int32_t qsh = 15 - qe;",
+                "    if (lane < 16 && sa_nz && sb_nz) {",
+                "        const int32_t pv[4] = {p0, p1, p2, p3};",
+                "        #pragma unroll",
+                "        for (int l = 0; l < 4; ++l) {",
+                "            const uint32_t mag = (pv[l] < 0) ? (0u - static_cast<uint32_t>(pv[l])) : static_cast<uint32_t>(pv[l]);",
+                "            uint32_t qv = 0u;",
+                "            if (qsh <= 0) qv = (mag > 0u) ? 127u : 0u;",
+                "            else if (qsh < 48) { const uint64_t t = (static_cast<uint64_t>(mag) * static_cast<uint64_t>(qm) + (1ull << (qsh - 1))) >> qsh; qv = (t > 127ull) ? 127u : static_cast<uint32_t>(t); }",
+                "            const int32_t qi = (pv[l] < 0) ? -static_cast<int32_t>(qv) : static_cast<int32_t>(qv);",
+                "            o4 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi))) << (l * 8);",
+                "        }",
+                "    }",
+                "    out_s = scale_o;",
+            ])
+    elif is_res_add:
+        feat_tag = "swar_sr_residual_add"
+        sub_sign = -1 if kind == PointwiseKind.SUB else 1
+        use_alpha = kind == PointwiseKind.RES_SCALE
+        body.extend([
+            "    uint32_t sb_m15; int32_t sb_e;",
+            "    bool sb_nz = sm120_swar_f32_decompose_q15(sb, sb_m15, sb_e);",
+            f"    int32_t b_sgn = {sub_sign};",
+        ])
+        if use_alpha:
+            body.extend([
+                "    uint32_t al_m15; int32_t al_e;",
+                "    if (sm120_swar_f32_decompose_q15(alpha, al_m15, al_e)) {",
+                "        if ((__float_as_uint(alpha) & 0x80000000u) != 0u) b_sgn = -b_sgn;",
+                "        sm120_swar_mul_q15(sb_m15, sb_e, al_m15, al_e, sb_m15, sb_e);",
+                "    } else { sb_nz = false; sb_m15 = 0u; }",
+            ])
+        body.extend([
+            "    const int32_t e_max = (sa_nz && sb_nz) ? ((sa_e > sb_e) ? sa_e : sb_e) : (sa_nz ? sa_e : sb_e);",
+            "    const int32_t da = e_max - sa_e, db = e_max - sb_e;",
+            "    const int32_t wa = (sa_nz && da >= 0 && da < 16) ? static_cast<int32_t>((sa_m15 >> 8) >> da) : 0;",
+            "    const int32_t wb = (sb_nz && db >= 0 && db < 16) ? (b_sgn * static_cast<int32_t>((sb_m15 >> 8) >> db)) : 0;",
+            "    int32_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0; uint32_t lmax = 0u;",
+            "    if (lane < 16) {",
+            "        acc0 = static_cast<int32_t>(static_cast<int8_t>(x4 & 0xFFu)) * wa + static_cast<int32_t>(static_cast<int8_t>(y4 & 0xFFu)) * wb;",
+            "        acc1 = static_cast<int32_t>(static_cast<int8_t>((x4 >> 8) & 0xFFu)) * wa + static_cast<int32_t>(static_cast<int8_t>((y4 >> 8) & 0xFFu)) * wb;",
+            "        acc2 = static_cast<int32_t>(static_cast<int8_t>((x4 >> 16) & 0xFFu)) * wa + static_cast<int32_t>(static_cast<int8_t>((y4 >> 16) & 0xFFu)) * wb;",
+            "        acc3 = static_cast<int32_t>(static_cast<int8_t>((x4 >> 24) & 0xFFu)) * wa + static_cast<int32_t>(static_cast<int8_t>((y4 >> 24) & 0xFFu)) * wb;",
+            "        const uint32_t a0 = (acc0 < 0) ? (0u - static_cast<uint32_t>(acc0)) : static_cast<uint32_t>(acc0);",
+            "        const uint32_t a1 = (acc1 < 0) ? (0u - static_cast<uint32_t>(acc1)) : static_cast<uint32_t>(acc1);",
+            "        const uint32_t a2 = (acc2 < 0) ? (0u - static_cast<uint32_t>(acc2)) : static_cast<uint32_t>(acc2);",
+            "        const uint32_t a3 = (acc3 < 0) ? (0u - static_cast<uint32_t>(acc3)) : static_cast<uint32_t>(acc3);",
+            "        lmax = max(max(a0, a1), max(a2, a3));",
+            "    }",
+            "    const uint32_t h0 = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>((blk << 4) + lane) * 0x9E3779B9u));",
+            "    const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+        ])
+        if out_info is not None or has_tail_out:
+            body.extend([
+                "    const uint32_t bmax = sm120_swar_warp_max_u32(lmax);",
+                "    const uint32_t sh = sm120_swar_min_shift_for_i8(bmax);",
+                "    if (lane < 16) o4 = (bmax > 0u) ? sm120_swar_sr_quant_i8x4(acc0, acc1, acc2, acc3, sh, h0, h1) : 0u;",
+                "    out_s = (bmax > 0u) ? sm120_swar_u32_exp_to_f32(1u, e_max - 7 + static_cast<int32_t>(sh)) : 0.0f;",
+            ])
+        else:
+            body.extend([
+                "    uint32_t so_m; int32_t so_e; uint32_t inv_so_m = 0x8000u; int32_t inv_so_e = 0;",
+                "    if (sm120_swar_f32_decompose_q15(scale_o, so_m, so_e)) sm120_swar_recip_u64(static_cast<uint64_t>(so_m), so_e - 15, inv_so_m, inv_so_e);",
+                "    const int32_t sh_fixed = 22 - (e_max + inv_so_e);",
+                "    if (lane < 16) {",
+                "        const int32_t vs[4] = {acc0, acc1, acc2, acc3};",
+                "        const uint32_t rs[4] = {h0 & 0xFFFFu, h0 >> 16, h1 & 0xFFFFu, h1 >> 16};",
+                "        #pragma unroll",
+                "        for (int l = 0; l < 4; ++l) {",
+                "            const uint32_t mag = (vs[l] < 0) ? (0u - static_cast<uint32_t>(vs[l])) : static_cast<uint32_t>(vs[l]);",
+                "            uint32_t qm = 0u;",
+                "            if (sh_fixed <= 0) qm = (mag > 0u) ? 127u : 0u;",
+                "            else if (sh_fixed < 48) {",
+                "                const uint64_t prod = static_cast<uint64_t>(mag) * static_cast<uint64_t>(inv_so_m);",
+                "                const uint64_t dith = (sh_fixed >= 16) ? (static_cast<uint64_t>(rs[l]) << (sh_fixed - 16)) : (static_cast<uint64_t>(rs[l]) & ((1ull << sh_fixed) - 1ull));",
+                "                const uint64_t qv = (prod + dith) >> sh_fixed;",
+                "                qm = (qv > 127ull) ? 127u : static_cast<uint32_t>(qv);",
+                "            }",
+                "            const int32_t qi = (vs[l] < 0) ? -static_cast<int32_t>(qm) : static_cast<int32_t>(qm);",
+                "            o4 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi))) << (l * 8);",
+                "        }",
+                "    }",
+                "    out_s = scale_o;",
+            ])
+        if k_hi > 0:
+            body.extend([
+                "    if (A_hi != nullptr && B_hi != nullptr && O_hi != nullptr) {",
+                "        for (int64_t r = blk; r < static_cast<int64_t>(rows); r += static_cast<int64_t>(gridDim.x)) {",
+                "            for (int32_t j = lane; j < k_hi; j += 32) {",
+                "                const int64_t hi_i = r * k_hi + j;",
+                f"                O_hi[hi_i] = A_hi[hi_i] + ({'alpha * ' if use_alpha else ('-' if sub_sign < 0 else '')}B_hi[hi_i]);",
+                "            }",
+                "        }",
+                "    }",
+            ])
+    elif kind == PointwiseKind.RELU:
+        body.append("    if (lane < 16) { uint32_t r4, a4; sm120_swar_abs_relu_i8x4(x4, r4, a4); o4 = r4; }")
+    elif kind == PointwiseKind.ABS:
+        body.extend([
+            "    if (lane < 16) {",
+            "        uint32_t r4, a4; sm120_swar_abs_relu_i8x4(x4, r4, a4);",
+            "        const uint32_t hi80 = a4 & 0x80808080u;",
+            "        o4 = a4 - (hi80 >> 7);",
+            "    }",
+        ])
+    elif kind == PointwiseKind.NEG:
+        body.extend([
+            "    if (lane < 16) {",
+            "        #pragma unroll",
+            "        for (int l = 0; l < 4; ++l) {",
+            "            int32_t v = -static_cast<int32_t>(static_cast<int8_t>((x4 >> (l * 8)) & 0xFFu));",
+            "            if (v > 127) v = 127;",
+            "            o4 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v))) << (l * 8);",
+            "        }",
+            "    }",
+        ])
+    elif kind in (PointwiseKind.COPY, PointwiseKind.CAST, PointwiseKind.ELEMENTWISE, PointwiseKind.POINTWISE):
+        body.append("    if (lane < 16) o4 = x4;")
+    elif kind == PointwiseKind.SCALE:
+        body.extend([
+            "    if (lane < 16) o4 = x4;",
+            "    uint32_t al_m15; int32_t al_e;",
+            "    if (sm120_swar_f32_decompose_q15(alpha, al_m15, al_e)) {",
+            "        uint32_t om; int32_t oe; sm120_swar_mul_q15(sa_m15, sa_e, al_m15, al_e, om, oe);",
+            "        out_s = sm120_swar_u32_exp_to_f32(om, oe - 15);",
+            "    } else { o4 = 0u; out_s = 0.0f; }",
+        ])
+    elif kind == PointwiseKind.MUL:
+        body.extend([
+            "    uint32_t sb_m15; int32_t sb_e;",
+            "    const bool sb_nz = sm120_swar_f32_decompose_q15(sb, sb_m15, sb_e);",
+            "    int32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0; uint32_t lmax = 0u;",
+            "    if (lane < 16 && sa_nz && sb_nz) {",
+            "        p0 = static_cast<int32_t>(static_cast<int8_t>(x4 & 0xFFu)) * static_cast<int32_t>(static_cast<int8_t>(y4 & 0xFFu));",
+            "        p1 = static_cast<int32_t>(static_cast<int8_t>((x4 >> 8) & 0xFFu)) * static_cast<int32_t>(static_cast<int8_t>((y4 >> 8) & 0xFFu));",
+            "        p2 = static_cast<int32_t>(static_cast<int8_t>((x4 >> 16) & 0xFFu)) * static_cast<int32_t>(static_cast<int8_t>((y4 >> 16) & 0xFFu));",
+            "        p3 = static_cast<int32_t>(static_cast<int8_t>((x4 >> 24) & 0xFFu)) * static_cast<int32_t>(static_cast<int8_t>((y4 >> 24) & 0xFFu));",
+            "        lmax = max(max((p0 < 0 ? 0u - static_cast<uint32_t>(p0) : static_cast<uint32_t>(p0)), (p1 < 0 ? 0u - static_cast<uint32_t>(p1) : static_cast<uint32_t>(p1))), max((p2 < 0 ? 0u - static_cast<uint32_t>(p2) : static_cast<uint32_t>(p2)), (p3 < 0 ? 0u - static_cast<uint32_t>(p3) : static_cast<uint32_t>(p3))));",
+            "    }",
+            "    const uint32_t bmax = sm120_swar_warp_max_u32(lmax);",
+            "    const uint32_t sh = sm120_swar_min_shift_for_i8(bmax);",
+            "    const uint32_t h0 = sm120_swar_hash32(prng_seed ^ static_cast<uint32_t>((blk << 4) + lane));",
+            "    const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+            "    if (lane < 16) o4 = (bmax > 0u) ? sm120_swar_sr_quant_i8x4(p0, p1, p2, p3, sh, h0, h1) : 0u;",
+            "    uint32_t pm; int32_t pe; sm120_swar_mul_q15(sa_m15, sa_e, sb_m15, sb_e, pm, pe);",
+            "    out_s = (bmax > 0u) ? sm120_swar_u32_exp_to_f32(pm, pe - 15 + static_cast<int32_t>(sh)) : 0.0f;",
+        ])
+    else:  # MAX / MIN
+        cmp_op = ">" if kind == PointwiseKind.MAX else "<"
+        body.extend([
+            "    uint32_t sb_m15; int32_t sb_e;",
+            "    const bool sb_nz = sm120_swar_f32_decompose_q15(sb, sb_m15, sb_e);",
+            "    const int32_t e_max = (sa_nz && sb_nz) ? ((sa_e > sb_e) ? sa_e : sb_e) : (sa_nz ? sa_e : sb_e);",
+            "    const int32_t da = e_max - sa_e, db = e_max - sb_e;",
+            "    const int32_t wa = (sa_nz && da >= 0 && da < 16) ? static_cast<int32_t>((sa_m15 >> 8) >> da) : 0;",
+            "    const int32_t wb = (sb_nz && db >= 0 && db < 16) ? static_cast<int32_t>((sb_m15 >> 8) >> db) : 0;",
+            "    int32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0; uint32_t lmax = 0u;",
+            "    if (lane < 16) {",
+            "        int32_t res[4];",
+            "        #pragma unroll",
+            "        for (int l = 0; l < 4; ++l) {",
+            "            const int32_t va = static_cast<int32_t>(static_cast<int8_t>((x4 >> (l * 8)) & 0xFFu)) * wa;",
+            "            const int32_t vb = static_cast<int32_t>(static_cast<int8_t>((y4 >> (l * 8)) & 0xFFu)) * wb;",
+            f"            res[l] = (va {cmp_op} vb) ? va : vb;",
+            "            const uint32_t a = (res[l] < 0) ? (0u - static_cast<uint32_t>(res[l])) : static_cast<uint32_t>(res[l]);",
+            "            if (a > lmax) lmax = a;",
+            "        }",
+            "        r0 = res[0]; r1 = res[1]; r2 = res[2]; r3 = res[3];",
+            "    }",
+            "    const uint32_t bmax = sm120_swar_warp_max_u32(lmax);",
+            "    const uint32_t sh = sm120_swar_min_shift_for_i8(bmax);",
+            "    const uint32_t h0 = sm120_swar_hash32(prng_seed ^ static_cast<uint32_t>((blk << 4) + lane));",
+            "    const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+            "    if (lane < 16) o4 = (bmax > 0u) ? sm120_swar_sr_quant_i8x4(r0, r1, r2, r3, sh, h0, h1) : 0u;",
+            "    out_s = (bmax > 0u) ? sm120_swar_u32_exp_to_f32(1u, e_max - 7 + static_cast<int32_t>(sh)) : 0.0f;",
+        ])
+    if out_info is not None:
+        od_e, os_e = _page_slot_addr_expr_mut("O", "blk", out_info)
+        body.extend([
+            f"    if (lane < 16) {od_e}[lane] = o4;",
+            f"    if (lane == 0) {os_e} = out_s;",
+        ])
+        if out_info.has_outliers and in0_info is not None and in0_info.has_outliers:
+            o_pg = f"(O + (static_cast<size_t>(blk) / {out_info.bpp}u) * {out_info.page_bytes}u)"
+            o_sl = f"(static_cast<uint32_t>(blk) % {out_info.bpp}u)"
+            a_pg = f"(X + (static_cast<size_t>(blk) / {in0_info.bpp}u) * {in0_info.page_bytes}u)"
+            a_sl = f"(static_cast<uint32_t>(blk) % {in0_info.bpp}u)"
+            k_sp = min(out_info.sp_idx_bb, in0_info.sp_idx_bb)
+            if is_res_add and in1_info is not None and in1_info.has_outliers:
+                b_pg = f"(Y + (static_cast<size_t>(blk) / {in1_info.bpp}u) * {in1_info.page_bytes}u)"
+                b_sl = f"(static_cast<uint32_t>(blk) % {in1_info.bpp}u)"
+                body.extend([
+                    f"    if (lane < {k_sp}) {{",
+                    f"        const uint8_t ia = ({a_pg} + {in0_info.sp_idx_off}u + {a_sl} * {in0_info.sp_idx_bb}u)[lane];",
+                    f"        const uint16_t va = reinterpret_cast<const uint16_t*>({a_pg} + {in0_info.sp_val_off}u + {a_sl} * {in0_info.sp_val_bb}u)[lane];",
+                    f"        const uint8_t ib = ({b_pg} + {in1_info.sp_idx_off}u + {b_sl} * {in1_info.sp_idx_bb}u)[lane];",
+                    f"        const uint16_t vb = reinterpret_cast<const uint16_t*>({b_pg} + {in1_info.sp_val_off}u + {b_sl} * {in1_info.sp_val_bb}u)[lane];",
+                    f"        ({o_pg} + {out_info.sp_idx_off}u + {o_sl} * {out_info.sp_idx_bb}u)[lane] = ia;",
+                    f"        reinterpret_cast<uint16_t*>({o_pg} + {out_info.sp_val_off}u + {o_sl} * {out_info.sp_val_bb}u)[lane] = (ia == ib) ? sm120_swar_add_bf16_bits(va, vb) : va;",
+                    "    }",
+                ])
+            else:
+                body.extend([
+                    f"    if (lane < {k_sp}) {{",
+                    f"        ({o_pg} + {out_info.sp_idx_off}u + {o_sl} * {out_info.sp_idx_bb}u)[lane] = ({a_pg} + {in0_info.sp_idx_off}u + {a_sl} * {in0_info.sp_idx_bb}u)[lane];",
+                    f"        reinterpret_cast<uint16_t*>({o_pg} + {out_info.sp_val_off}u + {o_sl} * {out_info.sp_val_bb}u)[lane] = reinterpret_cast<const uint16_t*>({a_pg} + {in0_info.sp_val_off}u + {a_sl} * {in0_info.sp_val_bb}u)[lane];",
+                    "    }",
+                ])
+    else:
+        body.append("    (void)out_s;")
+        body.append("    if (lane < 16 && rem4 > 0) sm120_swar_store_u32(O + elem4, o4, rem4);")
+        if has_tail_out:
+            body.append("    if (lane == 0) o_tail_sc[blk] = out_s;")
+    role = StageRole.POINTWISE if isinstance(prog.op, PointwiseOp) else StageRole.REPR_CONVERT
+    return _emit_kernel(
+        kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind,
+        monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops, default_block=(_SM120_WARP_SIZE, 1, 1),
+        smem_bytes=0, features=["swar_i8", feat_tag, "zero_i2f", *(["codec_page"] if (in0_info or out_info) else [])],
+        stage_role=role, output_param_names=("O", *(["O_hi"] if (is_res_add and k_hi > 0) else [])),
+        extra_helpers=(_SM120_SWAR_I8_HELPERS,), transfer_mode=transfer_mode,
+        launch_grid=(max(1, n_blks), 1, 1), ptr_bindings=tuple(pbinds),
+    )
+
+
+def _emit_swar_i8_page_contract_kernel(
+    prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *,
+    plan: ParetoTilePlan | None = None,
+) -> Sm120JitKernelSource:
+    """Emit SM120 Tier-2 4x_i8 SWAR dp4a ContractOp kernel directly on INT8 CodecPages (zero I2F)."""
+    spec = prog.page_map
+    assert spec is not None
+    in0_p = spec.inputs[0][2] if len(spec.inputs) >= 1 else None
+    in1_p = spec.inputs[1][2] if len(spec.inputs) >= 2 else None
+    out_p = spec.output
+    a_info = _inspect_int8_page(in0_p) if in0_p is not None else None
+    b_info = _inspect_int8_page(in1_p) if in1_p is not None else None
+    o_info = _inspect_int8_page(out_p) if out_p is not None else None
+    a_ty = "uint8_t" if a_info is not None else "int8_t"
+    b_ty = "uint8_t" if b_info is not None else "int8_t"
+    o_ty = "uint8_t" if o_info is not None else "int8_t"
+    params = [
+        (f"const {a_ty}* __restrict__ A", "A", "ptr"),
+        (f"const {b_ty}* __restrict__ B", "B", "ptr"),
+        (f"{o_ty}* __restrict__ O", "O", "ptr"),
+        ("int32_t M", "M", "i32"),
+        ("int32_t N", "N", "i32"),
+        ("int32_t K", "K", "i32"),
+        ("int32_t dyadic_m", "dyadic_m", "i32"),
+        ("int32_t dyadic_shift", "dyadic_shift", "i32"),
+        ("uint32_t prng_seed", "prng_seed", "u32"),
+        ("float scale_a", "scale_a", "f32"),
+        ("float scale_b", "scale_b", "f32"),
+    ]
+    a_load = (
+        f"const uint32_t a4 = {_page_slot_addr_expr('A', 'a_blk', a_info)[0]}[k4]; const float sa = {_page_slot_addr_expr('A', 'a_blk', a_info)[1]};"
+        if a_info is not None else
+        "const uint32_t a4 = sm120_swar_load_u32(A + static_cast<int64_t>(row) * K + (kb << 6) + (k4 << 2), K - ((kb << 6) + (k4 << 2))); const float sa = scale_a;"
+    )
+    b_load = (
+        f"const uint32_t b4 = {_page_slot_addr_expr('B', 'b_blk', b_info)[0]}[k4]; const float sb = {_page_slot_addr_expr('B', 'b_blk', b_info)[1]};"
+        if b_info is not None else
+        "const uint32_t b4 = sm120_swar_load_u32(B + static_cast<int64_t>(col) * K + (kb << 6) + (k4 << 2), K - ((kb << 6) + (k4 << 2))); const float sb = scale_b;"
+    )
+    body = [
+        "    const int32_t row = static_cast<int32_t>(blockIdx.y);",
+        "    const int32_t n_blk = static_cast<int32_t>(blockIdx.x);",
+        "    const int32_t lane = static_cast<int32_t>(threadIdx.x);",
+        "    const int32_t n_blks_k = (K + 63) >> 6, n_blks_n = (N + 63) >> 6;",
+        "    if (row >= M || n_blk >= n_blks_n) return;",
+        "    int32_t acc_pair[2] = {0, 0};",
+        "    int32_t acc_e[2] = {-126, -126};",
+        "    for (int32_t kb = 0; kb < n_blks_k; ++kb) {",
+        "        const int64_t a_blk = static_cast<int64_t>(row) * n_blks_k + kb;",
+        "        const int32_t col0 = (n_blk << 6) + (lane << 1);",
+        "        #pragma unroll",
+        "        for (int p = 0; p < 2; ++p) {",
+        "            const int32_t col = col0 + p;",
+        "            if (col < N) {",
+        "                const int64_t b_blk = static_cast<int64_t>(col) * n_blks_k + kb;",
+        "                int32_t dot = 0;",
+        "                uint32_t sam = 0x8000u, sbm = 0x8000u; int32_t sae = 0, sbe = 0;",
+        "                #pragma unroll",
+        "                for (int32_t k4 = 0; k4 < 16; ++k4) {",
+        "                    if ((kb << 6) + (k4 << 2) < K) {",
+        f"                        {a_load}",
+        f"                        {b_load}",
+        "                        dot = sm120_swar_dp4a_s8(a4, b4, dot);",
+        "                        if (k4 == 0) { sm120_swar_f32_decompose_q15(sa, sam, sae); sm120_swar_f32_decompose_q15(sb, sbm, sbe); }",
+        "                    }",
+        "                }",
+        "                uint32_t pm; int32_t pe; sm120_swar_mul_q15(sam, sae, sbm, sbe, pm, pe);",
+        "                const int32_t term = static_cast<int32_t>((static_cast<int64_t>(dot) * static_cast<int64_t>(pm >> 7)) >> 8);",
+        "                if (acc_pair[p] == 0) { acc_pair[p] = term; acc_e[p] = pe; }",
+        "                else if (term != 0) {",
+        "                    if (pe > acc_e[p]) {",
+        "                        const int32_t sh_d = pe - acc_e[p];",
+        "                        acc_pair[p] = ((sh_d < 31) ? (acc_pair[p] >> sh_d) : 0) + term;",
+        "                        acc_e[p] = pe;",
+        "                    } else {",
+        "                        const int32_t sh_d = acc_e[p] - pe;",
+        "                        acc_pair[p] += (sh_d < 31) ? (term >> sh_d) : 0;",
+        "                    }",
+        "                }",
+        "            }",
+        "        }",
+        "    }",
+        "    const int32_t blk_emax = sm120_swar_warp_max_i32(max(acc_e[0], acc_e[1]));",
+        "    #pragma unroll",
+        "    for (int p = 0; p < 2; ++p) {",
+        "        const int32_t sh_a = blk_emax - acc_e[p];",
+        "        acc_pair[p] = (sh_a >= 0 && sh_a < 31) ? (acc_pair[p] >> sh_a) : 0;",
+        "    }",
+        "    const int32_t row_emax = blk_emax;",
+        "    const int64_t o_blk = static_cast<int64_t>(row) * n_blks_n + n_blk;",
+        "    uint32_t lmax = max((acc_pair[0] < 0 ? 0u - static_cast<uint32_t>(acc_pair[0]) : static_cast<uint32_t>(acc_pair[0])), (acc_pair[1] < 0 ? 0u - static_cast<uint32_t>(acc_pair[1]) : static_cast<uint32_t>(acc_pair[1])));",
+        "    const uint32_t bmax = sm120_swar_warp_max_u32(lmax);",
+        "    const uint32_t sh = (dyadic_m > 0) ? static_cast<uint32_t>(max(0, dyadic_shift)) : sm120_swar_min_shift_for_i8(bmax);",
+        "    const uint32_t h0 = sm120_swar_hash32(prng_seed ^ static_cast<uint32_t>((o_blk << 5) + lane));",
+        "    int8_t q_out[2] = {0, 0};",
+        "    #pragma unroll",
+        "    for (int p = 0; p < 2; ++p) {",
+        "        int64_t v = (dyadic_m > 0) ? (static_cast<int64_t>(acc_pair[p]) * static_cast<int64_t>(dyadic_m)) : static_cast<int64_t>(acc_pair[p]);",
+        "        const uint64_t mag = (v < 0) ? (0ull - static_cast<uint64_t>(v)) : static_cast<uint64_t>(v);",
+        "        const uint32_t r = (p == 0) ? (h0 & 0xFFFFu) : (h0 >> 16);",
+        "        const uint64_t mask = (sh == 0u) ? 0ull : ((sh >= 16u) ? 0xFFFFull : ((1ull << sh) - 1ull));",
+        "        uint64_t qm = (sh == 0u) ? mag : ((mag + (static_cast<uint64_t>(r) & mask)) >> sh);",
+        "        if (qm > 127ull) qm = 127ull;",
+        "        q_out[p] = static_cast<int8_t>((v < 0) ? -static_cast<int32_t>(qm) : static_cast<int32_t>(qm));",
+        "    }",
+    ]
+    if o_info is not None:
+        od_e, os_e = _page_slot_addr_expr_mut("O", "o_blk", o_info)
+        body.extend([
+            f"    reinterpret_cast<int8_t*>({od_e})[lane * 2 + 0] = q_out[0];",
+            f"    reinterpret_cast<int8_t*>({od_e})[lane * 2 + 1] = q_out[1];",
+            f"    if (lane == 0) {os_e} = (bmax > 0u) ? sm120_swar_u32_exp_to_f32(1u, row_emax + static_cast<int32_t>(sh)) : 0.0f;",
+        ])
+    else:
+        body.extend([
+            "    const int32_t col0 = (n_blk << 6) + (lane << 1);",
+            "    if (col0 < N) O[static_cast<int64_t>(row) * N + col0] = q_out[0];",
+            "    if (col0 + 1 < N) O[static_cast<int64_t>(row) * N + col0 + 1] = q_out[1];",
+        ])
+    m_dim, n_dim = max(1, int(prog.batch) * int(prog.m)), max(1, int(prog.n))
+    return _emit_kernel(
+        kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind,
+        monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops, default_block=(_SM120_WARP_SIZE, 1, 1),
+        smem_bytes=0, features=["swar_i8", "codec_page", "dp4a_page_contract", "zero_i2f"],
+        stage_role=StageRole.TC_GEMM, output_param_names=("O",), extra_helpers=(_SM120_SWAR_I8_HELPERS,),
+        transfer_mode=transfer_mode, launch_grid=((n_dim + 63) // 64, m_dim, 1),
+        ptr_bindings=(("A", "in_edge", "0"), ("B", "in_edge", "1"), ("O", "out_edge", "0")),
+    )
+
+
+def _emit_swar_i8_page_stream2c_kernel(
+    prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *,
+    plan: ParetoTilePlan | None = None,
+) -> Sm120JitKernelSource:
+    """Emit SM120 Tier-2 4x_i8 SWAR Stream2COp kernel (dp4a QK^T + Q5.2->E5M2 Softmax + dp4a PV) on INT8 CodecPages."""
+    spec = prog.page_map
+    assert spec is not None
+    q_p = spec.inputs[0][2] if len(spec.inputs) >= 1 else None
+    k_p = spec.inputs[1][2] if len(spec.inputs) >= 2 else None
+    v_p = spec.inputs[2][2] if len(spec.inputs) >= 3 else None
+    o_p = spec.output
+    q_info = _inspect_int8_page(q_p) if q_p is not None else None
+    k_info = _inspect_int8_page(k_p) if k_p is not None else None
+    v_info = _inspect_int8_page(v_p) if v_p is not None else None
+    o_info = _inspect_int8_page(o_p) if o_p is not None else None
+    q_ty = "uint8_t" if q_info is not None else "int8_t"
+    k_ty = "uint8_t" if k_info is not None else "int8_t"
+    v_ty = "uint8_t" if v_info is not None else "int8_t"
+    o_ty = "uint8_t" if o_info is not None else "int8_t"
+    params = [
+        (f"const {q_ty}* __restrict__ Q", "Q", "ptr"),
+        (f"const {k_ty}* __restrict__ K", "K", "ptr"),
+        (f"const {v_ty}* __restrict__ V", "V", "ptr"),
+        (f"{o_ty}* __restrict__ O", "O", "ptr"),
+        ("int32_t B", "B", "i32"),
+        ("int32_t M", "M", "i32"),
+        ("int32_t KV", "KV", "i32"),
+        ("int32_t Dk", "Dk", "i32"),
+        ("int32_t Dv", "Dv", "i32"),
+        ("float scale", "scale", "f32"),
+        ("float scale_a", "scale_a", "f32"),
+        ("uint32_t prng_seed", "prng_seed", "u32"),
+    ]
+    q_load = (
+        f"const uint32_t q4 = {_page_slot_addr_expr('Q', 'q_blk', q_info)[0]}[d4]; const float sq = {_page_slot_addr_expr('Q', 'q_blk', q_info)[1]};"
+        if q_info is not None else
+        "const uint32_t q4 = sm120_swar_load_u32(Q + (static_cast<int64_t>(b) * M + q_row) * Dk + (db << 6) + (d4 << 2), Dk - ((db << 6) + (d4 << 2))); const float sq = scale_a;"
+    )
+    k_load = (
+        f"const uint32_t k4 = {_page_slot_addr_expr('K', 'k_blk', k_info)[0]}[d4]; const float sk = {_page_slot_addr_expr('K', 'k_blk', k_info)[1]};"
+        if k_info is not None else
+        "const uint32_t k4 = sm120_swar_load_u32(K + (static_cast<int64_t>(b) * KV + kv_row) * Dk + (db << 6) + (d4 << 2), Dk - ((db << 6) + (d4 << 2))); const float sk = scale_a;"
+    )
+    v_load = (
+        f"const int8_t v_el = reinterpret_cast<const int8_t*>({_page_slot_addr_expr('V', 'v_blk', v_info)[0]})[d_in]; const float sv = {_page_slot_addr_expr('V', 'v_blk', v_info)[1]};"
+        if v_info is not None else
+        "const int8_t v_el = V[(static_cast<int64_t>(b) * KV + kv_row) * Dv + d_col]; const float sv = scale_a;"
+    )
+    body = [
+        "    const int32_t q_row = static_cast<int32_t>(blockIdx.x), b = static_cast<int32_t>(blockIdx.y), lane = static_cast<int32_t>(threadIdx.x);",
+        "    if (b >= B || q_row >= M) return;",
+        "    const int32_t dk_blks = (Dk + 63) >> 6, dv_blks = (Dv + 63) >> 6;",
+        "    uint32_t sc_m15; int32_t sc_e;",
+        "    if (!sm120_swar_f32_decompose_q15(scale, sc_m15, sc_e)) { sc_m15 = 0x8000u; sc_e = 0; }",
+        "    uint32_t l2e_m15; int32_t l2e_e;",
+        "    sm120_swar_mul_q15(sc_m15, sc_e, 47274u, 0, l2e_m15, l2e_e);",
+        "    int32_t max_score = -2147483647;",
+        "    for (int32_t kv_row = 0; kv_row < KV; ++kv_row) {",
+        "        int32_t dot = 0;",
+        "        for (int32_t db = 0; db < dk_blks; ++db) {",
+        "            const int64_t q_blk = (static_cast<int64_t>(b) * M + q_row) * dk_blks + db;",
+        "            const int64_t k_blk = (static_cast<int64_t>(b) * KV + kv_row) * dk_blks + db;",
+        "            if (lane < 16 && (db << 6) + (lane << 2) < Dk) {",
+        "                const int32_t d4 = lane;",
+        f"                {q_load}",
+        f"                {k_load}",
+        "                (void)sq; (void)sk;",
+        "                dot = sm120_swar_dp4a_s8(q4, k4, dot);",
+        "            }",
+        "        }",
+        "        dot = sm120_swar_warp_sum_i32(dot);",
+        "        if (dot > max_score) max_score = dot;",
+        "    }",
+        "    for (int32_t vb = 0; vb < dv_blks; ++vb) {",
+        "        int64_t acc_pair[2] = {0LL, 0LL};",
+        "        uint64_t w_sum = 0ull;",
+        "        float last_sv = scale_a;",
+        "        for (int32_t kv_row = 0; kv_row < KV; ++kv_row) {",
+        "            int32_t dot = 0;",
+        "            float sq0 = scale_a, sk0 = scale_a;",
+        "            for (int32_t db = 0; db < dk_blks; ++db) {",
+        "                const int64_t q_blk = (static_cast<int64_t>(b) * M + q_row) * dk_blks + db;",
+        "                const int64_t k_blk = (static_cast<int64_t>(b) * KV + kv_row) * dk_blks + db;",
+        "                if (lane < 16 && (db << 6) + (lane << 2) < Dk) {",
+        "                    const int32_t d4 = lane;",
+        f"                    {q_load}",
+        f"                    {k_load}",
+        "                    if (db == 0 && lane == 0) { sq0 = sq; sk0 = sk; }",
+        "                    dot = sm120_swar_dp4a_s8(q4, k4, dot);",
+        "                }",
+        "            }",
+        "            dot = sm120_swar_warp_sum_i32(dot);",
+        "            sq0 = __shfl_sync(0xFFFFFFFFu, sq0, 0); sk0 = __shfl_sync(0xFFFFFFFFu, sk0, 0);",
+        "            uint32_t sqm, skm, qkm; int32_t sqe, ske, qke;",
+        "            sm120_swar_f32_decompose_q15(sq0, sqm, sqe); sm120_swar_f32_decompose_q15(sk0, skm, ske);",
+        "            sm120_swar_mul_q15(sqm, sqe, skm, ske, qkm, qke);",
+        "            uint32_t tot_m; int32_t tot_e; sm120_swar_mul_q15(qkm, qke, l2e_m15, l2e_e, tot_m, tot_e);",
+        "            const int32_t q52_sh = 13 - tot_e;",
+        "            const uint32_t diff = static_cast<uint32_t>(max_score - dot);",
+        "            uint32_t u52 = 60u;",
+        "            if (q52_sh <= 0) u52 = (diff == 0u) ? 0u : 60u;",
+        "            else if (q52_sh < 40) { const uint64_t t = (static_cast<uint64_t>(diff) * static_cast<uint64_t>(tot_m) + (1ull << (q52_sh - 1))) >> q52_sh; u52 = (t > 60ull) ? 60u : static_cast<uint32_t>(t); }",
+        "            else u52 = 0u;",
+        "            const uint32_t e5m2 = sm120_swar_e5m2_from_q52_4x(u52) & 0xFFu;",
+        "            const uint32_t w_q16 = sm120_swar_e5m2_to_q16(e5m2);",
+        "            w_sum += static_cast<uint64_t>(w_q16);",
+        "            const int64_t v_blk = (static_cast<int64_t>(b) * KV + kv_row) * dv_blks + vb;",
+        "            #pragma unroll",
+        "            for (int p = 0; p < 2; ++p) {",
+        "                const int32_t d_in = (lane << 1) + p;",
+        "                const int32_t d_col = (vb << 6) + d_in;",
+        "                if (d_col < Dv) {",
+        f"                    {v_load}",
+        "                    last_sv = sv;",
+        "                    acc_pair[p] += static_cast<int64_t>(w_q16) * static_cast<int64_t>(v_el);",
+        "                }",
+        "            }",
+        "        }",
+        "        uint32_t inv_m15; int32_t inv_e;",
+        "        sm120_swar_recip_u64(w_sum > 0ull ? w_sum : 1ull, 0, inv_m15, inv_e);",
+        "        const int32_t nsh = 15 - inv_e;",
+        "        int8_t q_out[2] = {0, 0};",
+        "        #pragma unroll",
+        "        for (int p = 0; p < 2; ++p) {",
+        "            const uint64_t mag = (acc_pair[p] < 0LL) ? (0ull - static_cast<uint64_t>(acc_pair[p])) : static_cast<uint64_t>(acc_pair[p]);",
+        "            uint64_t qm = 0ull;",
+        "            if (nsh <= 0) qm = (mag > 0ull) ? 127ull : 0ull;",
+        "            else if (nsh < 56) qm = (mag * static_cast<uint64_t>(inv_m15) + (1ull << (nsh - 1))) >> nsh;",
+        "            if (qm > 127ull) qm = 127ull;",
+        "            q_out[p] = static_cast<int8_t>((acc_pair[p] < 0LL) ? -static_cast<int32_t>(qm) : static_cast<int32_t>(qm));",
+        "        }",
+        "        const int64_t o_blk = (static_cast<int64_t>(b) * M + q_row) * dv_blks + vb;",
+    ]
+    if o_info is not None:
+        od_e, os_e = _page_slot_addr_expr_mut("O", "o_blk", o_info)
+        body.extend([
+            f"        reinterpret_cast<int8_t*>({od_e})[lane * 2 + 0] = q_out[0];",
+            f"        reinterpret_cast<int8_t*>({od_e})[lane * 2 + 1] = q_out[1];",
+            f"        if (lane == 0) {os_e} = last_sv;",
+        ])
+    else:
+        body.extend([
+            "        (void)last_sv;",
+            "        const int32_t d0 = (vb << 6) + (lane << 1);",
+            "        if (d0 < Dv) O[(static_cast<int64_t>(b) * M + q_row) * Dv + d0] = q_out[0];",
+            "        if (d0 + 1 < Dv) O[(static_cast<int64_t>(b) * M + q_row) * Dv + d0 + 1] = q_out[1];",
+        ])
+    body.append("    }")
+    b_dim, m_dim = max(1, int(prog.batch)), max(1, int(prog.m))
+    return _emit_kernel(
+        kernel_name=kernel_name, params=params, body_stmts=body, program_kind=prog.kind,
+        monoid_kind=prog.monoid.combine_kind, epilogue_ops=ep_ops, default_block=(_SM120_WARP_SIZE, 1, 1),
+        smem_bytes=0, features=["swar_i8", "codec_page", "dp4a_page_stream2c", "q52_e5m2_softmax", "zero_i2f"],
+        stage_role=StageRole.TC_FA, output_param_names=("O",), extra_helpers=(_SM120_SWAR_I8_HELPERS,),
+        transfer_mode=transfer_mode, launch_grid=(m_dim, b_dim, 1),
+        ptr_bindings=(("Q", "in_edge", "0"), ("K", "in_edge", "1"), ("V", "in_edge", "2"), ("O", "out_edge", "0")),
+    )
+
+
+def emit_sm120_i8_transfer_fold_cuda(
+    *,
+    monoid_kind: MonoidKind = MonoidKind.SUM,
+    page: Any = None,
+    has_sideband_scale: bool = False,
+    is_blk64_scale: bool = False,
+    has_tail_scale: bool = False,
+    kernel_name: str | None = None,
+) -> Sm120JitKernelSource:
+    """Emit SM120 Tier-2 4x_i8 SWAR quantized INT8 + scale peer-fold kernel for TransferOp collectives (zero I2F/BF16)."""
+    if monoid_kind not in (MonoidKind.SUM, MonoidKind.C0_ADD, MonoidKind.C0_MAX, MonoidKind.C0_MIN, MonoidKind.OVERWRITE):
+        raise NotImplementedError(f"TODO: SM120 Tier-2 4x_i8 SWAR TransferOp fold for monoid={monoid_kind!r}")
+    p_info = _inspect_int8_page(page) if page is not None else None
+    mode_tag = "page" if p_info is not None else ("sb_blk64" if (has_sideband_scale and is_blk64_scale) else ("sb_row" if has_sideband_scale else ("tail" if has_tail_scale else "flat")))
+    kname = _sanitize_ident(kernel_name or f"sm120_swar_i8_tx_fold_{monoid_kind.value}_{mode_tag}")
+    al = TAIL_SCALE_ALIGN_BYTES
+    is_sum = monoid_kind in (MonoidKind.SUM, MonoidKind.C0_ADD)
+    is_overwrite = monoid_kind == MonoidKind.OVERWRITE
+    cmp_op = ">" if monoid_kind == MonoidKind.C0_MAX else "<"
+    if p_info is not None:
+        params = [
+            ("const uint8_t* __restrict__ A", "A", "ptr"),
+            ("const uint8_t* __restrict__ B", "B", "ptr"),
+            ("uint8_t* __restrict__ O", "O", "ptr"),
+            ("int32_t num_blocks", "num_blocks", "i32"),
+            ("uint32_t prng_seed", "prng_seed", "u32"),
+        ]
+        ad_e, as_e = _page_slot_addr_expr("A", "blk", p_info)
+        bd_e, bs_e = _page_slot_addr_expr("B", "blk", p_info)
+        od_e, os_e = _page_slot_addr_expr_mut("O", "blk", p_info)
+        body = [
+            "    const int64_t blk = static_cast<int64_t>(blockIdx.x);",
+            "    const int32_t lane = static_cast<int32_t>(threadIdx.x);",
+            "    if (blk >= static_cast<int64_t>(num_blocks)) return;",
+            f"    const float sa = {as_e}, sb = {bs_e};",
+            f"    const uint32_t a4 = (lane < 16) ? {ad_e}[lane] : 0u;",
+            f"    const uint32_t b4 = (lane < 16) ? {bd_e}[lane] : 0u;",
+        ]
+        if is_overwrite:
+            body.extend([
+                f"    if (lane < 16) {od_e}[lane] = b4;",
+                f"    if (lane == 0) {os_e} = sb;",
+            ])
+        else:
+            body.extend([
+                "    uint32_t sa_m15, sb_m15; int32_t sa_e, sb_e;",
+                "    const bool sa_nz = sm120_swar_f32_decompose_q15(sa, sa_m15, sa_e);",
+                "    const bool sb_nz = sm120_swar_f32_decompose_q15(sb, sb_m15, sb_e);",
+                "    const int32_t e_max = (sa_nz && sb_nz) ? ((sa_e > sb_e) ? sa_e : sb_e) : (sa_nz ? sa_e : sb_e);",
+                "    const int32_t da = e_max - sa_e, db = e_max - sb_e;",
+                "    const int32_t wa = (sa_nz && da >= 0 && da < 16) ? static_cast<int32_t>((sa_m15 >> 8) >> da) : 0;",
+                "    const int32_t wb = (sb_nz && db >= 0 && db < 16) ? static_cast<int32_t>((sb_m15 >> 8) >> db) : 0;",
+                "    int32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0; uint32_t lmax = 0u;",
+                "    if (lane < 16) {",
+                "        int32_t res[4];",
+                "        #pragma unroll",
+                "        for (int l = 0; l < 4; ++l) {",
+                "            const int32_t va = static_cast<int32_t>(static_cast<int8_t>((a4 >> (l * 8)) & 0xFFu)) * wa;",
+                "            const int32_t vb = static_cast<int32_t>(static_cast<int8_t>((b4 >> (l * 8)) & 0xFFu)) * wb;",
+                f"            res[l] = {'va + vb' if is_sum else f'(va {cmp_op} vb) ? va : vb'};",
+                "            const uint32_t am = (res[l] < 0) ? (0u - static_cast<uint32_t>(res[l])) : static_cast<uint32_t>(res[l]);",
+                "            if (am > lmax) lmax = am;",
+                "        }",
+                "        r0 = res[0]; r1 = res[1]; r2 = res[2]; r3 = res[3];",
+                "    }",
+                "    const uint32_t bmax = sm120_swar_warp_max_u32(lmax);",
+                "    const uint32_t sh = sm120_swar_min_shift_for_i8(bmax);",
+                "    const uint32_t h0 = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>((blk << 4) + lane) * 0x9E3779B9u));",
+                "    const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+                f"    if (lane < 16) {od_e}[lane] = (bmax > 0u) ? sm120_swar_sr_quant_i8x4(r0, r1, r2, r3, sh, h0, h1) : 0u;",
+                f"    if (lane == 0) {os_e} = (bmax > 0u) ? sm120_swar_u32_exp_to_f32(1u, e_max - 7 + static_cast<int32_t>(sh)) : 0.0f;",
+            ])
+        if p_info.has_outliers:
+            o_pg = f"(O + (static_cast<size_t>(blk) / {p_info.bpp}u) * {p_info.page_bytes}u)"
+            o_sl = f"(static_cast<uint32_t>(blk) % {p_info.bpp}u)"
+            a_pg = f"(A + (static_cast<size_t>(blk) / {p_info.bpp}u) * {p_info.page_bytes}u)"
+            b_pg = f"(B + (static_cast<size_t>(blk) / {p_info.bpp}u) * {p_info.page_bytes}u)"
+            body.extend([
+                f"    if (lane < {p_info.sp_idx_bb}) {{",
+                f"        const uint8_t ia = ({a_pg} + {p_info.sp_idx_off}u + {o_sl} * {p_info.sp_idx_bb}u)[lane];",
+                f"        const uint16_t va = reinterpret_cast<const uint16_t*>({a_pg} + {p_info.sp_val_off}u + {o_sl} * {p_info.sp_val_bb}u)[lane];",
+                f"        const uint8_t ib = ({b_pg} + {p_info.sp_idx_off}u + {o_sl} * {p_info.sp_idx_bb}u)[lane];",
+                f"        const uint16_t vb = reinterpret_cast<const uint16_t*>({b_pg} + {p_info.sp_val_off}u + {o_sl} * {p_info.sp_val_bb}u)[lane];",
+                f"        ({o_pg} + {p_info.sp_idx_off}u + {o_sl} * {p_info.sp_idx_bb}u)[lane] = {'ib' if is_overwrite else 'ia'};",
+                f"        reinterpret_cast<uint16_t*>({o_pg} + {p_info.sp_val_off}u + {o_sl} * {p_info.sp_val_bb}u)[lane] = {'vb' if is_overwrite else '(ia == ib ? sm120_swar_add_bf16_bits(va, vb) : va)'};",
+                "    }",
+            ])
+        return _emit_kernel(
+            kernel_name=kname, params=params, body_stmts=body, program_kind="i8_transfer_fold",
+            monoid_kind=monoid_kind, epilogue_ops=(), default_block=(_SM120_WARP_SIZE, 1, 1), smem_bytes=0,
+            features=("swar_i8", "codec_page", "i8_transfer_fold", "zero_i2f"), stage_role=StageRole.MONOID_FOLD,
+            output_param_names=("O",), extra_helpers=(_SM120_SWAR_I8_HELPERS,),
+            ptr_bindings=(("A", "in_edge", "0"), ("B", "in_edge", "1"), ("O", "out_edge", "0")),
+        )
+    # Flat INT8 + separate sideband scale (per-row or blk64) OR flat INT8 + tail-scale
+    if has_sideband_scale:
+        params = [
+            ("const int8_t* __restrict__ A", "A", "ptr"),
+            ("const float* __restrict__ SA", "SA", "ptr"),
+            ("const int8_t* __restrict__ B", "B", "ptr"),
+            ("const float* __restrict__ SB", "SB", "ptr"),
+            ("int8_t* __restrict__ O", "O", "ptr"),
+            ("float* __restrict__ SO", "SO", "ptr"),
+            ("int32_t rows", "rows", "i32"),
+            ("int32_t cols", "cols", "i32"),
+            ("uint32_t prng_seed", "prng_seed", "u32"),
+        ]
+        out_pnames = ("O", "SO")
+    else:
+        params = [
+            ("const int8_t* __restrict__ A", "A", "ptr"),
+            ("const int8_t* __restrict__ B", "B", "ptr"),
+            ("int8_t* __restrict__ O", "O", "ptr"),
+            ("int32_t rows", "rows", "i32"),
+            ("int32_t cols", "cols", "i32"),
+            ("uint32_t prng_seed", "prng_seed", "u32"),
+        ]
+        out_pnames = ("O",)
+    if has_sideband_scale and not is_blk64_scale:
+        # Per-row scale: 1 CTA/warp per row reduces full row with one shared row scale
+        body = [
+            "    const int32_t row = static_cast<int32_t>(blockIdx.x), lane = static_cast<int32_t>(threadIdx.x);",
+            "    if (row >= rows || cols <= 0) return;",
+            "    const int64_t row_off = static_cast<int64_t>(row) * cols;",
+            "    const float sa = SA[row], sb = SB[row];",
+            "    uint32_t sa_m15, sb_m15; int32_t sa_e, sb_e;",
+            "    const bool sa_nz = sm120_swar_f32_decompose_q15(sa, sa_m15, sa_e);",
+            "    const bool sb_nz = sm120_swar_f32_decompose_q15(sb, sb_m15, sb_e);",
+            "    const int32_t e_max = (sa_nz && sb_nz) ? ((sa_e > sb_e) ? sa_e : sb_e) : (sa_nz ? sa_e : sb_e);",
+            "    const int32_t da = e_max - sa_e, db = e_max - sb_e;",
+            "    const int32_t wa = (sa_nz && da >= 0 && da < 16) ? static_cast<int32_t>((sa_m15 >> 8) >> da) : 0;",
+            "    const int32_t wb = (sb_nz && db >= 0 && db < 16) ? static_cast<int32_t>((sb_m15 >> 8) >> db) : 0;",
+            "    uint32_t lmax = 0u;",
+            "    for (int32_t c4 = lane << 2; c4 < cols; c4 += 128) {",
+            "        const uint32_t a4 = sm120_swar_load_u32(A + row_off + c4, cols - c4);",
+            "        const uint32_t b4 = sm120_swar_load_u32(B + row_off + c4, cols - c4);",
+            "        #pragma unroll",
+            "        for (int l = 0; l < 4; ++l) {",
+            "            if (c4 + l < cols) {",
+            "                const int32_t va = static_cast<int32_t>(static_cast<int8_t>((a4 >> (l * 8)) & 0xFFu)) * wa;",
+            "                const int32_t vb = static_cast<int32_t>(static_cast<int8_t>((b4 >> (l * 8)) & 0xFFu)) * wb;",
+            f"                const int32_t rv = {'va + vb' if is_sum else f'(va {cmp_op} vb) ? va : vb'};",
+            "                const uint32_t am = (rv < 0) ? (0u - static_cast<uint32_t>(rv)) : static_cast<uint32_t>(rv);",
+            "                if (am > lmax) lmax = am;",
+            "            }",
+            "        }",
+            "    }",
+            "    const uint32_t rmax = sm120_swar_warp_max_u32(lmax);",
+            "    const uint32_t sh = sm120_swar_min_shift_for_i8(rmax);",
+            "    for (int32_t c4 = lane << 2; c4 < cols; c4 += 128) {",
+            "        const uint32_t a4 = sm120_swar_load_u32(A + row_off + c4, cols - c4);",
+            "        const uint32_t b4 = sm120_swar_load_u32(B + row_off + c4, cols - c4);",
+            "        int32_t r[4] = {0, 0, 0, 0};",
+            "        #pragma unroll",
+            "        for (int l = 0; l < 4; ++l) {",
+            "            const int32_t va = static_cast<int32_t>(static_cast<int8_t>((a4 >> (l * 8)) & 0xFFu)) * wa;",
+            "            const int32_t vb = static_cast<int32_t>(static_cast<int8_t>((b4 >> (l * 8)) & 0xFFu)) * wb;",
+            f"            r[l] = {'va + vb' if is_sum else f'(va {cmp_op} vb) ? va : vb'};",
+            "        }",
+            "        const uint32_t h0 = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(row_off + c4) * 0x9E3779B9u));",
+            "        const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+            "        const uint32_t o4 = (rmax > 0u) ? sm120_swar_sr_quant_i8x4(r[0], r[1], r[2], r[3], sh, h0, h1) : 0u;",
+            "        sm120_swar_store_u32(O + row_off + c4, o4, cols - c4);",
+            "    }",
+            "    if (lane == 0) SO[row] = (rmax > 0u) ? sm120_swar_u32_exp_to_f32(1u, e_max - 7 + static_cast<int32_t>(sh)) : 0.0f;",
+        ]
+    else:
+        body = [
+            "    const int64_t blk = static_cast<int64_t>(blockIdx.x);",
+            "    const int32_t lane = static_cast<int32_t>(threadIdx.x);",
+            "    const int64_t total_elems = static_cast<int64_t>(rows) * cols;",
+            "    const int64_t blk_base = blk << 6;",
+            "    if (blk_base >= total_elems) return;",
+            "    const int64_t elem4 = blk_base + (static_cast<int64_t>(lane) << 2);",
+            "    const int32_t rem4 = (elem4 < total_elems) ? static_cast<int32_t>(min(4LL, total_elems - elem4)) : 0;",
+        ]
+        if has_tail_scale:
+            body.extend([
+                f"    const int64_t sc_off = {emit_tail_scale_offset_c_expr('total_elems', elem_bytes=1, align=al)};",
+                "    const float sa = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(A) + sc_off)[blk];",
+                "    const float sb = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(B) + sc_off)[blk];",
+                "    float* so_ptr = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(O) + sc_off);",
+            ])
+        elif has_sideband_scale:
+            body.extend([
+                "    const float sa = SA[blk], sb = SB[blk];",
+                "    float* so_ptr = SO;",
+            ])
+        else:
+            body.extend(["    const float sa = 1.0f, sb = 1.0f;"])
+        body.extend([
+            "    const uint32_t a4 = (lane < 16 && rem4 > 0) ? sm120_swar_load_u32(A + elem4, rem4) : 0u;",
+            "    const uint32_t b4 = (lane < 16 && rem4 > 0) ? sm120_swar_load_u32(B + elem4, rem4) : 0u;",
+            "    uint32_t sa_m15, sb_m15; int32_t sa_e, sb_e;",
+            "    const bool sa_nz = sm120_swar_f32_decompose_q15(sa, sa_m15, sa_e);",
+            "    const bool sb_nz = sm120_swar_f32_decompose_q15(sb, sb_m15, sb_e);",
+            "    const int32_t e_max = (sa_nz && sb_nz) ? ((sa_e > sb_e) ? sa_e : sb_e) : (sa_nz ? sa_e : sb_e);",
+            "    const int32_t da = e_max - sa_e, db = e_max - sb_e;",
+            "    const int32_t wa = (sa_nz && da >= 0 && da < 16) ? static_cast<int32_t>((sa_m15 >> 8) >> da) : 0;",
+            "    const int32_t wb = (sb_nz && db >= 0 && db < 16) ? static_cast<int32_t>((sb_m15 >> 8) >> db) : 0;",
+            "    int32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0; uint32_t lmax = 0u;",
+            "    if (lane < 16 && rem4 > 0) {",
+            "        int32_t res[4];",
+            "        #pragma unroll",
+            "        for (int l = 0; l < 4; ++l) {",
+            "            const int32_t va = static_cast<int32_t>(static_cast<int8_t>((a4 >> (l * 8)) & 0xFFu)) * wa;",
+            "            const int32_t vb = static_cast<int32_t>(static_cast<int8_t>((b4 >> (l * 8)) & 0xFFu)) * wb;",
+            f"            res[l] = {'va + vb' if is_sum else f'(va {cmp_op} vb) ? va : vb'};",
+            "            const uint32_t am = (res[l] < 0) ? (0u - static_cast<uint32_t>(res[l])) : static_cast<uint32_t>(res[l]);",
+            "            if (am > lmax) lmax = am;",
+            "        }",
+            "        r0 = res[0]; r1 = res[1]; r2 = res[2]; r3 = res[3];",
+            "    }",
+            "    const uint32_t bmax = sm120_swar_warp_max_u32(lmax);",
+            "    const uint32_t sh = sm120_swar_min_shift_for_i8(bmax);",
+            "    const uint32_t h0 = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>((blk << 4) + lane) * 0x9E3779B9u));",
+            "    const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+            "    const uint32_t o4 = (bmax > 0u) ? sm120_swar_sr_quant_i8x4(r0, r1, r2, r3, sh, h0, h1) : 0u;",
+            "    if (lane < 16 && rem4 > 0) sm120_swar_store_u32(O + elem4, o4, rem4);",
+            *(["    if (lane == 0) so_ptr[blk] = (bmax > 0u) ? sm120_swar_u32_exp_to_f32(1u, e_max - 7 + static_cast<int32_t>(sh)) : 0.0f;"] if (has_tail_scale or has_sideband_scale) else []),
+        ])
+    return _emit_kernel(
+        kernel_name=kname, params=params, body_stmts=body, program_kind="i8_transfer_fold",
+        monoid_kind=monoid_kind, epilogue_ops=(), default_block=(_SM120_WARP_SIZE, 1, 1), smem_bytes=0,
+        features=("swar_i8", "i8_transfer_fold", f"mode:{mode_tag}", "zero_i2f"), stage_role=StageRole.MONOID_FOLD,
+        output_param_names=out_pnames, extra_helpers=(_SM120_SWAR_I8_HELPERS,),
+    )
+
+
 def _emit_rms_norm_kernel(
     prog: TileMonoidProgram, ep_ops: tuple[EpilogueOp, ...], kernel_name: str, transfer_mode: str, *,
     backward: bool = False, plan: ParetoTilePlan | None = None,
@@ -1402,6 +3452,8 @@ def _emit_rms_norm_kernel(
     in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     w_atom = prog.inputs[1].primary_atom if len(prog.inputs) > 1 else in_atom
     out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else in_atom
+    if not backward and in_atom == TensorAtom.INT8_SYM:
+        return _emit_swar_i8_rms_norm_kernel(prog, ep_ops, kernel_name, transfer_mode, plan=plan)
     in_bf16, w_bf16 = _atom_is_bf16(in_atom), _atom_is_bf16(w_atom)
 
     def _w_expr(c_var: str) -> str:
@@ -1456,9 +3508,44 @@ _CUDA_COORDINATE = {
 }
 
 
-def _emit_page_kernel(prog, ep_ops, name, mode):
-    from .codec_micro_ir import emit_page_cuda
+def _emit_page_kernel(prog, ep_ops, name, mode, *, plan: ParetoTilePlan | None = None):
     spec = prog.page_map
+    assert spec is not None
+    if isinstance(spec.op, RowFoldOp):
+        if not spec.has_int8_page:
+            raise NotImplementedError(f"TODO: SM120 non-INT8 RowFoldOp PageMap kernel for {prog.name!r}")
+        in_page = spec.inputs[0][2] if spec.inputs else None
+        cir = prog.monoid.resolved_combine_ir
+        if spec.op.is_euclidean_norm:
+            return _emit_swar_i8_rms_norm_kernel(prog, ep_ops, name, mode, plan=plan, in_page=in_page, out_page=spec.output)
+        if cir == GUMBEL_MAX_COMBINE_IR or prog.monoid.combine_kind == MonoidKind.GUMBEL_MAX:
+            return _emit_swar_i8_gumbel_max_kernel(prog, ep_ops, name, mode, plan=plan, in_page=in_page)
+        if cir in (ONLINE_SOFTMAX_COMBINE_IR, ONLINE_LSE_COMBINE_IR) or prog.monoid.combine_kind in (MonoidKind.ONLINE_SOFTMAX, MonoidKind.ONLINE_LSE):
+            return _emit_swar_i8_softmax_kernel(prog, ep_ops, name, mode, plan=plan, in_page=in_page, out_page=spec.output)
+        raise NotImplementedError(f"TODO: SM120 Tier-2 4x_i8 SWAR RowFoldOp PageMap kernel for combine={prog.monoid.combine_kind!r}")
+    if isinstance(spec.op, ContractOp):
+        if not spec.has_int8_page:
+            raise NotImplementedError(f"TODO: SM120 non-INT8 ContractOp PageMap kernel for {prog.name!r} (use SM120_TC)")
+        return _emit_swar_i8_page_contract_kernel(prog, ep_ops, name, mode, plan=plan)
+    if isinstance(spec.op, Stream2COp):
+        if not spec.has_int8_page:
+            raise NotImplementedError(f"TODO: SM120 non-INT8 Stream2COp PageMap kernel for {prog.name!r} (use SM120_TC)")
+        return _emit_swar_i8_page_stream2c_kernel(prog, ep_ops, name, mode, plan=plan)
+    if isinstance(spec.op, TransferOp):
+        if not spec.has_int8_page:
+            raise NotImplementedError(f"TODO: SM120 non-INT8 TransferOp PageMap kernel for {prog.name!r}")
+        pg = spec.output or next((p for _, _, p in spec.inputs if p is not None), None)
+        tx_src = emit_sm120_i8_transfer_fold_cuda(monoid_kind=spec.op.reduction(prog.monoid.combine_kind), page=pg, kernel_name=name)
+        g = (max(1, int(spec.blocks)), 1, 1)
+        lc = KernelLaunchContract(tx_src.kernel_name, tx_src.default_block, 0, min_ptr_align_bytes=16, launch_grid=g)
+        return replace(tx_src, launch_grid=g, launch_contract=lc)
+    if spec.has_int8_page:
+        return _emit_swar_i8_pointwise_kernel(
+            prog, ep_ops, name, mode, plan=plan,
+            in_pages=tuple(p for _, _, p in spec.inputs),
+            out_page=spec.output,
+        )
+    from .codec_micro_ir import emit_page_cuda
     body = ["const unsigned lane = threadIdx.x, block = blockIdx.x, i = block*64 + 2*lane;"]
     helpers, params, bindings = [], [], []
     def bind(page, buf, direction):
@@ -1538,6 +3625,8 @@ def _emit_pointwise_kernel(
     in_locals = tuple(f"v{i}" for i in range(n_in))
     in_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
     out_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type else in_atom
+    if in_atom == TensorAtom.INT8_SYM and not pw_op.is_bwd and view is None:
+        return _emit_swar_i8_pointwise_kernel(prog, ep_ops, kernel_name, transfer_mode, plan=plan)
     scale_mode, _, _, _, has_fwht64, quant_mode = _resolve_row_output_repr(prog, ep_ops, out_atom=out_atom, emitter="_emit_pointwise_kernel")
     scalar_eps = tuple(op for op in ep_ops if op.kind not in (PointwiseKind.FWHT64, PointwiseKind.IFWHT64, PointwiseKind.QUANT_I8, PointwiseKind.QUANT_FP8, PointwiseKind.QUANT_FP4))
     in_bf16, o_bf16 = _atom_is_bf16(in_atom), (quant_mode is None) and _atom_is_bf16(out_atom)
@@ -1929,7 +4018,7 @@ def lower_tile_monoid_to_sm120_cuda(
     kname = _sanitize_ident(kernel_name or f"sm120_jit_{prog.name}_{mon_kind}{ind_sig}{dir_sig}{trans_sig}{codec_sig}_{ep_sig}")
 
     if prog.page_map is not None:
-        return _emit_page_kernel(prog, eff_eps, kname, tx_mode)
+        return _emit_page_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
     if ind is not None:
         ind_mode = parse_indirect_mode(ind.mode)
         if ind_mode == IndirectMode.GROUPED_MOE:
@@ -1950,6 +4039,12 @@ def lower_tile_monoid_to_sm120_cuda(
     if not c_nodes and isinstance(op, RowFoldOp) and (op.is_euclidean_norm or op.is_bwd):
         is_bwd = op.is_bwd or (prog is not None and prog.ad_phase == ADPhase.BACKWARD)
         return _with_explicit_sm120_grid(_emit_rms_norm_kernel(prog, eff_eps, kname, tx_mode, backward=is_bwd, plan=eff_plan), prog, eff_plan)
+    if not c_nodes and isinstance(op, RowFoldOp) and prog.inputs and prog.inputs[0].primary_atom == TensorAtom.INT8_SYM:
+        if cir == GUMBEL_MAX_COMBINE_IR or mon_enum == MonoidKind.GUMBEL_MAX:
+            return _with_explicit_sm120_grid(_emit_swar_i8_gumbel_max_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
+        if cir in (ONLINE_SOFTMAX_COMBINE_IR, ONLINE_LSE_COMBINE_IR) or mon_enum in (MonoidKind.ONLINE_SOFTMAX, MonoidKind.ONLINE_LSE):
+            return _with_explicit_sm120_grid(_emit_swar_i8_softmax_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
+        raise NotImplementedError(f"TODO: SM120 Tier-2 4x_i8 SWAR RowFoldOp for combine_ir={cir!r} ({prog.name!r})")
     if not c_nodes and isinstance(op, FrameCastOp) and op.is_rope:
         return _with_explicit_sm120_grid(_emit_rope_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan), prog, eff_plan)
     if not c_nodes and isinstance(op, FrameCastOp) and not op.is_rope:
@@ -2354,6 +4449,7 @@ def emit_sm120_monoid_fold_cuda(
 
 __all__ = [
     "EpilogueOp", "Sm120CompiledKernel", "Sm120JitCache", "Sm120JitKernelSource",
-    "emit_sm120_monoid_fold_cuda", "emit_sm120_wire_codec_kernels", "get_default_sm120_jit_cache",
-    "lower_chunked_c2_affine_scan_to_sm120_cuda", "lower_tile_monoid_to_sm120_cuda", "normalize_epilogue_ops",
+    "emit_sm120_i8_transfer_fold_cuda", "emit_sm120_monoid_fold_cuda", "emit_sm120_wire_codec_kernels",
+    "get_default_sm120_jit_cache", "lower_chunked_c2_affine_scan_to_sm120_cuda",
+    "lower_tile_monoid_to_sm120_cuda", "normalize_epilogue_ops",
 ]
