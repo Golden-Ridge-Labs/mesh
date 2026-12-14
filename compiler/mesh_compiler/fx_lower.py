@@ -40,7 +40,7 @@ from .codec_algebra import (
 )
 from .contract_ir import (
     DENSE_ATOM, codec_carrier,
-    EpilogueSpec, MixedTensorDomain, StreamingSoftmaxContract, TensorAtom,
+    EpilogueSpec, IndexGatherSpec, MixedTensorDomain, StreamingSoftmaxContract, TensorAtom,
     TensorContract, row_major_strides,
 )
 from .fabric_flow_ir import ClusterCollectiveSpec
@@ -716,6 +716,73 @@ def _lift_row_reduction(cir: MonoidCombineIR, tag: str) -> Callable[[fx.Node, _L
     return _fn
 
 
+def _lift_paged_mixed_attention(n: fx.Node, c: _LiftCtx) -> bool:
+    if len(n.args) < 5 or not all(isinstance(a, fx.Node) for a in n.args[:5]):
+        return False
+    inps: list[str | None] = []
+    collect_fx_node_inputs(n.args, inps)
+    collect_fx_node_inputs(n.kwargs, inps)
+    q_n, k_n, v_n, bt_n, sl_n = n.args[:5]
+    q_sh, q_dt, q_dev = node_meta_info(q_n)
+    out_sh, _, _ = node_meta_info(n)
+    kw = n.kwargs
+    B = int(kw.get("batch", q_sh[0] if (q_sh and len(q_sh) >= 4) else 1))
+    Hq = int(kw.get("num_q_heads", q_sh[-3] if (q_sh and len(q_sh) >= 3) else 1))
+    Hkv = int(kw.get("num_kv_heads", Hq))
+    Q_len = int(kw.get("q_len", q_sh[-2] if (q_sh and len(q_sh) >= 2) else 1))
+    D_k = int(kw.get("head_dim", kw.get("d_k", q_sh[-1] if q_sh else 128)))
+    D_v = int(kw.get("d_v", kw.get("D_v", out_sh[-1] if out_sh else D_k)))
+    max_seq_len = int(kw.get("max_seq_len", kw.get("kv_len", 128)))
+    page_size = int(kw.get("page_size", 16))
+    causal = bool(kw.get("causal", True))
+    softcap = float(kw.get("softcap", 0.0))
+    window_size = int(kw.get("window_size", 0))
+    save_lse = bool(kw.get("save_lse", False))
+    sc_raw = extract_const_float(kw.get("scale"))
+    scale = sc_raw if (sc_raw is not None and sc_raw > 0.0) else (D_k ** -0.5)
+    kv_codec = kw.get("kv_codec")
+    if isinstance(kv_codec, str):
+        kv_codec = parse_codec_expr(kv_codec)
+    ig = kw.get("index_gather")
+    if ig is None and ("ctx_idx" in kw or kw.get("topology") is not None):
+        ctx_n = kw.get("ctx_idx")
+        valid_n = kw.get("ctx_valid")
+        ig = IndexGatherSpec(
+            ctx_idx_name=ctx_n.name if isinstance(ctx_n, fx.Node) else str(kw.get("ctx_idx_name", "ctx_idx")),
+            ctx_valid_name=valid_n.name if isinstance(valid_n, fx.Node) else str(kw.get("ctx_valid_name", "ctx_valid")),
+            ctx_len=int(kw.get("ctx_len", max_seq_len)),
+            kv_head_stride=int(kw.get("kv_head_stride", page_size)),
+            topology=str(kw.get("topology", "causal")),
+            block_size=int(kw.get("block_size", 1)),
+            sub_block_size=int(kw.get("sub_block_size", 1)),
+            has_self_kv=bool(kw.get("has_self_kv", True)),
+            k_base=int(kw.get("k_base", 0)),
+        )
+    mg_dt = torch_to_mg_dtype(q_dt) if q_dt is not None else c.mg_dt
+    attrs = NodeAnnotations(
+        fx_node=n.name, device=q_dev or c.dev, attention_kind="paged_mixed_attention",
+        batch=B, num_q_heads=Hq, num_kv_heads=Hkv, head_dim=D_k, D_k=D_k, D_v=D_v,
+        max_seq_len=max_seq_len, q_len=Q_len, page_size=page_size, causal=causal,
+        softcap=softcap, window_size=window_size, save_lse=save_lse, scale=scale,
+        kv_codec=kv_codec if isinstance(kv_codec, CodecExpr) else None,
+        index_gather=ig if isinstance(ig, IndexGatherSpec) else (bool(ig) if ig is not None else None),
+        page_table_buf=bt_n.name, counts_buf=sl_n.name,
+        offsets_buf=str(kw.get("offsets_buf", "kv_cu_seqlens")),
+    )
+    nd = IRNode(
+        _a.MG_OP_PAGED_MIXED_ATTENTION, mg_dt, inps, [n.name],
+        [B, Hq, Hkv, D_k, max_seq_len, page_size, window_size, D_v],
+        [scale, softcap, 0.0, 0.0], region_id=c.region, branch_id=c.branch,
+        attrs=attrs, op=Stream2COp(has_index_gather=True),
+    )
+    _, prog = lift_ir_node_to_tile_program(nd, c.values)
+    if prog is not None:
+        nd.attrs = nd.attrs.updated(tile_program=prog)
+        nd.op = prog.op
+    c.nodes.append(nd)
+    return True
+
+
 def _lift_structural(kind: int, op_spec: TileOp | Callable[[fx.Node], TileOp], extra: Callable[[fx.Node], dict[str, Any]] | None = None) -> Callable[[fx.Node, _LiftCtx], bool]:
     def _fn(n: fx.Node, c: _LiftCtx) -> bool:
         inps: list[str | None] = []
@@ -965,7 +1032,7 @@ _PREFIX_LIFTERS: tuple[tuple[str, Callable[[fx.Node, _LiftCtx], bool]], ...] = (
     ("aten::silu", _lift_unary_ew(_a.MG_EW_SILU)), ("aten::gelu", _lift_unary_ew(_a.MG_EW_GELU)),
     ("aten::relu", _lift_unary_ew(_a.MG_EW_RELU)), ("aten::tanh", _lift_unary_ew(_a.MG_EW_TANH)),
     ("aten::sigmoid", _lift_unary_ew(_a.MG_EW_SIGMOID)), ("aten::scaled_dot_product_attention", _lift_sdpa),
-    ("mesh::head_norm_rope_kv", _lift_structural(_a.MG_OP_HEAD_NORM_ROPE, FrameCastOp(is_rope=True))), ("mesh::kv_sdpa_decode", _lift_structural(_a.MG_OP_KV_SDPA_DECODE, Stream2COp())),
+    ("mesh::head_norm_rope_kv", _lift_structural(_a.MG_OP_HEAD_NORM_ROPE, FrameCastOp(is_rope=True))), ("mesh::kv_sdpa_decode", _lift_structural(_a.MG_OP_KV_SDPA_DECODE, Stream2COp())), ("mesh::paged_mixed_attention", _lift_paged_mixed_attention),
     ("mesh::allreduce", _lift_structural(_a.MG_OP_ALLREDUCE, TransferOp(collective_kind="all_reduce"), lambda _: {"collective": True})),
     ("aten::embedding", _lift_structural(_a.MG_OP_EMBEDDING, IndexMapOp(kind="embedding"))), ("aten::index_select", _lift_structural(_a.MG_OP_GATHER_ROWS, IndexMapOp(kind="gather_rows"))),
     ("aten::cat", _lift_structural(_a.MG_OP_CONCAT, lambda n: IndexMapOp(kind="concat", concat_dim=int(n.args[1]) if len(n.args) > 1 and isinstance(n.args[1], int) else 0), lambda n: {"dim": int(n.args[1]) if len(n.args) > 1 and isinstance(n.args[1], int) else 0})),
@@ -1359,7 +1426,8 @@ def lift_ir_node_to_tile_program(node: Any, values: Mapping[str, Any]) -> tuple[
                 atom=attrs.atom if isinstance(attrs.atom, TensorAtom) else _vatom(in0, values, dt), kv_atom=kv_atom,
                 offsets_buf=str((attrs.offsets_buf if attrs.offsets_buf is not None else 'kv_cu_seqlens') or "kv_cu_seqlens"),
                 counts_buf=str((attrs.counts_buf if attrs.counts_buf is not None else 'kv_seq_lens') or "kv_seq_lens"),
-                page_table_buf=str((attrs.page_table_buf if attrs.page_table_buf is not None else 'block_tables') or "block_tables"))
+                page_table_buf=str((attrs.page_table_buf if attrs.page_table_buf is not None else 'block_tables') or "block_tables"),
+                index_gather=attrs.index_gather if isinstance(attrs.index_gather, IndexGatherSpec) else None)
             doms: list[MixedTensorDomain | None] = [dom if isinstance(dom, MixedTensorDomain) else (values[nm].mixed_domain if (nm and nm in values and isinstance(getattr(values[nm], "mixed_domain", None), MixedTensorDomain)) else None) for dom, nm in ((attrs.q_domain, in0), (attrs.k_domain, in1), (attrs.v_domain, in2))]
             if len(prog.inputs) >= 3 and any(d is not None for d in doms):
                 new_in = tuple(replace(prog.inputs[i], domain=dm_i) if (dm_i := doms[i]) is not None else prog.inputs[i] for i in range(3)) + prog.inputs[3:]
