@@ -493,14 +493,40 @@ __device__ __forceinline__ uint8_t f32_to_ue4m3_rn(float x) {
     return static_cast<uint8_t>(sm120_pack_e4m3x2(x, 0.0f) & 0x7FU);
 }
 
+__device__ __forceinline__ uint32_t sm120_fp4_e2m1_f32_bits(uint32_t mag) {
+    switch (mag & 7U) {
+        case 1U: return 0x3F000000U;
+        case 2U: return 0x3F800000U;
+        case 3U: return 0x3FC00000U;
+        case 4U: return 0x40000000U;
+        case 5U: return 0x40400000U;
+        case 6U: return 0x40800000U;
+        case 7U: return 0x40C00000U;
+        default: return 0x00000000U;
+    }
+}
+
+__device__ __forceinline__ uint32_t sm120_ue4m3_subnorm_f32_bits(uint32_t m) {
+    switch (m & 7U) {
+        case 1U: return 0x3B000000U;
+        case 2U: return 0x3B800000U;
+        case 3U: return 0x3BC00000U;
+        case 4U: return 0x3C000000U;
+        case 5U: return 0x3C200000U;
+        case 6U: return 0x3C400000U;
+        case 7U: return 0x3C600000U;
+        default: return 0x00000000U;
+    }
+}
+
 __device__ __forceinline__ float ue4m3_to_f32_u(uint8_t u) {
     const uint32_t e = (static_cast<uint32_t>(u) >> 3U) & 0xFU, m = static_cast<uint32_t>(u) & 7U;
-    return (e == 0U) ? (static_cast<float>(m) * (1.0f / 512.0f)) : __uint_as_float(((e + 120U) << 23U) | (m << 20U));
+    return __uint_as_float((e == 0U) ? sm120_ue4m3_subnorm_f32_bits(m) : (((e + 120U) << 23U) | (m << 20U)));
 }
 
 __device__ __forceinline__ float fp4_e2m1_to_f32(uint8_t nib) {
-    const float v = 0.5f * static_cast<float>((kSm120Fp4Packed2xU32 >> ((static_cast<uint32_t>(nib) & 7U) * 4U)) & 0xFU);
-    return (nib & 8U) ? -v : v;
+    const uint32_t s = (static_cast<uint32_t>(nib) & 8U) << 28U;
+    return __uint_as_float(s | sm120_fp4_e2m1_f32_bits(nib & 7U));
 }
 
 __device__ __forceinline__ uint32_t f32_to_fp4_e2m1(float z, float* recon = nullptr) {
@@ -540,7 +566,7 @@ __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
     const uint32_t s = (static_cast<uint32_t>(b) & 0x80U) << 24U;
     const uint32_t e = (static_cast<uint32_t>(b) >> 3U) & 0x0FU;
     const uint32_t m = static_cast<uint32_t>(b) & 0x07U;
-    if (e == 0U) return (m == 0U) ? __uint_as_float(s) : ((s ? -1.0f : 1.0f) * static_cast<float>(m) * (1.0f / 512.0f));
+    if (e == 0U) return __uint_as_float(s | sm120_ue4m3_subnorm_f32_bits(m));
     if (e == 15U && m == 7U) return __uint_as_float(0x7FC00000U);
     return __uint_as_float(s | ((e + 120U) << 23U) | (m << 20U));
 }
@@ -605,6 +631,173 @@ __device__ __forceinline__ int32_t sm120_e2m1x4_to_i8x4(uint32_t u) {
         ((u & 0x0800u) << 5) | ((u & 0x8000u) << 9);
     const uint32_t mask = s * 0xFFu;
     return static_cast<int32_t>((pos & ~mask) | (neg & mask));
+}
+
+// ============================================================================
+// Pure-Integer PRMT/LUT INT8 -> FP4 E2M1 + UE4M3 & Dyadic SR Epilogue Primitives
+// (Zero I2F / Zero f32_to_bf16_rn)
+// ============================================================================
+
+__device__ __forceinline__ uint8_t sm120_i8_to_e2m1_nib_shifted(int8_t w, uint32_t s_shift) {
+    const int32_t wi = static_cast<int32_t>(w);
+    const uint32_t sign = (wi < 0) ? 8U : 0U;
+    const uint32_t aw = static_cast<uint32_t>(wi < 0 ? -wi : wi);
+    uint32_t q2 = (s_shift == 0U) ? (aw << 1U) : ((aw << 1U) + (1U << (s_shift - 1U))) >> s_shift;
+    if (q2 > 15U) q2 = 15U;
+    const uint32_t mag = static_cast<uint32_t>((0x7777766665443210ULL >> (q2 << 2U)) & 7ULL);
+    return static_cast<uint8_t>(sign | mag);
+}
+
+__device__ __forceinline__ uint8_t sm120_i8x2_to_e2m1x2_shifted(int8_t w0, int8_t w1, uint32_t s_shift) {
+    return static_cast<uint8_t>(
+        sm120_i8_to_e2m1_nib_shifted(w0, s_shift) |
+        (static_cast<uint32_t>(sm120_i8_to_e2m1_nib_shifted(w1, s_shift)) << 4U));
+}
+
+__device__ __forceinline__ uint16_t sm120_i8x4_small_to_e2m1x4_prmt(uint32_t w4) {
+    const uint32_t s0 = (w4 & 0x00000080U) ? 8U : 0U;
+    const uint32_t s1 = (w4 & 0x00008000U) ? 8U : 0U;
+    const uint32_t s2 = (w4 & 0x00800000U) ? 8U : 0U;
+    const uint32_t s3 = (w4 & 0x80000000U) ? 8U : 0U;
+    const int32_t a0 = static_cast<int8_t>(w4 & 0xFFU);
+    const int32_t a1 = static_cast<int8_t>((w4 >> 8U) & 0xFFU);
+    const int32_t a2 = static_cast<int8_t>((w4 >> 16U) & 0xFFU);
+    const int32_t a3 = static_cast<int8_t>((w4 >> 24U) & 0xFFU);
+    const uint32_t m0 = min(7U, static_cast<uint32_t>(a0 < 0 ? -a0 : a0));
+    const uint32_t m1 = min(7U, static_cast<uint32_t>(a1 < 0 ? -a1 : a1));
+    const uint32_t m2 = min(7U, static_cast<uint32_t>(a2 < 0 ? -a2 : a2));
+    const uint32_t m3 = min(7U, static_cast<uint32_t>(a3 < 0 ? -a3 : a3));
+    const uint32_t sel = m0 | (m1 << 4U) | (m2 << 8U) | (m3 << 12U);
+    const uint32_t mapped = __byte_perm(0x05040200U, 0x07070706U, sel);
+    const uint32_t n0 = (mapped & 7U) | s0;
+    const uint32_t n1 = ((mapped >> 8U) & 7U) | s1;
+    const uint32_t n2 = ((mapped >> 16U) & 7U) | s2;
+    const uint32_t n3 = ((mapped >> 24U) & 7U) | s3;
+    return static_cast<uint16_t>(n0 | (n1 << 4U) | (n2 << 8U) | (n3 << 12U));
+}
+
+__device__ __forceinline__ uint32_t sm120_i8_amax_to_e2m1_shift(uint32_t amax_i) {
+    return (amax_i <= 6U) ? 0U : (amax_i <= 12U) ? 1U : (amax_i <= 24U) ? 2U : (amax_i <= 48U) ? 3U : (amax_i <= 96U) ? 4U : 5U;
+}
+
+__device__ __forceinline__ uint8_t sm120_f32_bits_to_ue4m3_signed(uint32_t u, uint32_t s_shift, uint8_t& sign_xor) {
+    sign_xor = (u & 0x80000000U) ? 0x88U : 0U;
+    const uint32_t e8 = (u >> 23U) & 0xFFU;
+    const uint32_t m23 = u & 0x7FFFFFU;
+    if (e8 == 0U) return 0U;
+    int32_t e4 = static_cast<int32_t>(e8) - 120 + static_cast<int32_t>(s_shift);
+    if (e4 >= 15) return 0x7EU;
+    if (e4 >= 1) {
+        uint32_t m3 = (m23 + 0x80000U) >> 20U;
+        if (m3 >= 8U) { e4 += 1; m3 = 0U; }
+        const uint32_t mag = (static_cast<uint32_t>(e4) << 3U) | m3;
+        return static_cast<uint8_t>(mag > 0x7EU ? 0x7EU : mag);
+    }
+    const int32_t sub_sh = 21 - e4;
+    if (sub_sh >= 25) return 0U;
+    const uint32_t mant24 = 0x800000U | m23;
+    const uint32_t m_sub = (mant24 + (1U << (sub_sh - 1))) >> sub_sh;
+    return static_cast<uint8_t>(m_sub > 8U ? 8U : m_sub);
+}
+
+__device__ __forceinline__ uint8_t sm120_f16_bits_to_ue4m3_signed(uint16_t h, uint32_t s_shift, uint8_t& sign_xor) {
+    const uint32_t e5 = (static_cast<uint32_t>(h) >> 10U) & 0x1FU;
+    if (e5 == 0U) { sign_xor = 0U; return 0U; }
+    const uint32_t u = ((static_cast<uint32_t>(h) & 0x8000U) << 16U)
+                     | ((e5 + 112U) << 23U)
+                     | ((static_cast<uint32_t>(h) & 0x3FFU) << 13U);
+    return sm120_f32_bits_to_ue4m3_signed(u, s_shift, sign_xor);
+}
+
+__device__ __forceinline__ uint8_t sm120_e8m0_to_ue4m3(uint8_t e8, uint32_t s_shift) {
+    if (e8 == 0U) return 0U;
+    const int32_t e4 = static_cast<int32_t>(e8) - 120 + static_cast<int32_t>(s_shift);
+    if (e4 >= 15) return 0x7EU;
+    if (e4 >= 1) return static_cast<uint8_t>(static_cast<uint32_t>(e4) << 3U);
+    if (e4 == 0) return 4U;
+    if (e4 == -1) return 2U;
+    if (e4 == -2) return 1U;
+    return 0U;
+}
+
+__device__ __forceinline__ uint32_t sm120_sr_hash_u32(uint32_t seed, uint32_t idx) {
+    uint32_t x = seed ^ (idx * 0x9E3779B9U);
+    x ^= x >> 16U;
+    x *= 0x85EBCA6BU;
+    x ^= x >> 13U;
+    x *= 0xC2B2AE35U;
+    x ^= x >> 16U;
+    return x;
+}
+
+__device__ __forceinline__ int8_t sm120_dyadic_sr_i32_to_i8(
+    int32_t acc, int32_t dyadic_m, int32_t dyadic_shift, uint32_t rand_lo, uint32_t rand_hi = 0U) {
+    const int64_t prod = static_cast<int64_t>(acc) * static_cast<int64_t>(dyadic_m);
+    const int32_t sh = (dyadic_shift < 1) ? 1 : (dyadic_shift > 62 ? 62 : dyadic_shift);
+    int64_t dither;
+    if (sh <= 32) {
+        const uint32_t mask = (sh == 32) ? 0xFFFFFFFFU : ((1U << sh) - 1U);
+        dither = static_cast<int64_t>(rand_lo & mask);
+    } else {
+        const uint64_t r64 = (static_cast<uint64_t>(rand_hi) << 32U) | static_cast<uint64_t>(rand_lo);
+        const uint64_t mask64 = (1ULL << sh) - 1ULL;
+        dither = static_cast<int64_t>(r64 & mask64);
+    }
+    const int64_t q = (prod + dither) >> sh;
+    return static_cast<int8_t>(q < -127LL ? -127LL : (q > 127LL ? 127LL : q));
+}
+
+__device__ __forceinline__ uint32_t sm120_dyadic_sr_i32x4_to_i8x4(
+    int32_t a0, int32_t a1, int32_t a2, int32_t a3,
+    int32_t dyadic_m, int32_t dyadic_shift, uint32_t prng_seed, uint32_t base_idx) {
+    const uint32_t h0 = sm120_sr_hash_u32(prng_seed, base_idx);
+    const uint32_t h1 = sm120_sr_hash_u32(prng_seed, base_idx + 1U);
+    const uint32_t h2 = sm120_sr_hash_u32(prng_seed, base_idx + 2U);
+    const uint32_t h3 = sm120_sr_hash_u32(prng_seed, base_idx + 3U);
+    const uint32_t q0 = static_cast<uint8_t>(sm120_dyadic_sr_i32_to_i8(a0, dyadic_m, dyadic_shift, h0, h1));
+    const uint32_t q1 = static_cast<uint8_t>(sm120_dyadic_sr_i32_to_i8(a1, dyadic_m, dyadic_shift, h1, h2));
+    const uint32_t q2 = static_cast<uint8_t>(sm120_dyadic_sr_i32_to_i8(a2, dyadic_m, dyadic_shift, h2, h3));
+    const uint32_t q3 = static_cast<uint8_t>(sm120_dyadic_sr_i32_to_i8(a3, dyadic_m, dyadic_shift, h3, h0));
+    return q0 | (q1 << 8U) | (q2 << 16U) | (q3 << 24U);
+}
+
+__device__ __forceinline__ int32_t sm120_f32_to_fixed_i32(float x, int32_t frac_bits) {
+    const uint32_t u = __float_as_uint(x);
+    const int32_t exp = static_cast<int32_t>((u >> 23U) & 0xFFU) - 127;
+    const uint32_t mant = (u & 0x7FFFFFU) | 0x800000U;
+    const int32_t sh = 23 - frac_bits - exp;
+    int32_t mag = 0;
+    if (exp > -127) {
+        if (sh >= 31) mag = 0;
+        else if (sh >= 0) mag = static_cast<int32_t>(mant >> sh);
+        else if (sh > -8) mag = static_cast<int32_t>(mant << (-sh));
+        else mag = 0x3FFFFFFF;
+    }
+    return (u & 0x80000000U) ? -mag : mag;
+}
+
+__device__ __forceinline__ float sm120_u32_to_f32_no_i2f(uint32_t m) {
+    if (m == 0U) return 0.0f;
+    const int lz = __clz(m);
+    uint32_t exp = static_cast<uint32_t>(158 - lz);
+    const uint32_t norm = m << lz;
+    uint32_t mant_r = (norm >> 8U) + ((norm >> 7U) & 1U);
+    if (mant_r >= 0x01000000U) { exp += 1U; mant_r >>= 1U; }
+    return __uint_as_float((exp << 23U) | (mant_r & 0x7FFFFFU));
+}
+
+__device__ __forceinline__ float sm120_i32_to_f32_no_i2f(int32_t v) {
+    if (v == 0) return 0.0f;
+    const uint32_t sign = (v < 0) ? 0x80000000U : 0U;
+    const uint32_t mag = (v < 0) ? static_cast<uint32_t>(-static_cast<int64_t>(v)) : static_cast<uint32_t>(v);
+    return __uint_as_float(sign | __float_as_uint(sm120_u32_to_f32_no_i2f(mag)));
+}
+
+__device__ __forceinline__ float sm120_dyadic_inv_scale_f32(int32_t dyadic_m, int32_t dyadic_shift) {
+    if (dyadic_m <= 0) return 0.0f;
+    const int32_t sh_cl = (dyadic_shift < -126) ? -126 : (dyadic_shift > 127 ? 127 : dyadic_shift);
+    const float pow2_f = __uint_as_float(static_cast<uint32_t>(127 + sh_cl) << 23U);
+    return pow2_f / sm120_u32_to_f32_no_i2f(static_cast<uint32_t>(dyadic_m));
 }
 
 // ============================================================================

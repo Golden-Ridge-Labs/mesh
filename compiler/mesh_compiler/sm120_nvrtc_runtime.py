@@ -141,7 +141,7 @@ def _scalar_expr_free_vars(ex: Any) -> set[str]:
 
 
 def emit_scalar_epilogue_ops(
-    var: str, ep_ops: Sequence[Any], *, col_expr: str, out_idx_expr: str, res_is_bf16: bool, indent: str = "    ",
+    var: str, ep_ops: Sequence[Any], *, col_expr: str, out_idx_expr: str, res_is_bf16: bool, res_is_i8: bool = False, indent: str = "    ",
 ) -> tuple[list[str], list[tuple[str, str, str]], list[str]]:
     from .algebra import ScalarVar
     from .sm120_jit_codegen import _emit_scalar_expr_cuda
@@ -161,7 +161,10 @@ def emit_scalar_epilogue_ops(
             env["bias"] = f"bias[{col_expr}]"
         if "residual" in fvs:
             if "residual" not in seen:
-                extra_params.append((f"const {'uint16_t' if res_is_bf16 else 'float'}* __restrict__ residual", "residual", "ptr")); seen.add("residual")
+                res_cty = "int8_t" if res_is_i8 else ("uint16_t" if res_is_bf16 else "float")
+                extra_params.append((f"const {res_cty}* __restrict__ residual", "residual", "ptr")); seen.add("residual")
+            if res_is_i8:
+                raise NotImplementedError("TODO: SM 120 INT8 residual epilogue requires explicit SWAR 4xi8 residual add (no float dequantization fallback)")
             env["residual"] = f"bf16_to_f32(residual[{out_idx_expr}])" if res_is_bf16 else f"residual[{out_idx_expr}]"
         stmts.append(f"{indent}{var} = {_emit_scalar_expr_cuda(ex, env)};")
         features.append(f"ep:{op.kind}")
