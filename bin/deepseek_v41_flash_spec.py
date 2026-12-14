@@ -459,6 +459,7 @@ def build_deepseek_v41_flash_fx_graph(
         mhc_m = _sigmoid(_linear(mhc_s, w_mhc_res, (m_tokens, d_mhc)), (m_tokens, d_mhc))
         mhc_delta = _linear(mhc_m, w_mhc_post, (m_tokens, d))
         x_branch = _add(x_norm, mhc_delta, (m_tokens, d))
+        layer_boundary_edges.append(x_branch.name)
 
         # 2. CSA2 hierarchical Top-K sparse indexer + cross-layer shared NVFP4 paged KV attention
         q_dim = config.num_q_heads * config.d_k
@@ -770,7 +771,7 @@ def compile_deepseek_v41_flash_to_solved_graph(
     if pin_io_bf16:
         for nm in (*spec.input_names, *spec.output_names):
             v = ir_graph.values.get(nm)
-            if v is not None and v.source_dtype in (torch.bfloat16, torch.float16, torch.float32):
+            if v is not None and v.source_dtype in (torch.bfloat16, torch.float16):
                 pinned[nm] = bf16_state
     if pin_layer_boundaries:
         for nm in spec.layer_boundary_edges:

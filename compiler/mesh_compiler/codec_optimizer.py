@@ -303,11 +303,14 @@ def optimize_network_codecs(
     from .native_frontier import allocate_frontiers
     resource = cost_objective if callable(cost_objective) else lambda x: float(getattr(x, cost_objective))
     total_p = sum(map(_spec_elems, layers))
-    byte_cap = node.total_dram_bytes
+    base_dram = (
+        sum(float(n.total_dram_bytes) for n in cluster.nodes.values())
+        if (cluster is not None and getattr(cluster, "nodes", None))
+        else float(node.total_dram_bytes)
+    )
+    byte_cap = float(max_total_bytes) if max_total_bytes is not None else base_dram
     if vram_headroom_frac is not None:
-        byte_cap = min(byte_cap, node.total_dram_bytes * vram_headroom_frac)
-    if max_total_bytes is not None:
-        byte_cap = min(byte_cap, max_total_bytes)
+        byte_cap = min(byte_cap, base_dram * vram_headroom_frac)
     if max_avg_bpe is not None:
         byte_cap = min(byte_cap, total_p * max_avg_bpe / 8)
     def axes(c):
