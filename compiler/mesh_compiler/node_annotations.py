@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from .codec_algebra import BilinearPairSpec, CodecExpr, OrthoBasis
     from .codec_micro_ir import CodecTransducerSpec
     from .codec_types import ExecCodomain
-    from .contract_ir import StreamingSoftmaxContract, TensorAtom
+    from .contract_ir import IndexGatherSpec, StreamingSoftmaxContract, TensorAtom
     from .graph_lowering_dp import PhysicalEdgeRepr
     from .fabric_flow_ir import CollectiveExecutionPlan, ClusterCollectiveSpec, Placement, TileTransferEdge
     from .tile_monoid_ir import DualViewPayloadMorphism, IndirectTileDomain, ParetoTilePlan
@@ -106,7 +106,7 @@ class NodeAnnotations:
     has_bias: bool | None = None
     has_nonuniform_gamma: bool | None = None
     in_hadamard_basis: bool | None = None
-    index_gather: bool | None = None
+    index_gather: bool | IndexGatherSpec | None = None
     inv_rms_only: bool | None = None
     inverse: bool | None = None
     is_bias_add: bool | None = None

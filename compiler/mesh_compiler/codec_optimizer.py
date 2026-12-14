@@ -50,6 +50,10 @@ class LayerCodecSpec:
     partner_bases: tuple[OrthoBasis, ...] = ()
     preserve_sink: int = 0
     carry_choices: tuple[CodecExpr, ...] = ()
+    min_bpe: float = 0.0
+    max_bpe: float | None = None
+    extra_candidates: tuple[CodecExpr, ...] = ()
+    role: str = ""
 
 @dataclass(frozen=True)
 class LayerCodecCandidate:
@@ -122,9 +126,13 @@ def _build_layer_frontier(
             energies = None
         rr = "ldlq" if (spec.has_hessian or spec.hessian_64 is not None) else "rtn"
         cands = [pt.expr for pt in candidates(node, kt, depth_L)]
+    if spec.extra_candidates:
+        cands = list(dict.fromkeys((*cands, *spec.extra_candidates)))
     if spec.is_recurrent or spec.error_feedback:
         carries = spec.carry_choices or tuple(dict.fromkeys(cands))
         cands = (RecurrentCarryCodec(base, carry) for base in tuple(cands) for carry in carries)
+    if spec.max_bpe is not None and float(spec.min_bpe) > float(spec.max_bpe) + 1e-9:
+        raise ValueError(f"Contradictory bpe bounds on {spec.name!r}: min_bpe={spec.min_bpe} > max_bpe={spec.max_bpe}")
     pts, stable = [], []
     for ex in cands:
         mom = ca.evaluate_operator_moments(ex, channel_energies=energies, tensor_moments=tm, partner_bases=spec.partner_bases, k_dim=spec.k)
@@ -142,6 +150,16 @@ def _build_layer_frontier(
     if not stable:
         msg = f"lyapunov_unstable({spec.name}): min_shift={min((p.lyapunov_shift for p in pts), default=math.inf):.6g} > {max_lyapunov_shift:.6g}"
         raise NoFeasiblePlanError(msg)
+    if spec.min_bpe > 0.0:
+        stable = [c for c in stable if c.bpe >= float(spec.min_bpe) - 1e-9]
+    if spec.max_bpe is not None:
+        stable = [c for c in stable if c.bpe <= float(spec.max_bpe) + 1e-9]
+    if not stable:
+        avail = sorted({round(p.bpe, 3) for p in pts})
+        raise NoFeasiblePlanError(
+            f"sensitivity_floor_infeasible({spec.name}, role={spec.role!r}): "
+            f"required bpe in [{spec.min_bpe}, {spec.max_bpe}], available={avail}"
+        )
     return stable
 
 
@@ -2724,14 +2742,289 @@ def pack_weights_for_solved_graph(
             entries[ename] = PackedWeightEntry(ename, rec_sd_key, sh, nel, eff_label, st.exec_codomain, "fwht64" if (is_had or out_had_basis is not None) else ("rope" if st.is_rope else "identity"), did_fwht, rbytes, pb, abytes, boff, tsoff, EDGE_BUFFER_ALIGN_BYTES, sdt, sc_cnt, s_offsets, cexpr)
     return PackedWeightBundle(str(solved.node_sku), packed, entries, tot_p, tot_r, cursor, tuple(fwht_edges), EDGE_BUFFER_ALIGN_BYTES, tuple(frame_variants_list))
 
+DEFAULT_SENSITIVITY_FLOOR_ROLES: dict[str, float] = {
+    "router": 8.0,
+    "mhc": 16.0,
+    "engram_gate": 8.0,
+    "layer0": 8.0,
+    "lm_head": 8.0,
+    "embed": 8.0,
+    "csa2_indexer": 8.0,
+}
+
+
+def deepseek_floor_candidates(min_bpe: float) -> tuple[CodecExpr, ...]:
+    cands: list[CodecExpr] = []
+    if float(min_bpe) <= 8.0 + 1e-9:
+        cands.extend((
+            ca.OrthoWrap(RAD_FWHT64_BASIS, ca.DiagonalGauge(ca.ATOM_INT8, alpha=0.5, folded_into_norm=True)),
+            ca.ATOM_INT8,
+            ca.ATOM_FP8_E4M3,
+        ))
+    cands.append(ca.ATOM_WIRE_BF16)
+    return tuple(cands)
+
+
+def deepseek_sub4_moe_candidates() -> tuple[CodecExpr, ...]:
+    trit5 = ca.MixedRadixPack(
+        ca.ATOM_INT2, row_pack=1, col_pack=5, base_a=1, base_w=3,
+        q_a_max=1, q_w_max=1, hw_a_bits=8, hw_w_bits=8,
+        carry_free_mma=False, scale_fmt=ScaleFmt.PER_ROW_FP32,
+    )
+    return (
+        ca.OrthoWrap(RAD_FWHT64_BASIS, ca.DiagonalGauge(trit5, alpha=0.5, folded_into_norm=True)),
+        ca.OrthoWrap(
+            RAD_FWHT64_BASIS,
+            ca.DiagonalGauge(ca.SparseOutlierSplit(1, 64, ca.ATOM_FP8_E4M3, trit5), alpha=0.5, folded_into_norm=True),
+        ),
+        ca.OrthoWrap(
+            RAD_FWHT64_BASIS,
+            ca.DiagonalGauge(ca.SparseOutlierSplit(2, 64, ca.ATOM_FP8_E4M3, trit5), alpha=0.5, folded_into_norm=True),
+        ),
+        ca.OrthoWrap(
+            RAD_FWHT64_BASIS,
+            ca.DiagonalGauge(
+                ca.StreamLutCode(
+                    bits_per_index=2, group_dim=1, stages=1, codebook_codomain=ExecCodomain.I8,
+                    dyadic_default=True, lattice_coset="e8", entropy_wrap="mealy_rans",
+                    block_size=64, scale_fmt=ScaleFmt.PER_ROW_FP32,
+                ),
+                alpha=0.5, folded_into_norm=True,
+            ),
+        ),
+        ca.OrthoWrap(
+            RAD_FWHT64_BASIS,
+            ca.DiagonalGauge(
+                ca.StreamLutCode(
+                    bits_per_index=2, group_dim=1, stages=1, codebook_codomain=ExecCodomain.I8,
+                    dyadic_default=True, lattice_coset="e8", entropy_wrap="rans",
+                    block_size=64, scale_fmt=ScaleFmt.PER_ROW_FP32,
+                ),
+                alpha=0.5, folded_into_norm=True,
+            ),
+        ),
+        ca.OrthoWrap(
+            RAD_FWHT64_BASIS,
+            ca.DiagonalGauge(
+                ca.StreamLutCode(
+                    bits_per_index=2, group_dim=1, stages=1, codebook_codomain=ExecCodomain.I8,
+                    dyadic_default=True, block_size=64, scale_fmt=ScaleFmt.PER_ROW_FP32,
+                ),
+                alpha=0.5, folded_into_norm=True,
+            ),
+        ),
+    )
+
+
+def apply_sensitivity_floors(
+    layers: Sequence[LayerCodecSpec],
+    *,
+    role_floors: Mapping[str, float] | None = None,
+    moe_expert_bpe_range: tuple[float, float] = (1.6, 2.25),
+) -> list[LayerCodecSpec]:
+    floors = dict(DEFAULT_SENSITIVITY_FLOOR_ROLES)
+    if role_floors:
+        floors.update({str(k): float(v) for k, v in role_floors.items()})
+    moe_lo, moe_hi = float(moe_expert_bpe_range[0]), float(moe_expert_bpe_range[1])
+    moe_cands = deepseek_sub4_moe_candidates()
+    out: list[LayerCodecSpec] = []
+    for s in layers:
+        role = s.role.strip().lower()
+        lname = s.name.lower()
+        if not role:
+            if s.layer_idx == 0 and s.domain == DataDomain.WEIGHT:
+                role = "layer0"
+            elif "lm_head" in lname:
+                role = "lm_head"
+            elif "router" in lname or "gate.weight" in lname:
+                role = "router"
+            elif "mhc" in lname:
+                role = "mhc"
+            elif "engram" in lname and "gate" in lname:
+                role = "engram_gate"
+            elif "indexer" in lname:
+                role = "csa2_indexer"
+            elif "expert" in lname and "shared" not in lname:
+                role = "moe_expert"
+        min_bpe = max(float(s.min_bpe), float(floors.get(role, 0.0)))
+        if s.layer_idx == 0 and s.domain == DataDomain.WEIGHT:
+            min_bpe = max(min_bpe, float(floors.get("layer0", 8.0)))
+        max_bpe = s.max_bpe
+        extra = list(s.extra_candidates)
+        if min_bpe >= 8.0:
+            extra.extend(deepseek_floor_candidates(min_bpe))
+        elif role == "moe_expert":
+            min_bpe = max(min_bpe, moe_lo)
+            max_bpe = min(float(max_bpe), moe_hi) if max_bpe is not None else moe_hi
+            extra.extend(moe_cands)
+        out.append(replace(s, role=role, min_bpe=min_bpe, max_bpe=max_bpe, extra_candidates=tuple(dict.fromkeys(extra))))
+    return out
+
+
+@dataclass(frozen=True)
+class QuantizedWeightArtifact:
+    packed_u8: torch.Tensor
+    stream_offsets: tuple[tuple[str, int, int], ...]
+    w_hat: torch.Tensor
+    diag_gauge: torch.Tensor
+    codec_expr: CodecExpr
+    raw_bytes: int
+    packed_bytes: int
+    realized_bpe: float
+    snr_db: float
+    rel_rmse: float
+
+
+def _ldlq_block64_compensate(
+    w_rot: torch.Tensor,
+    h_rot: torch.Tensor,
+    core_expr: CodecExpr,
+    *,
+    damp_frac: float = 0.15,
+) -> torch.Tensor:
+    n, k = int(w_rot.shape[0]), int(w_rot.shape[1])
+    nb = k // 64
+    fb = _ldlq_fb(h_rot, nb, damp_frac, w_rot.device)
+    work = w_rot.reshape(n, nb, 64).clone()
+    if isinstance(core_expr, ca.SparseOutlierSplit) and core_expr.k_outliers > 0:
+        bulk_w, top_idx, top_vals = _separate_topk(w_rot, 64, int(core_expr.k_outliers))
+        bulk_q = _ldlq_block64_compensate(bulk_w, h_rot, core_expr.bulk, damp_frac=damp_frac)
+        return bulk_q.reshape(n, nb, 64).scatter(-1, top_idx, top_vals).reshape(n, k)
+    if isinstance(core_expr, ca.MixedRadixPack):
+        rads = core_expr.effective_radices
+        qmax = max(1, (min(rads) - 1) // 2) if rads else max(1, int(core_expr.q_w_max))
+        sc = (work.abs().amax(dim=-1) / float(qmax)).clamp_min(1e-8)
+        inv_s = 1.0 / sc
+        q_out = torch.empty_like(work)
+        for j in range(64):
+            col = work[:, :, j]
+            qv = torch.round(col * inv_s).clamp(-float(qmax), float(qmax)) * sc
+            q_out[:, :, j] = qv
+            if j + 1 < 64:
+                work[:, :, j + 1 :] -= (col - qv).unsqueeze(-1) * fb[:, j, j + 1 :].unsqueeze(0)
+        return q_out.reshape(n, k)
+    if isinstance(core_expr, ca.StreamLutCode):
+        levels = (STREAM_I8_LEVELS if core_expr.codebook_codomain == ExecCodomain.I8 else STREAM_F32_LEVELS)[int(core_expr.bits_per_index)]
+        cb = torch.tensor(levels, dtype=torch.float32, device=w_rot.device)
+        q_out, _, _ = quantize_block64_ldlq(w_rot, h_rot, bits=int(core_expr.bits_per_index), codebook=cb.tolist(), damp_frac=damp_frac)
+        return q_out
+    if isinstance(core_expr, ca.CodecAtom):
+        if core_expr.kind == AtomKind.FP4_E2M1:
+            wd, wsc, wg = quantize_nvfp4_ldlq_2d(w_rot, h_rot, damp_frac=damp_frac)
+            return (
+                torch.tensor(_FP4_LUT, dtype=torch.float32, device=w_rot.device)[_unpack_nib4(wd, n, k // 16, 16)]
+                * wsc.view(torch.float8_e4m3fn).to(torch.float32).reshape(n, k // 16, 1)
+                * float(wg.item())
+            ).reshape(n, k)
+        bits_map = {AtomKind.INT2: 2, AtomKind.INT4: 4, AtomKind.INT6: 6, AtomKind.INT8: 8}
+        if core_expr.kind in bits_map:
+            q_out, _, _ = quantize_block64_ldlq(w_rot, h_rot, bits=bits_map[core_expr.kind], damp_frac=damp_frac)
+            return q_out
+    return w_rot
+
+
+def quantize_weight_fwht_diag_ldlq(
+    weight: torch.Tensor,
+    codec_expr: CodecExpr,
+    *,
+    act_rms: torch.Tensor | None = None,
+    hessian_64: torch.Tensor | None = None,
+    damp_frac: float = 0.15,
+    alpha: float = 0.5,
+    align_bytes: int = EDGE_BUFFER_ALIGN_BYTES,
+) -> QuantizedWeightArtifact:
+    from .eager_guard import allow_compiler_frontend
+    with allow_compiler_frontend("codec_optimizer.quantize_weight_fwht_diag_ldlq"):
+        if weight.ndim != 2:
+            raise ValueError(f"quantize_weight_fwht_diag_ldlq expects 2D weight [N, K], got {tuple(weight.shape)}")
+        wf = weight.detach().to(torch.float32).contiguous()
+        n, k = int(wf.shape[0]), int(wf.shape[1])
+        raw_bytes = int(weight.numel() * weight.element_size())
+        unw = codec_expr.unwrap_transforms()
+        has_diag = bool(unw.gauges)
+        ortho_steps = tuple(
+            (tr.basis, bool(tr.is_transposed))
+            for tr in unw.outer_to_inner
+            if isinstance(tr, ca.OrthoWrap) and tr.basis != ca.IDENTITY_BASIS and tr.basis.kind != OrthoKind.NONE
+        )
+        if (ortho_steps or hessian_64 is not None) and (k % 64) != 0:
+            raise ValueError(f"FWHT64/LDLQ requires K divisible by 64, got shape {(n, k)}")
+        if has_diag:
+            if act_rms is not None and hessian_64 is not None:
+                d, _ = solve_optimal_diagonal_gauge(wf, act_rms, hessian_64=hessian_64)
+            elif act_rms is not None:
+                d, _ = solve_diagonal_gauge(wf, act_rms, alpha=alpha, max_ratio=8.0)
+            else:
+                chan_rms = wf.pow(2).mean(dim=0).sqrt().clamp_min(1e-6)
+                geo = torch.exp(chan_rms.log().mean())
+                d = (geo / chan_rms).pow(alpha).clamp(0.125, 8.0).to(torch.float32).contiguous()
+        else:
+            d = torch.ones((k,), dtype=torch.float32, device=wf.device)
+        w_work = (wf * d.unsqueeze(0)).contiguous()
+        for basis, tr_inv in ortho_steps:
+            w_work = _apply_ortho_torch(w_work, basis, inverse=tr_inv)
+        if hessian_64 is not None and (k % 64) == 0:
+            nb = k // 64
+            h = hessian_64.detach().to(dtype=torch.float32, device=wf.device)
+            h = h.unsqueeze(0).expand(nb, 64, 64) if h.ndim == 2 else h
+            inv_d = (1.0 / d).reshape(nb, 64)
+            h_rot = h * inv_d.unsqueeze(2) * inv_d.unsqueeze(1)
+            for basis, tr_inv in ortho_steps:
+                h_rot = _apply_ortho_torch(h_rot, basis, inverse=tr_inv)
+                h_rot = _apply_ortho_torch(h_rot.transpose(-2, -1).contiguous(), basis, inverse=tr_inv).transpose(-2, -1).contiguous()
+            w_work = _ldlq_block64_compensate(w_work, h_rot, unw.core, damp_frac=damp_frac)
+        streams: dict[str, torch.Tensor] = {}
+        w_hat_rot = _pack_streams_recursive(w_work, unw.core, "", streams, absorb_fwht64=False)
+        ordered = [
+            sp.name for sp in lower_codec_expr(unw.core, direction=Direction.DECODE, skip_fwht=True).inputs
+            if not sp.is_scalar and sp.name in streams
+        ]
+        ordered.extend(k_nm for k_nm in streams if k_nm not in ordered)
+        cursor, offsets, chunks = 0, [], []
+        for nm in ordered:
+            raw_u8 = streams[nm].contiguous().view(torch.uint8).reshape(-1)
+            off, sz = align_up_bytes(cursor, align_bytes), int(raw_u8.numel())
+            offsets.append((nm, off, sz))
+            chunks.append((off, raw_u8))
+            cursor = off + max(align_bytes, align_up_bytes(sz, align_bytes))
+        buf = torch.zeros((cursor,), dtype=torch.uint8, device=wf.device)
+        for off, raw_u8 in chunks:
+            if raw_u8.numel() > 0:
+                buf[off : off + int(raw_u8.numel())].copy_(raw_u8)
+        w_hat = w_hat_rot
+        for basis, tr_inv in reversed(ortho_steps):
+            w_hat = _apply_ortho_torch(w_hat, basis, inverse=not tr_inv)
+        w_hat = (w_hat / d.unsqueeze(0)).contiguous()
+        err2 = float((wf - w_hat).pow(2).sum().item())
+        sig2 = float(wf.pow(2).sum().item())
+        rel_rmse = math.sqrt(err2 / max(sig2, 1e-18)) if sig2 > 0.0 else 0.0
+        snr_db = 99.0 if err2 <= 1e-18 else 10.0 * math.log10(max(sig2, 1e-18) / err2)
+        packed_bytes = sum(int(t.numel() * t.element_size()) for t in streams.values())
+        realized_bpe = (8.0 * float(packed_bytes)) / float(max(1, n * k))
+        return QuantizedWeightArtifact(
+            packed_u8=buf,
+            stream_offsets=tuple(offsets),
+            w_hat=w_hat,
+            diag_gauge=d,
+            codec_expr=codec_expr,
+            raw_bytes=raw_bytes,
+            packed_bytes=packed_bytes,
+            realized_bpe=realized_bpe,
+            snr_db=snr_db,
+            rel_rmse=rel_rmse,
+        )
+
+
 __all__ = [
-    "SYM_UNIFORM_16", "LayerCodecAssignment", "LayerCodecCandidate", "LayerCodecSpec",
+    "DEFAULT_SENSITIVITY_FLOOR_ROLES", "SYM_UNIFORM_16", "LayerCodecAssignment", "LayerCodecCandidate", "LayerCodecSpec",
     "NetworkCodecPlan", "NoFeasiblePlanError", "OnlineActivationStats", "PackedWeightBundle", "PackedWeightEntry",
-    "absorb_fwht64_into_linear_weight", "compute_depthwise_sensitivity",
+    "QuantizedWeightArtifact",
+    "absorb_fwht64_into_linear_weight", "apply_sensitivity_floors", "compute_depthwise_sensitivity",
+    "deepseek_floor_candidates", "deepseek_sub4_moe_candidates",
     "dequant_packed_codec_expr", "fwht64_antithetic_torch", "fwht64_blocks",
     "measure_1d_norm_moments", "measure_2d_operand_moments", "measure_nax_contraction_moments", "measure_operand_moments",
     "optimize_network_codecs", "pack_codec_streams_for_micro_ir",
     "pack_log_range_1d", "pack_residual_svd_mmse", "pack_weights_for_solved_graph",
-    "quantize_block64_ldlq", "quantize_nvfp4_2d", "quantize_nvfp4_ldlq_2d",
+    "quantize_block64_ldlq", "quantize_nvfp4_2d", "quantize_nvfp4_ldlq_2d", "quantize_weight_fwht_diag_ldlq",
     "solve_diagonal_gauge", "solve_optimal_diagonal_gauge", "unpack_log_range_1d",
 ]
