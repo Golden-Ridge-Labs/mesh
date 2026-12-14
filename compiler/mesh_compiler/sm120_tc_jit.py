@@ -1600,7 +1600,7 @@ def _emit_unified_tc_gemm(
                     meta_strata.append({"si": si, "kind": "codec_nvfp4", "k0": k0, "kl": kl, "pfx": pfx, "bk": s_bk_n, "s_dec_fn": s_dec_fn, "b_dec": ", ".join(w_call), "use_raw": use_raw, "raw_sp": raw_sp, "raw_v4": raw_v4, "s_braw_v4": s_braw_v4, "stage_v4": st_b // 16, "nv_sc_e": nv_sc_e, "nv_sc_k": nv_sc_k})
                 else:
                     has_bf16_mma = True
-                    helpers.append(emit_codec_cuda(s_micro, s_dec_fn))
+                    helpers.append(_emit_codec_cuda_for_codomain(s_micro, s_dec_fn, codomain=ExecCodomain.F32))
                     w_p, w_call = cuda_codec_params_and_call_args(s_micro, pfx, f"(int64_t)n_row * {kl // s_bk} + k_tile", "k_tile", row_idx_expr="n_row", ptr_overrides=ptr_ov, stream_paths=stream_paths, stream_path=st.stream_path)
                     params.extend(w_p)
                     s_braw_v4 = (eff_bn * raw_v4) if use_raw else smem_b_bf16_v4

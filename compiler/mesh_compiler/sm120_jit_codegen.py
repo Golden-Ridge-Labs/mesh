@@ -765,7 +765,7 @@ def _emit_indirect_grouped_moe_kernel(
 
     if weight_micro is not None:
         codec_fn = f"{kernel_name}_decode_w"
-        extra_h.append(emit_codec_cuda(weight_micro, codec_fn))
+        extra_h.append(emit_codec_cuda(weight_micro, codec_fn, codomain=ExecCodomain.F32))
         w_params, g_args = _cuda_codec_params_and_call_args(weight_micro, "W_", "blk_idx_gate", "static_cast<int64_t>(kb)")
         _, u_args = _cuda_codec_params_and_call_args(weight_micro, "W_", "blk_idx_up", "static_cast<int64_t>(kb)")
         feats.extend(["grouped_moe_codec_micro_ir", f"codec_bpe:{weight_micro.effective_bpe:.3f}", "sparse_2d_tile_tasks"])
@@ -3552,7 +3552,7 @@ def _emit_page_kernel(prog, ep_ops, name, mode, *, plan: ParetoTilePlan | None =
     def bind(page, buf, direction):
         layout = page.layout
         fn = name + "_page_" + buf
-        helpers.append(emit_page_cuda(page, fn, direction))
+        helpers.append(emit_page_cuda(page, fn, direction, codomain=ExecCodomain.F32))
         return fn, f"{buf} + size_t(block / {layout.blocks_per_page}) * {layout.page_bytes}, block % {layout.blocks_per_page}"
 
     pair = ("a", "b")
@@ -4180,13 +4180,13 @@ def emit_sm120_wire_codec_kernels(wire_codec: CodecExpr, *, page_bytes: int = 40
 
     pk = _mk(
         "wire_pack", [("const uint16_t* __restrict__ X", "X", "ptr"), ("uint8_t* __restrict__ PAGES", "PAGES", "ptr"), ("int32_t total_elems", "total_elems", "i32"), *enc_aux_params],
-        emit_codec_page_pack_cuda(expr, f"sm120_wire_pack_{wname}_blk", page_bytes=page_bytes, skip_fwht=skip_fwht), "PAGES",
+        emit_codec_page_pack_cuda(expr, f"sm120_wire_pack_{wname}_blk", page_bytes=page_bytes, skip_fwht=skip_fwht, codomain=ExecCodomain.F32), "PAGES",
         ["        float a = (i0 < total_elems) ? bf16_to_f32(X[i0]) : 0.0f, bb = (i1 < total_elems) ? bf16_to_f32(X[i1]) : 0.0f;",
          f"        sm120_wire_pack_{wname}_blk(a, bb, pg_ptr, static_cast<uint32_t>(b), static_cast<uint32_t>(lane){enc_aux_sfx});"],
     )
     up = _mk(
         "wire_unpack", [("const uint8_t* __restrict__ PAGES", "PAGES", "ptr"), ("uint16_t* __restrict__ O", "O", "ptr"), ("int32_t total_elems", "total_elems", "i32"), *dec_aux_params],
-        emit_codec_page_unpack_cuda(expr, f"sm120_wire_unpack_{wname}_blk", page_bytes=page_bytes, skip_fwht=skip_fwht), "O",
+        emit_codec_page_unpack_cuda(expr, f"sm120_wire_unpack_{wname}_blk", page_bytes=page_bytes, skip_fwht=skip_fwht, codomain=ExecCodomain.F32), "O",
         ["        float oa = 0.0f, ob = 0.0f;",
          f"        sm120_wire_unpack_{wname}_blk(pg_ptr, static_cast<uint32_t>(b), static_cast<uint32_t>(lane), oa, ob{dec_aux_sfx});",
          "        if (i0 < total_elems) O[i0] = f32_to_bf16_rn(oa); if (i1 < total_elems) O[i1] = f32_to_bf16_rn(ob);"],
