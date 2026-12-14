@@ -347,7 +347,18 @@ class ExtractedExpr:
         return f"{self.op}({', '.join(args)})" if args else self.op
 
     def contains_op(self, op_name: RewriteOp) -> bool:
-        return self.op == op_name or any(c.contains_op(op_name) for c in self.children)
+        stack = [self]
+        seen: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            cid = id(cur)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            if cur.op == op_name:
+                return True
+            stack.extend(cur.children)
+        return False
 
 
 @dataclass(frozen=True)
@@ -813,7 +824,7 @@ class EGraph:
             if not changed: break
         return res_best[self.find(root_eid)]
 
-    def extract_with_model(self, root_eid: int, cost_model: FabricCodecCostModel) -> tuple[float, ExtractedExpr, tuple[EquivalenceWitness, ...]]:
+    def _solve_best_with_model(self, cost_model: FabricCodecCostModel) -> dict[int, tuple[float, ENode, float, int]]:
         best: dict[int, tuple[float, ENode, float, int]] = {}
         for _ in range(max(4, len(self._classes) + 4)):
             changed = False
@@ -826,13 +837,29 @@ class EGraph:
                             ct, depth = nc + sum(best[c][0] for c in cids), 1 + max((best[c][3] for c in cids), default=0)
                             if (prev := best.get(cid)) is None or ct < prev[0] or (ct == prev[0] and depth < prev[3]): best[cid], changed = (ct, nd, nc, depth), True
             if not changed: break
+        return best
+
+    def extract_with_model(
+        self, root_eid: int, cost_model: FabricCodecCostModel, *,
+        _best: dict[int, tuple[float, ENode, float, int]] | None = None,
+        _memo: dict[int, ExtractedExpr] | None = None,
+    ) -> tuple[float, ExtractedExpr, tuple[EquivalenceWitness, ...]]:
+        best = _best if _best is not None else self._solve_best_with_model(cost_model)
         rcid = self.find(root_eid)
         best.setdefault(rcid, (math.inf, self._classes[rcid][0], math.inf, 1))
         visited, seen_w = set(), set()
+        memo: dict[int, ExtractedExpr] = _memo if _memo is not None else {}
 
         def _build(eid: int, stack: frozenset[int]) -> ExtractedExpr:
-            cid = self.find(eid); visited.add(cid); tot, nd, nc, _ = best[cid]
-            return ExtractedExpr(nd.op, () if cid in stack else tuple(_build(c, stack | {cid}) for c in nd.children), _payload_as_pairs(nd.payload), cid, nc, tot)
+            cid = self.find(eid); visited.add(cid)
+            if cid not in stack and (cached := memo.get(cid)) is not None:
+                return cached
+            tot, nd, nc, _ = best[cid]
+            in_cycle = cid in stack
+            res = ExtractedExpr(nd.op, () if in_cycle else tuple(_build(c, stack | {cid}) for c in nd.children), _payload_as_pairs(nd.payload), cid, nc, tot)
+            if not in_cycle:
+                memo[cid] = res
+            return res
 
         tree = _build(rcid, frozenset())
         out_ws: list[EquivalenceWitness] = []
@@ -1888,10 +1915,14 @@ def canonicalize_graph_via_egraph(
     extracted_trees: dict[str, ExtractedExpr] = {}
     all_witnesses: list[EquivalenceWitness] = []
     seen_w: set[EquivalenceWitness] = set()
+    shared_best = eg_final._solve_best_with_model(eff_cm) if eff_cm is not None else None
+    shared_memo: dict[int, ExtractedExpr] = {}
     for rnm in root_vals:
         if rnm in final_val_eids:
             if eff_cm is not None:
-                rcost, rtree, rws = eg_final.extract_with_model(final_val_eids[rnm], eff_cm)
+                rcost, rtree, rws = eg_final.extract_with_model(
+                    final_val_eids[rnm], eff_cm, _best=shared_best, _memo=shared_memo,
+                )
                 extracted_roots.append((rnm, rtree.op, float(rcost)))
                 extracted_trees[rnm] = rtree
                 for w in rws:
@@ -1906,14 +1937,23 @@ def canonicalize_graph_via_egraph(
 
     # Lower extracted global rewrites end-to-end when the extracted tree strictly rewrites a global pattern
     _GLOBAL_REWRITE_OPS = frozenset({RewriteOp.REDUCESCATTER_SUM, RewriteOp.DOT_REL_ROPE, RewriteOp.REPLICATED_SUBGRAPH, RewriteOp.SCALE_FACTOR})
-    def _has_global_rewrite(t: ExtractedExpr) -> bool:
-        if t.op in _GLOBAL_REWRITE_OPS:
-            return True
-        if t.op in (RewriteOp.ALLGATHER, RewriteOp.EP_DISPATCH) and any(c.op in (RewriteOp.SOFTCAP, RewriteOp.QUANT, RewriteOp.QUANT_NVFP4) for c in t.children):
-            return True
-        return any(_has_global_rewrite(c) for c in t.children)
+    def _has_global_rewrite(t: ExtractedExpr, seen: set[int]) -> bool:
+        stack = [t]
+        while stack:
+            cur = stack.pop()
+            cid = id(cur)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            if cur.op in _GLOBAL_REWRITE_OPS:
+                return True
+            if cur.op in (RewriteOp.ALLGATHER, RewriteOp.EP_DISPATCH) and any(c.op in (RewriteOp.SOFTCAP, RewriteOp.QUANT, RewriteOp.QUANT_NVFP4) for c in cur.children):
+                return True
+            stack.extend(cur.children)
+        return False
 
-    if mid_graph is not None and extracted_trees and any(_has_global_rewrite(t) for t in extracted_trees.values()):
+    _global_seen: set[int] = set()
+    if mid_graph is not None and extracted_trees and any(_has_global_rewrite(t, _global_seen) for t in extracted_trees.values()):
         orig_ops_set = {_rewrite_kind(nd) for nd in nodes}
         # Only materialize lowering when the extracted tree actually differs structurally from the input graph
         if any(
