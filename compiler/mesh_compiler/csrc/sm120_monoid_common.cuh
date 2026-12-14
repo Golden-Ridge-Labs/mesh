@@ -493,24 +493,40 @@ __device__ __forceinline__ uint8_t f32_to_ue4m3_rn(float x) {
     return static_cast<uint8_t>(sm120_pack_e4m3x2(x, 0.0f) & 0x7FU);
 }
 
-static constexpr uint32_t kSm120Fp4E2M1F32Bits[8] = {
-    0x00000000U, 0x3F000000U, 0x3F800000U, 0x3FC00000U,
-    0x40000000U, 0x40400000U, 0x40800000U, 0x40C00000U,
-};
+__device__ __forceinline__ uint32_t sm120_fp4_e2m1_f32_bits(uint32_t mag) {
+    switch (mag & 7U) {
+        case 1U: return 0x3F000000U;
+        case 2U: return 0x3F800000U;
+        case 3U: return 0x3FC00000U;
+        case 4U: return 0x40000000U;
+        case 5U: return 0x40400000U;
+        case 6U: return 0x40800000U;
+        case 7U: return 0x40C00000U;
+        default: return 0x00000000U;
+    }
+}
 
-static constexpr uint32_t kSm120Ue4m3SubnormF32Bits[8] = {
-    0x00000000U, 0x3B000000U, 0x3B800000U, 0x3BC00000U,
-    0x3C000000U, 0x3C200000U, 0x3C400000U, 0x3C600000U,
-};
+__device__ __forceinline__ uint32_t sm120_ue4m3_subnorm_f32_bits(uint32_t m) {
+    switch (m & 7U) {
+        case 1U: return 0x3B000000U;
+        case 2U: return 0x3B800000U;
+        case 3U: return 0x3BC00000U;
+        case 4U: return 0x3C000000U;
+        case 5U: return 0x3C200000U;
+        case 6U: return 0x3C400000U;
+        case 7U: return 0x3C600000U;
+        default: return 0x00000000U;
+    }
+}
 
 __device__ __forceinline__ float ue4m3_to_f32_u(uint8_t u) {
     const uint32_t e = (static_cast<uint32_t>(u) >> 3U) & 0xFU, m = static_cast<uint32_t>(u) & 7U;
-    return __uint_as_float((e == 0U) ? kSm120Ue4m3SubnormF32Bits[m] : (((e + 120U) << 23U) | (m << 20U)));
+    return __uint_as_float((e == 0U) ? sm120_ue4m3_subnorm_f32_bits(m) : (((e + 120U) << 23U) | (m << 20U)));
 }
 
 __device__ __forceinline__ float fp4_e2m1_to_f32(uint8_t nib) {
     const uint32_t s = (static_cast<uint32_t>(nib) & 8U) << 28U;
-    return __uint_as_float(s | kSm120Fp4E2M1F32Bits[nib & 7U]);
+    return __uint_as_float(s | sm120_fp4_e2m1_f32_bits(nib & 7U));
 }
 
 __device__ __forceinline__ uint32_t f32_to_fp4_e2m1(float z, float* recon = nullptr) {
@@ -550,7 +566,7 @@ __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
     const uint32_t s = (static_cast<uint32_t>(b) & 0x80U) << 24U;
     const uint32_t e = (static_cast<uint32_t>(b) >> 3U) & 0x0FU;
     const uint32_t m = static_cast<uint32_t>(b) & 0x07U;
-    if (e == 0U) return __uint_as_float(s | kSm120Ue4m3SubnormF32Bits[m]);
+    if (e == 0U) return __uint_as_float(s | sm120_ue4m3_subnorm_f32_bits(m));
     if (e == 15U && m == 7U) return __uint_as_float(0x7FC00000U);
     return __uint_as_float(s | ((e + 120U) << 23U) | (m << 20U));
 }
