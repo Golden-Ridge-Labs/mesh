@@ -2427,7 +2427,7 @@ def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTra
         if not need_bkv64 and prog.indirect_domain is not None and prog.indirect_domain.mode is IndirectMode.PAGED_KV:
             ps = max(1, int(prog.indirect_domain.page_size))
             bkvs = tuple(b for b in bkvs if (b % ps) == 0 or (ps % b) == 0) or ((ps, ps * 2) if ps >= 16 else bkvs)
-        sp_cands = (1,) if is_bwd else (1, 2, 4, 8)
+        sp_cands = (1,) if (is_bwd or is_paged or prog.dual_view_kv is not None) else (1, 2, 4, 8)
         for bkv in (b for b in bkvs if b <= max(64, prog.k)):
             for st in (1, 2, 3):
                 for nsg in (4, 8):
