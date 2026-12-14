@@ -41,7 +41,7 @@ from deepseek_v41_flash_spec import (
     require_sm120_node,
 )
 from mesh_compiler.codec_algebra import (
-    ATOM_INT8,
+    ATOM_FP8_E4M3,
     ATOM_WIRE_BF16,
     CodecExpr,
     DiagonalGauge,
@@ -410,7 +410,7 @@ def quantize_deepseek_v41_flash_aot(
             raise KeyError(f"Missing DP codec assignment for routed MoE expert {ckpt_key!r}")
         if role in DEFAULT_SENSITIVITY_FLOOR_ROLES:
             fl = DEFAULT_SENSITIVITY_FLOOR_ROLES[role]
-            return ATOM_WIRE_BF16 if fl >= 16.0 else OrthoWrap(RAD_FWHT64_BASIS, DiagonalGauge(ATOM_INT8, alpha=0.5, folded_into_norm=True))
+            return ATOM_WIRE_BF16 if fl >= 16.0 else OrthoWrap(RAD_FWHT64_BASIS, DiagonalGauge(ATOM_FP8_E4M3, alpha=0.5, folded_into_norm=True))
         raise KeyError(f"Missing DP codec assignment for weight {ckpt_key!r} (role={role!r})")
 
     artifacts: dict[str, QuantizedWeightArtifact] = {}

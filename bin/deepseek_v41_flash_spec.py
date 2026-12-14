@@ -33,9 +33,12 @@ from mesh_compiler.contract_ir import IndexGatherSpec
 from mesh_compiler.fx_lower import annotate_mesh_ir_with_tile_programs, lift_fx_to_mesh_ir
 from mesh_compiler.graph_lowering_dp import (
     HAD64_BF16_STATE,
+    HAD64_FP8_STATE,
     HAD64_I8_STATE,
     PhysicalEdgeRepr,
     STD_BF16_STATE,
+    STD_FP4_STATE,
+    STD_FP8_STATE,
     SolvedTileGraph,
     compile_to_solved_tile_graph,
 )
@@ -780,7 +783,7 @@ def compile_deepseek_v41_flash_to_solved_graph(
     eff_cands = (
         tuple(candidate_states)
         if candidate_states is not None
-        else (STD_BF16_STATE, HAD64_BF16_STATE, HAD64_I8_STATE)
+        else (STD_BF16_STATE, HAD64_BF16_STATE, HAD64_I8_STATE, STD_FP8_STATE, HAD64_FP8_STATE, STD_FP4_STATE)
     )
     mapped_wc: dict[str, CodecExpr] | None = None
     if weight_codecs:

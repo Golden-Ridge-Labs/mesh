@@ -2921,8 +2921,7 @@ def deepseek_floor_candidates(min_bpe: float) -> tuple[CodecExpr, ...]:
     cands: list[CodecExpr] = []
     if float(min_bpe) <= 8.0 + 1e-9:
         cands.extend((
-            ca.OrthoWrap(RAD_FWHT64_BASIS, ca.DiagonalGauge(ca.ATOM_INT8, alpha=0.5, folded_into_norm=True)),
-            ca.ATOM_INT8,
+            ca.OrthoWrap(RAD_FWHT64_BASIS, ca.DiagonalGauge(ca.ATOM_FP8_E4M3, alpha=0.5, folded_into_norm=True)),
             ca.ATOM_FP8_E4M3,
         ))
     cands.append(ca.ATOM_WIRE_BF16)
@@ -2969,7 +2968,8 @@ def deepseek_dense_candidates() -> tuple[CodecExpr, ...]:
         ca.OrthoWrap(RAD_FWHT64_BASIS, ca.DiagonalGauge(ca.ATOM_FP4_E2M1, alpha=0.5, folded_into_norm=True)),
         ca.OrthoWrap(RAD_FWHT64_BASIS, ca.DiagonalGauge(ca.ATOM_INT4, alpha=0.5, folded_into_norm=True)),
         ca.OrthoWrap(RAD_FWHT64_BASIS, ca.DiagonalGauge(ca.ATOM_INT6, alpha=0.5, folded_into_norm=True)),
-        ca.OrthoWrap(RAD_FWHT64_BASIS, ca.DiagonalGauge(ca.ATOM_INT8, alpha=0.5, folded_into_norm=True)),
+        ca.OrthoWrap(RAD_FWHT64_BASIS, ca.DiagonalGauge(ca.ATOM_FP8_E4M3, alpha=0.5, folded_into_norm=True)),
+        ca.ATOM_FP8_E4M3,
         ca.ATOM_WIRE_BF16,
     )
 
