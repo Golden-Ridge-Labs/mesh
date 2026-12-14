@@ -13,8 +13,9 @@ from .codec_types import BUFFER_ABI, BufferDtype, CombineKind, MicroOpKind, Spar
 
 import math
 import struct
+from enum import StrEnum
 from functools import lru_cache
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -22,6 +23,7 @@ from .hardware_model import air_cache, air_capability_fingerprint
 from .abi_schema import (
     ATOM_SPEC_BY_NAME, FP4_E2M1_MAG as _E2M1_MAG, FP4_E2M1_MID as _E2M1_MID,
     FP4_E2M1_PACKED_2X_U32 as _FP4_PACKED_2X_U32,
+    STREAM_I8_LEVELS as _STREAM_I8_LEVELS,
     SYM_UNIFORM_16_MAG as _SYM_UNIFORM_16_MAG, SYM_UNIFORM_16_MID as _SYM_UNIFORM_16_MID,
     SYM_UNIFORM_4_MAG as _SYM_UNIFORM_4_MAG, SYM_UNIFORM_4_MID as _SYM_UNIFORM_4_MID,
 )
@@ -88,6 +90,7 @@ class DequantAtomOp:
     rans_lut_buf: str | None = None; rans_state_buf: str | None = None; rans_count_buf: str | None = None; mealy_alpha_idx: int = 4
     group_dim: int = 1; mr_col_pack: int = 1; mr_base_w: int = 1; mr_radices: tuple[int, ...] = (); mr_unsigned_dense: bool = False
     ozaki: OzakiCrtCode | None = None
+    swar_storage_packing: str = "direct"
 
 @dataclass(frozen=True)
 class ScaleApplyOp:
@@ -157,6 +160,7 @@ class RadixPackOp:
     mr_unsigned_dense: bool = False; mr_radices: tuple[int, ...] = ()
     base_scale_buf: str | None = None
     scale_block_k: int = 0
+    swar_storage_packing: str = "direct"
 
 @dataclass(frozen=True)
 class RadixUnpackOp:
@@ -456,6 +460,30 @@ class _LowerBuilder:
             scale_k = residual_block_k or (INT8_SCALE_LAYOUTS[expr.scale_fmt][0] if expr.scale_fmt == ScaleFmt.BLK64_FP32 else 0)
             rb = f"{pfx}{'scale' if scale_k else 'rscale'}"
             rv, dv, sv = self.next_ssa("mr_bits"), self.next_ssa("mr_deq"), self.next_ssa("mr_sc")
+            sp_mode = expr.storage_packing
+            if sp_mode == "trit5":
+                self.add_input(BufferSpec(dn, BufferDtype.U8, StreamRole.PAYLOAD, 13 * cp, row_pack_stride=cp))
+                self.add_input(BufferSpec(rb, BufferDtype.F32, StreamRole.SCALE if scale_k else StreamRole.ROW_SCALE, 4 * (1 + int(expr.unsigned_intra_block and not residual_block_k))))
+                scale = ScaleApplyOp(sv, dv, rb, ScaleEncoding.F32, scale_k) if scale_k else ScaleApplyOp(sv, dv, None, ScaleEncoding.NONE, 64, rb, GlobalScaleMode.ROW_F32)
+                self.ops.extend([
+                    LoadBitsOp(rv, dn, 8, Packing.ZERO, 64, signed=False, stratum=pfx.rstrip("_")),
+                    DequantAtomOp(dv, rv, MicroAtom.MIXED_RADIX_I8, None, 0, 243, ExecCodomain.I8, rans_words_buf=dn, mr_col_pack=cp, mr_base_w=bw, swar_storage_packing="trit5"),
+                    scale,
+                ])
+                return sv
+            if sp_mode == "swar_tans":
+                stb, lutb = f"{pfx}tans_states", f"{pfx}tans_lut"
+                self.add_input(BufferSpec(dn, BufferDtype.U32, StreamRole.PAYLOAD, 16 * cp, row_pack_stride=cp))
+                self.add_input(BufferSpec(stb, BufferDtype.U32, StreamRole.RANS_STATE, 4 * cp, row_pack_stride=cp))
+                self.add_input(BufferSpec(lutb, BufferDtype.U32, StreamRole.RANS_LUT, 128))
+                self.add_input(BufferSpec(rb, BufferDtype.F32, StreamRole.SCALE if scale_k else StreamRole.ROW_SCALE, 4 * (1 + int(expr.unsigned_intra_block and not residual_block_k))))
+                scale = ScaleApplyOp(sv, dv, rb, ScaleEncoding.F32, scale_k) if scale_k else ScaleApplyOp(sv, dv, None, ScaleEncoding.NONE, 64, rb, GlobalScaleMode.ROW_F32)
+                self.ops.extend([
+                    LoadBitsOp(rv, dn, 32, Packing.ZERO, 64, signed=False, stratum=pfx.rstrip("_")),
+                    DequantAtomOp(dv, rv, MicroAtom.MIXED_RADIX_I8, None, 0, 32, ExecCodomain.I8, rans_words_buf=dn, rans_lut_buf=lutb, rans_state_buf=stb, mr_col_pack=cp, mr_base_w=bw, swar_storage_packing="swar_tans"),
+                    scale,
+                ])
+                return sv
             self.add_input(BufferSpec(dn, BufferDtype.I8, StreamRole.PAYLOAD, 64, row_pack_stride=cp))
             self.add_input(BufferSpec(rb, BufferDtype.F32, StreamRole.SCALE if scale_k else StreamRole.ROW_SCALE, 4 * (1 + int(expr.unsigned_intra_block and not residual_block_k))))
             scale = ScaleApplyOp(sv, dv, rb, ScaleEncoding.F32, scale_k) if scale_k else ScaleApplyOp(sv, dv, None, ScaleEncoding.NONE, 64, rb, GlobalScaleMode.ROW_F32)
@@ -590,6 +618,8 @@ class _LowerBuilder:
             ))
             return qo
         if isinstance(expr, MixedRadixPack):
+            if expr.storage_packing != "direct":
+                raise NotImplementedError(f"TODO: GPU RadixPackOp encode for storage_packing={expr.storage_packing!r}; use AOT pack_trit5_bytes / pack_swar_tans_block")
             ob, ro = f"{pfx}data", self.next_ssa("rpack")
             if not expr.carry_free_mma:
                 cb = int(expr.hw_w_bits)
@@ -1492,6 +1522,8 @@ class AirSsaBackend:
         return (as_s, ps, i0, i1)
 
     def dequant_atom(self, op: DequantAtomOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
+        if op.swar_storage_packing != "direct":
+            raise NotImplementedError(f"TODO: AirSsaBackend does not implement SM 120 SWAR storage_packing={op.swar_storage_packing!r}")
         sa, sb, va, vb, ak, gd = src[0], src[1], f"%{q}_a", f"%{q}_b", op.atom_kind, max(1, int(op.group_dim))
         if self.codomain == ExecCodomain.I8:
             if ak == MicroAtom.ZERO: out.append(f"  {va} = add i8 0, 0\n  {vb} = add i8 0, 0")
@@ -2881,17 +2913,633 @@ class AirSsaBackend:
         return src
 
 
-# 4. Thin SM120 CUDA Backend (calls sm120_monoid_common.cuh primitives directly)
+# 4. SM120 FFMA-vs-IMAD Cost Model, SWAR <2.25bpw->mr2x2 Bridge & Thin SM120 CUDA Backend
+SM120_FP32_ONLY_LANES: float = 64.0
+SM120_SHARED_FP32_INT_LANES: float = 64.0
+SM120_TOTAL_ALU_LANES: float = SM120_FP32_ONLY_LANES + SM120_SHARED_FP32_INT_LANES
+
+
+class CudaAluMode(StrEnum):
+    """SM 120 narrow-integer arithmetic pipe lowering mode."""
+    FFMA_MANTISSA = "ffma_mantissa"
+    IMAD_NATIVE = "imad_native"
+    INTERLEAVED = "interleaved"
+
+
+@dataclass(frozen=True)
+class CudaAluChainProfile:
+    """Analytical profile of a narrow-integer dependency chain for SM 120 ALU pipe selection."""
+    chain_len: int
+    num_independent_streams: int = 1
+    max_operand_bits: int = 16
+    boundary_bitops: int = 0
+    splice_strip_ops: int = 2
+    has_exact_mantissa_const: bool = True
+    needs_signed: bool = False
+    existing_fp32_ops: int = 0
+    existing_int_ops: int = 0
+
+
+@dataclass(frozen=True)
+class CudaAluCostDecision:
+    """Result of SM 120 dual-pipe (64 FP32-only + 64 shared FP32/IMAD) ALU cost model."""
+    mode: CudaAluMode
+    cycles_ffma: float
+    cycles_imad: float
+    cycles_interleaved: float
+    ffma_streams: int
+    imad_streams: int
+    reason: str
+
+
+def _sm120_dual_pipe_cycles(n_fp32: float, n_int32: float) -> float:
+    return max(n_int32 / SM120_SHARED_FP32_INT_LANES, (n_fp32 + n_int32) / SM120_TOTAL_ALU_LANES)
+
+
+def select_cuda_alu_mode(
+    profile: CudaAluChainProfile,
+    *,
+    policy: CudaAluMode | str = "auto",
+) -> CudaAluCostDecision:
+    """Select SM 120 ALU lowering mode: pure mantissa-form FFMA, native IMAD, or interleaved FFMA+IMAD.
+
+    SM 120 exposes 128 ALU lanes/SM: 64 FP32-only + 64 shared FP32/IMAD.
+    Mantissa-form FFMA (`0x4B000000 | x` unsigned, `0x4B400000 + x` signed) moves chained
+    narrow (`<= 24-bit` unsigned / `<= 23-bit` signed) integer ops onto the 128-wide FP32 pool
+    while paying `splice_strip_ops` INT32 ops only at chain boundaries.
+    """
+    streams = max(1, int(profile.num_independent_streams))
+    chain = max(0, int(profile.chain_len))
+    bnd = max(0, int(profile.boundary_bitops))
+    c_ss = max(0, int(profile.splice_strip_ops))
+    f0 = float(max(0, int(profile.existing_fp32_ops)))
+    i0 = float(max(0, int(profile.existing_int_ops)))
+    max_bits = 23 if profile.needs_signed else 24
+    ffma_legal = bool(profile.has_exact_mantissa_const) and (int(profile.max_operand_bits) <= max_bits) and (chain > 0)
+
+    ni_imad = i0 + float(streams * (bnd + chain))
+    nf_imad = f0
+    cyc_imad = _sm120_dual_pipe_cycles(nf_imad, ni_imad)
+    ops_imad = nf_imad + ni_imad
+
+    if ffma_legal:
+        ni_ffma = i0 + float(streams * (bnd + c_ss))
+        nf_ffma = f0 + float(streams * chain)
+        cyc_ffma = _sm120_dual_pipe_cycles(nf_ffma, ni_ffma)
+        ops_ffma = nf_ffma + ni_ffma
+    else:
+        cyc_ffma = math.inf
+        ops_ffma = math.inf
+
+    cyc_inter = math.inf
+    ops_inter = math.inf
+    best_k = 0
+    if ffma_legal and streams >= 2:
+        for k_f in range(1, streams):
+            k_i = streams - k_f
+            ni_k = i0 + float(streams * bnd + k_f * c_ss + k_i * chain)
+            nf_k = f0 + float(k_f * chain)
+            ck = _sm120_dual_pipe_cycles(nf_k, ni_k)
+            ok = nf_k + ni_k
+            if (ck < cyc_inter - 1e-12) or (abs(ck - cyc_inter) <= 1e-12 and ok < ops_inter):
+                cyc_inter, ops_inter, best_k = ck, ok, k_f
+
+    pol = str(policy).strip().lower()
+    if pol != "auto":
+        req = CudaAluMode(pol)
+        if req == CudaAluMode.IMAD_NATIVE:
+            return CudaAluCostDecision(req, cyc_ffma, cyc_imad, cyc_inter, 0, streams, "explicit_policy:imad_native")
+        if req == CudaAluMode.FFMA_MANTISSA:
+            if not ffma_legal:
+                raise ValueError(f"Requested FFMA_MANTISSA is illegal for profile={profile!r} (max_bits={max_bits})")
+            return CudaAluCostDecision(req, cyc_ffma, cyc_imad, cyc_inter, streams, 0, "explicit_policy:ffma_mantissa")
+        if req == CudaAluMode.INTERLEAVED:
+            if not ffma_legal or streams < 2:
+                raise ValueError(f"Requested INTERLEAVED requires ffma_legal and num_independent_streams >= 2, got profile={profile!r}")
+            kf = best_k if best_k > 0 else max(1, streams // 2)
+            return CudaAluCostDecision(req, cyc_ffma, cyc_imad, cyc_inter, kf, streams - kf, "explicit_policy:interleaved")
+        raise NotImplementedError(f"TODO: unsupported CudaAluMode policy={policy!r}")
+
+    if not ffma_legal:
+        return CudaAluCostDecision(CudaAluMode.IMAD_NATIVE, cyc_ffma, cyc_imad, cyc_inter, 0, streams, "imad_required_wide_or_non_exact")
+
+    candidates: list[tuple[float, float, int, CudaAluMode, int, int, str]] = [
+        (cyc_imad, ops_imad, 0, CudaAluMode.IMAD_NATIVE, 0, streams, f"imad_wins(L={chain},B={bnd},S={streams})"),
+        (cyc_ffma, ops_ffma, 2, CudaAluMode.FFMA_MANTISSA, streams, 0, f"ffma_mantissa_wins(L={chain},B={bnd},S={streams})"),
+    ]
+    if best_k > 0:
+        candidates.append((cyc_inter, ops_inter, 1, CudaAluMode.INTERLEAVED, best_k, streams - best_k, f"interleaved_saturates_128(k_ffma={best_k},k_imad={streams - best_k})"))
+    # Primary: minimum SM 120 dual-pipe cycles; secondary (exact tie within 1e-9): minimum total dynamic ops.
+    best = min(candidates, key=lambda c: (round(c[0], 9), c[1], c[2]))
+    return CudaAluCostDecision(best[3], cyc_ffma, cyc_imad, cyc_inter, best[4], best[5], best[6])
+
+
+def _f32_hex_u32(val: float) -> str:
+    bits = struct.unpack("<I", struct.pack("<f", float(val)))[0]
+    return f"__uint_as_float(0x{bits:08X}u)"
+
+
+@lru_cache(maxsize=512)
+def _barrett_div_params(divisor: int, max_val: int) -> tuple[int, int, str, str, bool]:
+    """Return exact Barrett floor-division constants ``(mul, shift, a_hex, c_hex, ffma_exact)`` for ``0 <= x <= max_val``."""
+    d = int(divisor)
+    mv = max(1, int(max_val))
+    if d < 2:
+        raise ValueError(f"Barrett divisor must be >= 2, got {d}")
+    max_q = mv // d
+    for sh in range(1, 32):
+        pow2 = 1 << sh
+        m = (pow2 + d - 1) // d
+        rem = m * d - pow2
+        if (max_q + 1) * rem < m and (m * mv) < (1 << 32):
+            ffma_ok = (mv < (1 << 23)) and (sh <= 23) and (m < (1 << 23)) and ((pow2 - m) < (1 << 23))
+            if ffma_ok:
+                a_val = math.ldexp(float(m), -sh)
+                c_val = math.ldexp(float(pow2 - m), 23 - sh)
+                # Verify IEEE-754 exact representability of both compile-time constants.
+                a_f32 = struct.unpack("<f", struct.pack("<f", a_val))[0]
+                c_f32 = struct.unpack("<f", struct.pack("<f", c_val))[0]
+                ffma_ok = (a_f32 == a_val) and (c_f32 == c_val)
+                return (m, sh, _f32_hex_u32(a_val), _f32_hex_u32(c_val), ffma_ok)
+            return (m, sh, "0.0f", "0.0f", False)
+    raise ValueError(f"No 32-bit exact Barrett reciprocal for divisor={d}, max_val={mv}")
+
+
+def _build_trit5_lut_u32() -> tuple[int, ...]:
+    """243-entry LUT mapping 5-trit byte ``b in [0, 242]`` to ``t0 | (t1<<8) | (t2<<16) | (t3<<24) | (t4<<28)`` (``t_i = w_i + 1 in {0,1,2}``)."""
+    tbl: list[int] = []
+    for b in range(243):
+        v = b
+        t0 = v % 3; v //= 3
+        t1 = v % 3; v //= 3
+        t2 = v % 3; v //= 3
+        t3 = v % 3; v //= 3
+        t4 = v % 3
+        tbl.append(t0 | (t1 << 8) | (t2 << 16) | (t3 << 24) | (t4 << 28))
+    return tuple(tbl)
+
+
+TRIT5_LUT_U32: tuple[int, ...] = _build_trit5_lut_u32()
+
+
+def pack_trit5_bytes(trits: Sequence[int]) -> bytes:
+    """Pack signed ternary weights ``w_i in {-1, 0, +1}`` at 5 trits/byte (1.60 bpw asymptotic, 13 B per 64 elems)."""
+    out = bytearray()
+    n = len(trits)
+    for i in range(0, n, 5):
+        acc = 0
+        mul = 1
+        for j in range(5):
+            w = int(trits[i + j]) if (i + j) < n else 0
+            if w not in (-1, 0, 1):
+                raise ValueError(f"pack_trit5_bytes expects ternary values in {{-1, 0, +1}}, got {w}")
+            acc += (w + 1) * mul
+            mul *= 3
+        out.append(acc)
+    return bytes(out)
+
+
+def unpack_trit5_bytes(data: bytes | bytearray, n_elems: int) -> tuple[int, ...]:
+    """Unpack 5-trit-per-byte payload back to signed ternary weights ``{-1, 0, +1}``."""
+    res: list[int] = []
+    for b in data:
+        if len(res) >= n_elems:
+            break
+        if b >= 243:
+            raise ValueError(f"Invalid 5-trit byte {b} >= 243")
+        v = int(b)
+        for _ in range(5):
+            if len(res) >= n_elems:
+                break
+            res.append((v % 3) - 1)
+            v //= 3
+    if len(res) < n_elems:
+        raise ValueError(f"Truncated 5-trit buffer: decoded {len(res)} < {n_elems}")
+    return tuple(res)
+
+
+@lru_cache(maxsize=64)
+def build_swar_tans_table(
+    freqs: tuple[int, int, int] = (8, 16, 8),
+    state_bits: int = 5,
+) -> tuple[tuple[int, ...], tuple[tuple[int, ...], ...]]:
+    """Build exact Duda tANS decode LUT (``sym | (nbits<<8) | (next_base<<16)``) and encode slot table for ternary ``{-1,0,+1}``."""
+    r_bits = int(state_bits)
+    if r_bits < 4 or r_bits > 6:
+        raise ValueError(f"SWAR-tANS state_bits must be in [4, 6], got {r_bits}")
+    L = 1 << r_bits
+    if len(freqs) != 3 or any(int(f) <= 0 for f in freqs) or sum(int(f) for f in freqs) != L:
+        raise ValueError(f"SWAR-tANS ternary freqs must be 3 positive ints summing to {L}, got {freqs}")
+    step = (L >> 1) + (L >> 3) + 3
+    mask = L - 1
+    slot_sym = [-1] * L
+    pos = 0
+    for s, f in enumerate(freqs):
+        for _ in range(int(f)):
+            while slot_sym[pos] != -1:
+                pos = (pos + 1) & mask
+            slot_sym[pos] = s
+            pos = (pos + step) & mask
+    occ = [0, 0, 0]
+    lut = [0] * L
+    slots_by_sym: list[list[int]] = [[0] * int(f) for f in freqs]
+    for y in range(L):
+        s = slot_sym[y]
+        k = occ[s]
+        occ[s] = k + 1
+        slots_by_sym[s][k] = y
+        z = int(freqs[s]) + k
+        nbits = max(0, (r_bits + 1) - z.bit_length())
+        next_base = z << nbits
+        if not (L <= next_base < 2 * L):
+            raise AssertionError(f"tANS next_base={next_base} out of [{L}, {2 * L - 1}]")
+        lut[y] = (s & 0xFF) | ((nbits & 0xFF) << 8) | ((next_base & 0xFF) << 16)
+    return tuple(lut), tuple(tuple(v) for v in slots_by_sym)
+
+
+def pack_swar_tans_block(
+    trits: Sequence[int],
+    *,
+    freqs: tuple[int, int, int] = (8, 16, 8),
+    state_bits: int = 5,
+    words_per_stream: int = 1,
+) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
+    """Encode 64 signed ternary weights into 4-way interleaved SWAR-tANS ``(init_state4_u32, stream_words, tans_lut)``."""
+    n = len(trits)
+    if n <= 0 or (n % 4) != 0:
+        raise ValueError(f"pack_swar_tans_block requires non-empty multiple-of-4 length, got {n}")
+    L = 1 << int(state_bits)
+    lut, slots_by_sym = build_swar_tans_table(freqs, state_bits)
+    wps = max(1, int(words_per_stream))
+    max_bits = 32 * wps
+    init_states: list[int] = []
+    words_out: list[int] = []
+    for lane4 in range(4):
+        syms = []
+        for idx in range(lane4, n, 4):
+            w = int(trits[idx])
+            if w not in (-1, 0, 1):
+                raise ValueError(f"pack_swar_tans_block expects ternary values in {{-1, 0, +1}}, got {w}")
+            syms.append(w + 1)
+        x = L
+        emitted: list[tuple[int, int]] = []
+        for s in reversed(syms):
+            f_s = int(freqs[s])
+            nb = 0
+            while (x >> nb) >= 2 * f_s:
+                nb += 1
+            z = x >> nb
+            if not (f_s <= z < 2 * f_s):
+                raise AssertionError(f"tANS encode z={z} out of [{f_s}, {2 * f_s - 1}]")
+            emitted.append((x & ((1 << nb) - 1), nb))
+            x = L + slots_by_sym[s][z - f_s]
+        init_states.append(x)
+        bitbuf = 0
+        bitpos = 0
+        for bits_val, nb in reversed(emitted):
+            if bitpos + nb > max_bits:
+                raise ValueError(f"SWAR-tANS stream {lane4} needs {bitpos + nb} bits > words_per_stream*32={max_bits}; increase words_per_stream")
+            bitbuf |= (bits_val << bitpos)
+            bitpos += nb
+        for wi in range(wps):
+            words_out.append((bitbuf >> (32 * wi)) & 0xFFFFFFFF)
+    state4 = (init_states[0] & 0xFF) | ((init_states[1] & 0xFF) << 8) | ((init_states[2] & 0xFF) << 16) | ((init_states[3] & 0xFF) << 24)
+    return state4, tuple(words_out), lut
+
+
+def unpack_swar_tans_block(
+    state4: int,
+    stream_words: Sequence[int],
+    tans_lut: Sequence[int],
+    n_elems: int,
+    *,
+    state_bits: int = 5,
+    words_per_stream: int = 1,
+) -> tuple[int, ...]:
+    """Exact Python reference inverse of ``pack_swar_tans_block`` matching GPU barrel-shift SWAR-tANS bit-for-bit."""
+    mask = (1 << int(state_bits)) - 1
+    wps = max(1, int(words_per_stream))
+    sts = [(int(state4) >> (8 * j)) & 0xFF for j in range(4)]
+    bpos = [0, 0, 0, 0]
+    res = [0] * n_elems
+    for step in range(n_elems // 4):
+        for j in range(4):
+            e = int(tans_lut[sts[j] & mask])
+            sym = e & 0xFF
+            nb = (e >> 8) & 0xFF
+            base = (e >> 16) & 0xFF
+            bp = bpos[j]
+            w_idx = bp >> 5
+            b_off = bp & 31
+            w_lo = int(stream_words[j * wps + w_idx]) if w_idx < wps else 0
+            w_hi = int(stream_words[j * wps + w_idx + 1]) if (w_idx + 1) < wps else 0
+            raw = ((w_lo >> b_off) | (w_hi << (32 - b_off))) if b_off else w_lo
+            refill = raw & ((1 << nb) - 1)
+            sts[j] = base + refill
+            bpos[j] = bp + nb
+            res[step * 4 + j] = sym - 1
+    return tuple(res)
+
+
+def _emit_swar_mr2x2_pack_stmts(u0_expr: str, u1_expr: str, dst_var: str, base_w: int, q: str, indent: str = "    ") -> list[str]:
+    """Emit carry-free 4x int8 SWAR mr2x2 packing: ``dst[j] = (u0[j]-1) + base_w * (u1[j]-1)`` in 4 ALU ops, zero cross-byte carry."""
+    bw = int(base_w)
+    if bw < 3 or bw > 64:
+        raise ValueError(f"Carry-free SWAR mr2x2 requires 3 <= base_w <= 64, got {bw}")
+    bias = 1 + bw
+    neg_bias = (256 - bias) & 0xFF
+    b_lo = (neg_bias & 0x7F) * 0x01010101
+    if (bw & (bw - 1)) == 0:
+        sh = bw.bit_length() - 1
+        comb = f"({u0_expr}) + (({u1_expr}) << {sh}u)"
+    else:
+        comb = f"({u0_expr}) + ({u1_expr}) * {bw}u"
+    return [
+        f"{indent}const uint32_t {q}_a = {comb};",
+        f"{indent}const uint32_t {q}_slo = ({q}_a & 0x7F7F7F7Fu) + 0x{b_lo:08X}u;",
+        f"{indent}const uint32_t {dst_var} = {q}_slo ^ ((~{q}_a) & 0x80808080u);",
+    ]
+
+
+def _emit_trit5_byte_arith_stmts(byte_expr: str, lo_var: str, t4_var: str, q: str, mode: CudaAluMode, indent: str = "    ") -> list[str]:
+    """Emit zero-LUT 5-trit-per-byte unpack via exact Barrett /3 in either mantissa-form FFMA or native IMAD."""
+    m3, sh3, a3_hex, c3_hex, _ = _barrett_div_params(3, 242)
+    if mode == CudaAluMode.FFMA_MANTISSA:
+        return [
+            f"{indent}const float {q}_q0 = __uint_as_float(0x4B000000u | (({byte_expr}) & 0xFFu));",
+            f"{indent}const float {q}_q1 = __fmaf_rd({q}_q0, {a3_hex}, {c3_hex});",
+            f"{indent}const float {q}_q2 = __fmaf_rd({q}_q1, {a3_hex}, {c3_hex});",
+            f"{indent}const float {q}_q3 = __fmaf_rd({q}_q2, {a3_hex}, {c3_hex});",
+            f"{indent}const float {q}_q4 = __fmaf_rd({q}_q3, {a3_hex}, {c3_hex});",
+            f"{indent}const uint32_t {q}_u01 = __byte_perm(__float_as_uint({q}_q0), __float_as_uint({q}_q1), 0x0040u);",
+            f"{indent}const uint32_t {q}_u23 = __byte_perm(__float_as_uint({q}_q2), __float_as_uint({q}_q3), 0x0040u);",
+            f"{indent}const uint32_t {q}_q0123 = __byte_perm({q}_u01, {q}_u23, 0x5410u);",
+            f"{indent}const uint32_t {t4_var} = __float_as_uint({q}_q4) & 3u;",
+            f"{indent}const uint32_t {q}_q1234 = __byte_perm({q}_q0123, {t4_var}, 0x4321u);",
+            f"{indent}const uint32_t {lo_var} = {q}_q0123 - 3u * {q}_q1234;",
+        ]
+    return [
+        f"{indent}const uint32_t {q}_q0 = ({byte_expr}) & 0xFFu;",
+        f"{indent}const uint32_t {q}_q1 = ({q}_q0 * {m3}u) >> {sh3}u;",
+        f"{indent}const uint32_t {q}_q2 = ({q}_q1 * {m3}u) >> {sh3}u;",
+        f"{indent}const uint32_t {q}_q3 = ({q}_q2 * {m3}u) >> {sh3}u;",
+        f"{indent}const uint32_t {t4_var} = ({q}_q3 * {m3}u) >> {sh3}u;",
+        f"{indent}const uint32_t {lo_var} = ({q}_q0 - 3u * {q}_q1) | (({q}_q1 - 3u * {q}_q2) << 8u) | (({q}_q2 - 3u * {q}_q3) << 16u) | (({q}_q3 - 3u * {t4_var}) << 24u);",
+    ]
+
+
+def _emit_trit5_lut_constexpr(arr_name: str, indent: str = "    ") -> str:
+    entries = ", ".join(f"0x{v:08X}u" for v in TRIT5_LUT_U32)
+    return f"{indent}constexpr uint32_t {arr_name}[243] = {{{entries}}};"
+
+
+def emit_swar_trit5_to_mr2x2_cuda(
+    fn_name: str,
+    *,
+    base_w: int = 16,
+    use_lut: bool = True,
+    alu_policy: CudaAluMode | str = "auto",
+) -> str:
+    """Emit SM 120 5-trit-per-byte (<1.625 bpw) -> pre-packed mr2x2 INT8x4 SWAR register decoder.
+
+    Emits:
+      - ``uint32_t {fn_name}(const uint8_t* __restrict__ r0_trit5, const uint8_t* __restrict__ r1_trit5, uint32_t k4_idx)``
+        returning 4 consecutive pre-packed ``mr2x2`` ``int8_t`` bytes in one ``uint32_t`` via 4-way barrel-shift (`SHF.R`).
+      - ``void {fn_name}_x5(uint32_t r0_b4, uint32_t r1_b4, uint32_t out_mr[5])``
+        expanding 4 packed bytes (20 ternary weights/row) directly into 5 ``uint32_t`` pre-packed ``mr2x2`` words.
+    """
+    bw = int(base_w)
+    if bw < 3 or bw > 64:
+        raise ValueError(f"emit_swar_trit5_to_mr2x2_cuda requires 3 <= base_w <= 64, got {bw}")
+    prof = CudaAluChainProfile(
+        chain_len=4,
+        num_independent_streams=2,
+        max_operand_bits=8,
+        boundary_bitops=0,
+        splice_strip_ops=1,
+        has_exact_mantissa_const=True,
+        needs_signed=False,
+    )
+    dec = select_cuda_alu_mode(prof, policy=alu_policy)
+    r0_mode = CudaAluMode.IMAD_NATIVE if dec.mode == CudaAluMode.IMAD_NATIVE else CudaAluMode.FFMA_MANTISSA
+    r1_mode = CudaAluMode.FFMA_MANTISSA if dec.mode == CudaAluMode.FFMA_MANTISSA else CudaAluMode.IMAD_NATIVE
+    m5, sh5, _, _, _ = _barrett_div_params(5, 65535)
+    lut_decl = _emit_trit5_lut_constexpr("k_t5lut") if use_lut else ""
+
+    lines_k4: list[str] = [
+        f"// SM120 SWAR trit5->mr2x2 (base_w={bw}, use_lut={use_lut}, alu_mode={dec.mode.value}, reason={dec.reason})",
+        f"__device__ __forceinline__ uint32_t {fn_name}(",
+        "    const uint8_t* __restrict__ r0_trit5,",
+        "    const uint8_t* __restrict__ r1_trit5,",
+        "    uint32_t k4_idx) {",
+        *([lut_decl] if use_lut else []),
+        "    const uint32_t k0 = k4_idx << 2u;",
+        f"    const uint32_t g = (k0 * {m5}u) >> {sh5}u;",
+        "    const uint32_t r = k0 - g * 5u;",
+        "    const uint32_t b0_0 = (uint32_t)r0_trit5[g], b0_1 = (r >= 2u) ? (uint32_t)r0_trit5[g + 1u] : 0u;",
+        "    const uint32_t b1_0 = (uint32_t)r1_trit5[g], b1_1 = (r >= 2u) ? (uint32_t)r1_trit5[g + 1u] : 0u;",
+    ]
+    if use_lut:
+        lines_k4.extend([
+            "    const uint32_t e0_0 = k_t5lut[b0_0], e0_1 = k_t5lut[b0_1];",
+            "    const uint32_t e1_0 = k_t5lut[b1_0], e1_1 = k_t5lut[b1_1];",
+            "    const uint32_t lo0 = e0_0 & 0x03030303u, hi0 = (e0_0 >> 28u) | ((e0_1 & 0x03030303u) << 8u);",
+            "    const uint32_t lo1 = e1_0 & 0x03030303u, hi1 = (e1_0 >> 28u) | ((e1_1 & 0x03030303u) << 8u);",
+        ])
+    else:
+        lines_k4.extend(_emit_trit5_byte_arith_stmts("b0_0", "lo0", "t4_0_0", "r0a", r0_mode))
+        lines_k4.extend(_emit_trit5_byte_arith_stmts("b0_1", "lo0_n", "t4_0_1", "r0b", r0_mode))
+        lines_k4.append("    (void)t4_0_1; const uint32_t hi0 = t4_0_0 | (lo0_n << 8u);")
+        lines_k4.extend(_emit_trit5_byte_arith_stmts("b1_0", "lo1", "t4_1_0", "r1a", r1_mode))
+        lines_k4.extend(_emit_trit5_byte_arith_stmts("b1_1", "lo1_n", "t4_1_1", "r1b", r1_mode))
+        lines_k4.append("    (void)t4_1_1; const uint32_t hi1 = t4_1_0 | (lo1_n << 8u);")
+    lines_k4.extend([
+        "    const uint32_t sh = r << 3u;",
+        "    const uint32_t u0_4x = (r == 4u) ? hi0 : __funnelshift_r(lo0, hi0, sh);",
+        "    const uint32_t u1_4x = (r == 4u) ? hi1 : __funnelshift_r(lo1, hi1, sh);",
+        *_emit_swar_mr2x2_pack_stmts("u0_4x", "u1_4x", "mr4", bw, "pk"),
+        "    return mr4;",
+        "}",
+    ])
+
+    lines_x5: list[str] = [
+        f"__device__ __forceinline__ void {fn_name}_x5(uint32_t r0_b4, uint32_t r1_b4, uint32_t out_mr[5]) {{",
+        *([lut_decl] if use_lut else []),
+    ]
+    for ri, (b4_sym, r_mode) in enumerate((("r0_b4", r0_mode), ("r1_b4", r1_mode))):
+        for bi in range(4):
+            bx = f"(({b4_sym} >> {bi * 8}u) & 0xFFu)"
+            if use_lut:
+                lines_x5.append(
+                    f"    const uint32_t e{ri}_{bi} = k_t5lut[{bx}];"
+                    f" const uint32_t l{ri}_{bi} = e{ri}_{bi} & 0x03030303u, h{ri}_{bi} = e{ri}_{bi} >> 28u;"
+                )
+            else:
+                lines_x5.extend(_emit_trit5_byte_arith_stmts(bx, f"l{ri}_{bi}", f"h{ri}_{bi}", f"x{ri}_{bi}", r_mode))
+        lines_x5.extend([
+            f"    const uint32_t w{ri}_0 = l{ri}_0;",
+            f"    const uint32_t w{ri}_1 = h{ri}_0 | ((l{ri}_1 & 0x00FFFFFFu) << 8u);",
+            f"    const uint32_t w{ri}_2 = (l{ri}_1 >> 24u) | (h{ri}_1 << 8u) | ((l{ri}_2 & 0x0000FFFFu) << 16u);",
+            f"    const uint32_t w{ri}_3 = (l{ri}_2 >> 16u) | (h{ri}_2 << 16u) | ((l{ri}_3 & 0x000000FFu) << 24u);",
+            f"    const uint32_t w{ri}_4 = (l{ri}_3 >> 8u) | (h{ri}_3 << 24u);",
+        ])
+    for wi in range(5):
+        lines_x5.extend(_emit_swar_mr2x2_pack_stmts(f"w0_{wi}", f"w1_{wi}", f"mr_{wi}", bw, f"p{wi}"))
+        lines_x5.append(f"    out_mr[{wi}] = mr_{wi};")
+    lines_x5.append("}")
+    return "\n".join(lines_k4 + [""] + lines_x5) + "\n"
+
+
+def emit_swar_tans_to_mr2x2_cuda(
+    fn_name: str,
+    *,
+    base_w: int = 16,
+    state_bits: int = 5,
+    words_per_stream: int = 1,
+    alu_policy: CudaAluMode | str = "auto",
+) -> str:
+    """Emit SM 120 4-way barrel-shift SWAR-tANS -> pre-packed mr2x2 INT8x4 register decoder.
+
+    Each call advances 4 interleaved tANS streams for ``(row0, row1)`` in lockstep using SM 120
+    funnel-shift (``__funnelshift_r`` / ``SHF.R``) bit refills and returns 4 consecutive pre-packed
+    ``mr2x2`` ``int8_t`` bytes in one ``uint32_t`` register.
+    """
+    bw = int(base_w)
+    rb = int(state_bits)
+    wps = max(1, int(words_per_stream))
+    if bw < 3 or bw > 64:
+        raise ValueError(f"emit_swar_tans_to_mr2x2_cuda requires 3 <= base_w <= 64, got {bw}")
+    if rb < 4 or rb > 6:
+        raise ValueError(f"emit_swar_tans_to_mr2x2_cuda requires 4 <= state_bits <= 6, got {rb}")
+    mask = (1 << rb) - 1
+    # Validate alu_policy early (no silent ignore).
+    _ = select_cuda_alu_mode(CudaAluChainProfile(chain_len=1, num_independent_streams=2, max_operand_bits=8, boundary_bitops=4), policy=alu_policy)
+
+    def _row_step(r_tag: str, st_v: str, bits_p: str, bp_v: str) -> list[str]:
+        stmts = [f"    uint32_t {r_tag}_u4 = 0u, {r_tag}_nst4 = 0u, {r_tag}_nbp4 = 0u;"]
+        for j in range(4):
+            sh = j * 8
+            if wps == 1:
+                ref_e = f"__funnelshift_r({bits_p}[{j}], 0u, _bp & 31u)"
+            else:
+                ref_e = f"__funnelshift_r({bits_p}[{j * wps}u + (_bp >> 5u)], ((_bp >> 5u) + 1u < {wps}u) ? {bits_p}[{j * wps}u + (_bp >> 5u) + 1u] : 0u, _bp & 31u)"
+            stmts.append(
+                f"    {{ const uint32_t _sl = (({st_v} >> {sh}u) & {mask}u), _e = tans_lut[_sl];\n"
+                f"      const uint32_t _sym = _e & 0xFFu, _nb = (_e >> 8u) & 0xFFu, _bs = (_e >> 16u) & 0xFFu;\n"
+                f"      const uint32_t _bp = ({bp_v} >> {sh}u) & 0xFFu;\n"
+                f"      const uint32_t _rf = ({ref_e}) & ((1u << _nb) - 1u);\n"
+                f"      {r_tag}_u4 |= (_sym << {sh}u); {r_tag}_nst4 |= ((_bs + _rf) << {sh}u); {r_tag}_nbp4 |= ((_bp + _nb) << {sh}u); }}"
+            )
+        stmts.append(f"    {st_v} = {r_tag}_nst4; {bp_v} = {r_tag}_nbp4;")
+        return stmts
+
+    lines = [
+        f"// SM120 4-way barrel-shift SWAR-tANS->mr2x2 (base_w={bw}, state_bits={rb}, wps={wps})",
+        f"__device__ __forceinline__ uint32_t {fn_name}(",
+        "    uint32_t& st4_r0,",
+        "    uint32_t& st4_r1,",
+        "    const uint32_t* __restrict__ bits_r0,",
+        "    const uint32_t* __restrict__ bits_r1,",
+        "    uint32_t& bpos4_r0,",
+        "    uint32_t& bpos4_r1,",
+        "    const uint32_t* __restrict__ tans_lut) {",
+        *_row_step("r0", "st4_r0", "bits_r0", "bpos4_r0"),
+        *_row_step("r1", "st4_r1", "bits_r1", "bpos4_r1"),
+        *_emit_swar_mr2x2_pack_stmts("r0_u4", "r1_u4", "mr4", bw, "pk"),
+        "    return mr4;",
+        "}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def emit_dyadic_rescale_cuda(
+    fn_name: str,
+    *,
+    num_streams: int = 1,
+    chain_len: int = 1,
+    max_operand_bits: int = 22,
+    alu_policy: CudaAluMode | str = "auto",
+) -> str:
+    """Emit SM 120 dyadic rescale ``clamp_i8((acc * M + dither) >> shift)`` guided by the FFMA-vs-IMAD cost model."""
+    ns = int(num_streams)
+    if ns not in (1, 2, 4):
+        raise ValueError(f"emit_dyadic_rescale_cuda requires num_streams in {{1, 2, 4}}, got {ns}")
+    prof = CudaAluChainProfile(
+        chain_len=max(1, int(chain_len)),
+        num_independent_streams=ns,
+        max_operand_bits=int(max_operand_bits),
+        boundary_bitops=1,
+        splice_strip_ops=2,
+        has_exact_mantissa_const=True,
+        needs_signed=True,
+    )
+    dec = select_cuda_alu_mode(prof, policy=alu_policy)
+    in_params = ", ".join(f"int32_t acc{i}" for i in range(ns))
+    dith_params = ", ".join(f"int32_t dither{i}" for i in range(ns))
+    ret_ty = "int8_t" if ns == 1 else ("uint16_t" if ns == 2 else "uint32_t")
+    lines = [
+        f"// SM120 dyadic rescale (streams={ns}, max_bits={max_operand_bits}, alu_mode={dec.mode.value}, reason={dec.reason})",
+        f"__device__ __forceinline__ {ret_ty} {fn_name}({in_params}, int32_t M, int32_t shift, {dith_params}) {{",
+    ]
+    if dec.ffma_streams > 0:
+        lines.append("    const float _inv_sh = __uint_as_float((uint32_t)(127 - shift) << 23u);")
+        lines.append("    const float _m_f = (__uint_as_float(0x4B400000u + (uint32_t)M) - 12582912.0f) * _inv_sh;")
+    for i in range(ns):
+        use_ffma = i < dec.ffma_streams
+        if use_ffma:
+            lines.extend([
+                f"    const float _x{i} = __uint_as_float(0x4B400000u + (uint32_t)acc{i}) - 12582912.0f;",
+                f"    const float _d{i} = (__uint_as_float(0x4B400000u + (uint32_t)dither{i}) - 12582912.0f) * _inv_sh;",
+                f"    const float _c{i} = fmaxf(-127.0f, fminf(127.0f, __fmaf_rd(_x{i}, _m_f, _d{i})));",
+                f"    const float _y{i} = __fadd_rd(_c{i}, 12582912.0f);",
+                f"    const int32_t _q{i} = (int32_t)(__float_as_uint(_y{i}) - 0x4B400000u);",
+            ])
+        else:
+            lines.append(
+                f"    const int32_t _q{i} = max(-127, min(127, (int32_t)(((int64_t)acc{i} * (int64_t)M + (int64_t)dither{i}) >> shift)));"
+            )
+    if ns == 1:
+        lines.append("    return (int8_t)_q0;")
+    elif ns == 2:
+        lines.append("    return (uint16_t)(((uint32_t)(uint8_t)(int8_t)_q0) | (((uint32_t)(uint8_t)(int8_t)_q1) << 8u));")
+    else:
+        lines.append(
+            "    return ((uint32_t)(uint8_t)(int8_t)_q0) | (((uint32_t)(uint8_t)(int8_t)_q1) << 8u)"
+            " | (((uint32_t)(uint8_t)(int8_t)_q2) << 16u) | (((uint32_t)(uint8_t)(int8_t)_q3) << 24u);"
+        )
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
 class CudaBackend:
     """Thin CUDA (``sm_120``) backend driven by ``CodecMicroEmitter`` over ``sm120_monoid_common.cuh``."""
 
     qualify_tags: bool = False
 
-    def __init__(self, codomain: ExecCodomain = ExecCodomain.F32, *, row_var: str | None = None) -> None:
+    def __init__(
+        self,
+        codomain: ExecCodomain = ExecCodomain.F32,
+        *,
+        row_var: str | None = None,
+        defer_row_scale: bool = True,
+        defer_blk_scale: bool = True,
+        alu_policy: CudaAluMode | str = "auto",
+    ) -> None:
+        if codomain not in (ExecCodomain.I8, ExecCodomain.F32):
+            raise NotImplementedError(f"TODO: CudaBackend unsupported codomain={codomain!r}; expected ExecCodomain.I8 or ExecCodomain.F32")
         self.codomain = codomain
         self.is_i8 = codomain == ExecCodomain.I8
         self.out_ty = "int8_t" if self.is_i8 else "float"
         self.row_var: str | None = row_var
+        self.defer_row_scale = bool(defer_row_scale)
+        self.defer_blk_scale = bool(defer_blk_scale)
+        self.alu_policy: CudaAluMode | str = alu_policy
+        self.alu_decisions: list[CudaAluCostDecision] = []
+
+    def select_alu_mode(self, profile: CudaAluChainProfile) -> CudaAluCostDecision:
+        dec = select_cuda_alu_mode(profile, policy=self.alu_policy)
+        self.alu_decisions.append(dec)
+        return dec
 
     @staticmethod
     def _param(s: BufferSpec) -> str:
@@ -2922,8 +3570,9 @@ class CudaBackend:
         )
 
     def begin(self, prog: CodecMicroProgram, fn_name: str, out: list[str]) -> dict[str, tuple[str, str]]:
+        in_ty = self.out_ty
         params = (
-            (["float in_pair_a", "float in_pair_b"] if prog.direction == Direction.ENCODE else [])
+            ([f"{in_ty} in_pair_a", f"{in_ty} in_pair_b"] if prog.direction == Direction.ENCODE else [])
             + [self._param(s) for s in prog.inputs]
             + ([self._param(s) for s in prog.outputs] if prog.direction == Direction.ENCODE else [])
             + ([f"uint32_t {self.row_var}"] if self.row_var else [])
@@ -2932,7 +3581,7 @@ class CudaBackend:
         )
         out.append(f"__device__ __forceinline__ void {fn_name}(\n    " + ",\n    ".join(params) + ") {")
         if prog.direction == Direction.ENCODE:
-            out.append("    float in_pair_a_v = in_pair_a, in_pair_b_v = in_pair_b;")
+            out.append(f"    {in_ty} in_pair_a_v = in_pair_a, in_pair_b_v = in_pair_b;")
             return {"in_pair": ("in_pair_a_v", "in_pair_b_v")}
         return {}
 
@@ -2992,14 +3641,134 @@ class CudaBackend:
             out.append(f"    uint32_t {va} = (uint32_t){op.buf_name}[lane * 2u], {vb} = (uint32_t){op.buf_name}[lane * 2u + 1u];")
         return (va, vb)
 
+    def _emit_mr_unsigned_digits(
+        self,
+        op: DequantAtomOp,
+        sa: str,
+        sb: str,
+        q: str,
+        out: list[str],
+    ) -> tuple[str, str, str, tuple[int, ...]]:
+        """Emit SM 120 Barrett mixed-radix digit extraction using the FFMA-vs-IMAD cost model (zero runtime IDIV)."""
+        rads = tuple(max(2, int(r)) for r in op.mr_radices)
+        strides: list[int] = []
+        st_c = 1
+        for rv_i in rads:
+            strides.append(st_c); st_c *= rv_i
+        max_v = max(1, st_c - 1)
+        m_st_l, sh_st_l, a_st_l, c_st_l = [], [], [], []
+        m_rd_l, sh_rd_l, a_rd_l, c_rd_l = [], [], [], []
+        ffma_ok = max_v < (1 << 23)
+        for sv, rv in zip(strides, rads):
+            if sv == 1:
+                m_st_l.append(1); sh_st_l.append(0)
+                a_st_l.append(0x3F800000); c_st_l.append(0x00000000)
+            else:
+                ms, shs, ah, ch, ok_s = _barrett_div_params(sv, max_v)
+                ffma_ok = ffma_ok and ok_s
+                m_st_l.append(ms); sh_st_l.append(shs)
+                a_st_l.append(struct.unpack("<I", struct.pack("<f", math.ldexp(float(ms), -shs)))[0] if ok_s else 0)
+                c_st_l.append(struct.unpack("<I", struct.pack("<f", math.ldexp(float((1 << shs) - ms), 23 - shs)))[0] if ok_s else 0)
+            q1_max = max(1, max_v // sv)
+            mr, shr, _, _, ok_r = _barrett_div_params(rv, q1_max)
+            ffma_ok = ffma_ok and ok_r
+            m_rd_l.append(mr); sh_rd_l.append(shr)
+            a_rd_l.append(struct.unpack("<I", struct.pack("<f", math.ldexp(float(mr), -shr)))[0] if ok_r else 0)
+            c_rd_l.append(struct.unpack("<I", struct.pack("<f", math.ldexp(float((1 << shr) - mr), 23 - shr)))[0] if ok_r else 0)
+
+        prof = CudaAluChainProfile(
+            chain_len=2,
+            num_independent_streams=2,
+            max_operand_bits=max_v.bit_length(),
+            boundary_bitops=1,
+            splice_strip_ops=2,
+            has_exact_mantissa_const=ffma_ok,
+            needs_signed=False,
+            existing_fp32_ops=0 if self.is_i8 else 2,
+        )
+        dec = self.select_alu_mode(prof)
+        rv_expr = getattr(self, "row_var", None) or "0u"
+        n_r = len(rads)
+        out.append(
+            f"    // MR Barrett digit unpack (alu_mode={dec.mode.value}, reason={dec.reason})\n"
+            f"    uint32_t {q}_mrl = ((uint32_t)({rv_expr})) % {n_r}u;\n"
+            f"    constexpr uint32_t {q}_rd[{n_r}] = {{{', '.join(f'{v}u' for v in rads)}}};"
+        )
+        if dec.ffma_streams > 0:
+            out.append(
+                f"    constexpr uint32_t {q}_ast[{n_r}] = {{{', '.join(f'0x{v:08X}u' for v in a_st_l)}}}, {q}_cst[{n_r}] = {{{', '.join(f'0x{v:08X}u' for v in c_st_l)}}};\n"
+                f"    constexpr uint32_t {q}_ard[{n_r}] = {{{', '.join(f'0x{v:08X}u' for v in a_rd_l)}}}, {q}_crd[{n_r}] = {{{', '.join(f'0x{v:08X}u' for v in c_rd_l)}}};"
+            )
+        if dec.imad_streams > 0:
+            out.append(
+                f"    constexpr uint32_t {q}_mst[{n_r}] = {{{', '.join(f'{v}u' for v in m_st_l)}}}, {q}_shst[{n_r}] = {{{', '.join(f'{v}u' for v in sh_st_l)}}};\n"
+                f"    constexpr uint32_t {q}_mrd[{n_r}] = {{{', '.join(f'{v}u' for v in m_rd_l)}}}, {q}_shrd[{n_r}] = {{{', '.join(f'{v}u' for v in sh_rd_l)}}};"
+            )
+        for idx_s, s_src in ((0, sa), (1, sb)):
+            use_ffma = idx_s < dec.ffma_streams
+            if use_ffma:
+                out.append(
+                    f"    float {q}_fx{idx_s} = __uint_as_float(0x4B000000u | ((uint32_t){s_src} & 0x007FFFFFu));\n"
+                    f"    float {q}_fq1_{idx_s} = __fmaf_rd({q}_fx{idx_s}, __uint_as_float({q}_ast[{q}_mrl]), __uint_as_float({q}_cst[{q}_mrl]));\n"
+                    f"    float {q}_fq2_{idx_s} = __fmaf_rd({q}_fq1_{idx_s}, __uint_as_float({q}_ard[{q}_mrl]), __uint_as_float({q}_crd[{q}_mrl]));\n"
+                    f"    uint32_t {q}_u1_{idx_s} = __float_as_uint({q}_fq1_{idx_s}) & 0x007FFFFFu, {q}_u2_{idx_s} = __float_as_uint({q}_fq2_{idx_s}) & 0x007FFFFFu;\n"
+                    f"    uint32_t {q}_d{idx_s} = {q}_u1_{idx_s} - {q}_u2_{idx_s} * {q}_rd[{q}_mrl];"
+                )
+            else:
+                out.append(
+                    f"    uint32_t {q}_u1_{idx_s} = ((uint32_t){s_src} * {q}_mst[{q}_mrl]) >> {q}_shst[{q}_mrl];\n"
+                    f"    uint32_t {q}_u2_{idx_s} = ({q}_u1_{idx_s} * {q}_mrd[{q}_mrl]) >> {q}_shrd[{q}_mrl];\n"
+                    f"    uint32_t {q}_d{idx_s} = {q}_u1_{idx_s} - {q}_u2_{idx_s} * {q}_rd[{q}_mrl];"
+                )
+        return (f"{q}_d0", f"{q}_d1", f"{q}_mrl", rads)
+
     def dequant_atom(self, op: DequantAtomOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
         _ = p
         (sa, sb), va, vb, ak, gd = src, f"{q}_a", f"{q}_b", op.atom_kind, max(1, int(op.group_dim))
         i0_c, i1_c = (f"(({sa}) * {gd}u + ((lane & {(gd // 2) - 1}u) << 1u))", f"(({sa}) * {gd}u + ((lane & {(gd // 2) - 1}u) << 1u) + 1u)") if gd > 2 else ((f"(({sa}) << 1u)", f"((({sa}) << 1u) | 1u)") if gd == 2 else (sa, sb))
         if self.is_i8:
-            if ak == MicroAtom.ZERO: out.append(f"    int8_t {va} = 0, {vb} = 0;")
-            elif ak == MicroAtom.LUT_I8 and op.lut_buf: out.append(f"    int8_t {va} = {op.lut_buf}[{i0_c}], {vb} = {op.lut_buf}[{i1_c}];")
-            elif ak in (MicroAtom.LATTICE_E8_I8, MicroAtom.LATTICE_D4_I8) and op.coset_buf: out.append(f"    int8_t {q}_m = (int8_t)({op.coset_buf}[lane >> {2 if ak == MicroAtom.LATTICE_E8_I8 else 1}u] & 1u);\n    int8_t {va} = (int8_t)({sa} ^ {q}_m), {vb} = (int8_t)({sb} ^ {q}_m);")
+            if ak == MicroAtom.ZERO:
+                out.append(f"    int8_t {va} = 0, {vb} = 0;")
+            elif ak == MicroAtom.INT8:
+                out.append(f"    int8_t {va} = static_cast<int8_t>({sa}), {vb} = static_cast<int8_t>({sb});")
+            elif ak == MicroAtom.INT4:
+                out.append(f"    int8_t {va} = static_cast<int8_t>((static_cast<int32_t>({sa} << 28u)) >> 28), {vb} = static_cast<int8_t>((static_cast<int32_t>({sb} << 28u)) >> 28);")
+            elif ak == MicroAtom.INT2:
+                out.append(f"    int8_t {va} = static_cast<int8_t>((static_cast<int32_t>({sa} << 30u)) >> 30), {vb} = static_cast<int8_t>((static_cast<int32_t>({sb} << 30u)) >> 30);")
+            elif ak == MicroAtom.INT6:
+                out.append(f"    int8_t {va} = static_cast<int8_t>(static_cast<int32_t>({sa}) + ({op.bias})), {vb} = static_cast<int8_t>(static_cast<int32_t>({sb}) + ({op.bias}));")
+            elif ak == MicroAtom.NVFP4:
+                out.append(
+                    f"    uint32_t {q}_pk4 = (({sa}) & 0xFu) | ((({sb}) & 0xFu) << 4u);\n"
+                    f"    int32_t {q}_i8x4 = sm120_e2m1x4_to_i8x4({q}_pk4);\n"
+                    f"    int8_t {va} = static_cast<int8_t>({q}_i8x4 & 0xFF), {vb} = static_cast<int8_t>(({q}_i8x4 >> 8) & 0xFF);"
+                )
+            elif ak == MicroAtom.LUT_I8 and op.lut_buf:
+                out.append(f"    int8_t {va} = static_cast<int8_t>({op.lut_buf}[{i0_c}]), {vb} = static_cast<int8_t>({op.lut_buf}[{i1_c}]);")
+            elif ak == MicroAtom.LUT_I8 and not op.lut_buf:
+                n_ent = int(op.lut_entries)
+                bits_l = max(1, (n_ent - 1).bit_length())
+                if bits_l not in _STREAM_I8_LEVELS:
+                    raise NotImplementedError(f"TODO: static LUT_I8 table for lut_entries={n_ent} in CudaBackend(ExecCodomain.I8)")
+                lvls = _STREAM_I8_LEVELS[bits_l]
+                if len(lvls) == 4:
+                    pk4 = sum((int(lvls[k]) & 0xFF) << (8 * k) for k in range(4))
+                    out.append(
+                        f"    uint32_t {q}_l0 = __byte_perm(0x{pk4:08X}u, 0u, ({sa}) & 3u), {q}_l1 = __byte_perm(0x{pk4:08X}u, 0u, ({sb}) & 3u);\n"
+                        f"    int8_t {va} = static_cast<int8_t>({q}_l0 & 0xFFu), {vb} = static_cast<int8_t>({q}_l1 & 0xFFu);"
+                    )
+                else:
+                    l_arr = ", ".join(str(int(v)) for v in lvls)
+                    msk = len(lvls) - 1
+                    out.append(
+                        f"    constexpr int8_t {q}_sl[{len(lvls)}] = {{{l_arr}}};\n"
+                        f"    int8_t {va} = {q}_sl[({sa}) & {msk}u], {vb} = {q}_sl[({sb}) & {msk}u];"
+                    )
+            elif ak in (MicroAtom.LATTICE_E8_I8, MicroAtom.LATTICE_D4_I8) and op.coset_buf:
+                out.append(
+                    f"    int8_t {q}_m = static_cast<int8_t>({op.coset_buf}[lane >> {2 if ak == MicroAtom.LATTICE_E8_I8 else 1}u] & 1u);\n"
+                    f"    int8_t {va} = static_cast<int8_t>({sa} ^ {q}_m), {vb} = static_cast<int8_t>({sb} ^ {q}_m);"
+                )
             elif ak in (MicroAtom.RANS_I8, MicroAtom.MEALY_RANS_I8) and op.rans_lut_buf and op.rans_state_buf and op.rans_words_buf and op.rans_count_buf:
                 is_m = ak == MicroAtom.MEALY_RANS_I8
                 ctx_e = f"(({va} < 0) ? 32u : 0u)" if is_m else "0u"
@@ -3011,8 +3780,76 @@ class CudaBackend:
                     f"    if ({q}_st < {_RANS_L}u && {q}_c != 0u) {{ {q}_st = ({q}_st << 8u) | ({q}_w & 0xFFu); }}\n"
                     f"    int8_t {vb} = (int8_t)({op.rans_lut_buf}[({q}_st & 31u) | {ctx_e}] & 0xFFu);"
                 )
-            else: out.append(f"    int8_t {va} = (int8_t){sa}, {vb} = (int8_t){sb};")
+            elif ak == MicroAtom.OZAKI_CRT_I8:
+                out.append(f"    int8_t {va} = static_cast<int8_t>({sa}), {vb} = static_cast<int8_t>({sb});")
+            elif ak == MicroAtom.MIXED_RADIX_I8 and op.swar_storage_packing == "trit5" and op.rans_words_buf:
+                bw = int(op.mr_base_w)
+                m5, sh5, _, _, _ = _barrett_div_params(5, 63)
+                out.append(f"    (void){sa}; (void){sb};")
+                out.append(_emit_trit5_lut_constexpr(f"{q}_t5lut"))
+                out.append(
+                    f"    const uint8_t* {q}_r0 = {op.rans_words_buf};\n"
+                    f"    const uint8_t* {q}_r1 = {op.rans_words_buf} + 13u;\n"
+                    f"    const uint32_t {q}_k0 = (lane & ~1u) << 1u;\n"
+                    f"    const uint32_t {q}_g = ({q}_k0 * {m5}u) >> {sh5}u, {q}_r = {q}_k0 - {q}_g * 5u;\n"
+                    f"    const uint32_t {q}_e00 = {q}_t5lut[{q}_r0[{q}_g]], {q}_e01 = ({q}_r >= 2u) ? {q}_t5lut[{q}_r0[{q}_g + 1u]] : 0u;\n"
+                    f"    const uint32_t {q}_e10 = {q}_t5lut[{q}_r1[{q}_g]], {q}_e11 = ({q}_r >= 2u) ? {q}_t5lut[{q}_r1[{q}_g + 1u]] : 0u;\n"
+                    f"    const uint32_t {q}_lo0 = {q}_e00 & 0x03030303u, {q}_hi0 = ({q}_e00 >> 28u) | (({q}_e01 & 0x03030303u) << 8u);\n"
+                    f"    const uint32_t {q}_lo1 = {q}_e10 & 0x03030303u, {q}_hi1 = ({q}_e10 >> 28u) | (({q}_e11 & 0x03030303u) << 8u);\n"
+                    f"    const uint32_t {q}_u0 = ({q}_r == 4u) ? {q}_hi0 : __funnelshift_r({q}_lo0, {q}_hi0, {q}_r << 3u);\n"
+                    f"    const uint32_t {q}_u1 = ({q}_r == 4u) ? {q}_hi1 : __funnelshift_r({q}_lo1, {q}_hi1, {q}_r << 3u);"
+                )
+                out.extend(_emit_swar_mr2x2_pack_stmts(f"{q}_u0", f"{q}_u1", f"{q}_mr4", bw, f"{q}_pk"))
+                out.append(
+                    f"    const uint32_t {q}_sh = (lane & 1u) << 4u;\n"
+                    f"    int8_t {va} = static_cast<int8_t>(({q}_mr4 >> {q}_sh) & 0xFFu), {vb} = static_cast<int8_t>(({q}_mr4 >> ({q}_sh + 8u)) & 0xFFu);"
+                )
+            elif ak == MicroAtom.MIXED_RADIX_I8 and op.swar_storage_packing == "swar_tans" and op.rans_words_buf and op.rans_state_buf and op.rans_lut_buf:
+                bw = int(op.mr_base_w)
+                step_lines = [
+                    f"    (void){sa}; (void){sb};",
+                    f"    uint32_t {q}_st0 = {op.rans_state_buf}[0], {q}_st1 = {op.rans_state_buf}[1], {q}_bp0 = 0u, {q}_bp1 = 0u, {q}_cap = 0u;",
+                    f"    const uint32_t* {q}_b0 = {op.rans_words_buf}; const uint32_t* {q}_b1 = {op.rans_words_buf} + 4u;",
+                    f"    const uint32_t {q}_tgt = lane >> 1u;",
+                    "    #pragma unroll",
+                    "    for (uint32_t _s = 0u; _s < 16u; ++_s) {",
+                    f"        uint32_t {q}_u0 = 0u, {q}_u1 = 0u, {q}_ns0 = 0u, {q}_ns1 = 0u, {q}_nb0 = 0u, {q}_nb1 = 0u;",
+                ]
+                for j in range(4):
+                    sh = j * 8
+                    step_lines.append(
+                        f"        {{ uint32_t _e0 = {op.rans_lut_buf}[({q}_st0 >> {sh}u) & 31u], _e1 = {op.rans_lut_buf}[({q}_st1 >> {sh}u) & 31u];\n"
+                        f"          uint32_t _nb0 = (_e0 >> 8u) & 0xFFu, _nb1 = (_e1 >> 8u) & 0xFFu, _p0 = ({q}_bp0 >> {sh}u) & 0xFFu, _p1 = ({q}_bp1 >> {sh}u) & 0xFFu;\n"
+                        f"          uint32_t _r0 = __funnelshift_r({q}_b0[{j}], 0u, _p0 & 31u) & ((1u << _nb0) - 1u), _r1 = __funnelshift_r({q}_b1[{j}], 0u, _p1 & 31u) & ((1u << _nb1) - 1u);\n"
+                        f"          {q}_u0 |= ((_e0 & 0xFFu) << {sh}u); {q}_u1 |= ((_e1 & 0xFFu) << {sh}u);\n"
+                        f"          {q}_ns0 |= ((((_e0 >> 16u) & 0xFFu) + _r0) << {sh}u); {q}_ns1 |= ((((_e1 >> 16u) & 0xFFu) + _r1) << {sh}u);\n"
+                        f"          {q}_nb0 |= ((_p0 + _nb0) << {sh}u); {q}_nb1 |= ((_p1 + _nb1) << {sh}u); }}"
+                    )
+                step_lines.append(f"        {q}_st0 = {q}_ns0; {q}_st1 = {q}_ns1; {q}_bp0 = {q}_nb0; {q}_bp1 = {q}_nb1;")
+                step_lines.extend(_emit_swar_mr2x2_pack_stmts(f"{q}_u0", f"{q}_u1", f"{q}_mr4", bw, f"{q}_pk", indent="        "))
+                step_lines.append(f"        if (_s == {q}_tgt) {q}_cap = {q}_mr4;")
+                step_lines.append("    }")
+                step_lines.append(
+                    f"    const uint32_t {q}_sh = (lane & 1u) << 4u;\n"
+                    f"    int8_t {va} = static_cast<int8_t>(({q}_cap >> {q}_sh) & 0xFFu), {vb} = static_cast<int8_t>(({q}_cap >> ({q}_sh + 8u)) & 0xFFu);"
+                )
+                out.append("\n".join(step_lines))
+            elif ak == MicroAtom.MIXED_RADIX_I8 and op.mr_unsigned_dense and op.mr_radices:
+                if any((int(r) & 1) == 0 for r in op.mr_radices):
+                    raise NotImplementedError(f"TODO: even-radix half-integer centering for mr_radices={op.mr_radices!r} in CudaBackend(ExecCodomain.I8)")
+                d0, d1, mrl, rads = self._emit_mr_unsigned_digits(op, sa, sb, q, out)
+                hf_i = ", ".join(str((int(r) - 1) // 2) for r in rads)
+                out.append(
+                    f"    constexpr int32_t {q}_hfi[{len(rads)}] = {{{hf_i}}};\n"
+                    f"    int8_t {va} = static_cast<int8_t>(static_cast<int32_t>({d0}) - {q}_hfi[{mrl}]), {vb} = static_cast<int8_t>(static_cast<int32_t>({d1}) - {q}_hfi[{mrl}]);"
+                )
+            elif ak == MicroAtom.MIXED_RADIX_I8:
+                out.append(f"    int8_t {va} = static_cast<int8_t>({sa}), {vb} = static_cast<int8_t>({sb});")
+            else:
+                raise NotImplementedError(f"TODO: CudaBackend(ExecCodomain.I8) dequant_atom unsupported atom_kind={ak!r} (lut_buf={op.lut_buf!r})")
             return (va, vb)
+        if op.swar_storage_packing != "direct":
+            raise NotImplementedError(f"TODO: CudaBackend(ExecCodomain.F32) does not support SWAR mr2x2 storage_packing={op.swar_storage_packing!r}; use ExecCodomain.I8")
         if ak == MicroAtom.ZERO: out.append(f"    float {va} = 0.0f, {vb} = 0.0f;")
         elif ak in (MicroAtom.RANS_I8, MicroAtom.MEALY_RANS_I8) and op.rans_lut_buf and op.rans_state_buf and op.rans_words_buf and op.rans_count_buf:
             is_m = ak == MicroAtom.MEALY_RANS_I8
@@ -3030,24 +3867,15 @@ class CudaBackend:
         elif ak == MicroAtom.NVFP4: out.append(f"    float {va} = fp4_e2m1_to_f32((uint8_t){sa}), {vb} = fp4_e2m1_to_f32((uint8_t){sb});")
         elif ak == MicroAtom.MXFP8: out.append(f"    float {va} = fp8_e4m3_to_f32((uint8_t){sa}), {vb} = fp8_e4m3_to_f32((uint8_t){sb});")
         elif ak == MicroAtom.MIXED_RADIX_I8 and op.mr_unsigned_dense and op.mr_radices:
-            rads = tuple(max(2, int(r)) for r in op.mr_radices)
-            strides = []
-            st_c = 1
-            for rv_i in rads:
-                strides.append(st_c); st_c *= rv_i
-            rv_expr = getattr(self, "row_var", None) or "0u"
-            out.append(f"    uint32_t {q}_mrl = ((uint32_t)({rv_expr})) % {len(rads)}u;")
-            st_arr = ", ".join(f"{sv}u" for sv in strides)
-            rd_arr = ", ".join(f"{rv}u" for rv in rads)
+            d0, d1, mrl, rads = self._emit_mr_unsigned_digits(op, sa, sb, q, out)
             hf_arr = ", ".join(f"{0.5 * float(rv - 1):.1f}f" for rv in rads)
             out.append(
-                f"    constexpr uint32_t {q}_st[{len(rads)}] = {{{st_arr}}}, {q}_rd[{len(rads)}] = {{{rd_arr}}};\n"
                 f"    constexpr float {q}_hf[{len(rads)}] = {{{hf_arr}}};\n"
-                f"    float {va} = float(((uint32_t){sa} / {q}_st[{q}_mrl]) % {q}_rd[{q}_mrl]) - {q}_hf[{q}_mrl],\n"
-                f"          {vb} = float(((uint32_t){sb} / {q}_st[{q}_mrl]) % {q}_rd[{q}_mrl]) - {q}_hf[{q}_mrl];"
+                f"    float {va} = float({d0}) - {q}_hf[{mrl}], {vb} = float({d1}) - {q}_hf[{mrl}];"
             )
         elif ak in (MicroAtom.INT8, MicroAtom.MIXED_RADIX_I8): out.append(f"    float {va} = float((int8_t){sa}), {vb} = float((int8_t){sb});")
         elif ak == MicroAtom.INT4: out.append(f"    float {va} = float(((int32_t)({sa} << 28u)) >> 28), {vb} = float(((int32_t)({sb} << 28u)) >> 28);")
+        elif ak == MicroAtom.INT2: out.append(f"    float {va} = float(((int32_t)({sa} << 30u)) >> 30), {vb} = float(((int32_t)({sb} << 30u)) >> 30);")
         elif ak in (MicroAtom.INT4_ASYM, MicroAtom.LOG_RANGE): out.append(f"    float {va} = float({sa}), {vb} = float({sb});")
         elif ak == MicroAtom.INT6: out.append(f"    float {va} = float((int32_t){sa} + ({op.bias})), {vb} = float((int32_t){sb} + ({op.bias}));")
         elif ak == MicroAtom.BF16: out.append(f"    float {va} = bf16_to_f32((uint16_t){sa}), {vb} = bf16_to_f32((uint16_t){sb});")
@@ -3061,7 +3889,20 @@ class CudaBackend:
 
     def apply_scale(self, op: ScaleApplyOp, src: tuple[str, str], q: str, out: list[str]) -> tuple[str, str]:
         sa, sb, va, vb = src[0], src[1], f"{q}_a", f"{q}_b"
-        if self.is_i8: return (sa, sb)
+        if self.is_i8:
+            if op.scale_fmt == ScaleEncoding.FP16_ZP:
+                raise NotImplementedError("TODO: asymmetric FP16_ZP scale cannot be deferred in CudaBackend(ExecCodomain.I8)")
+            has_blk = bool(op.scale_buf and op.scale_fmt != ScaleEncoding.NONE)
+            has_row = bool(op.row_scale_buf and op.global_scale_mode != GlobalScaleMode.NONE)
+            if has_blk and not self.defer_blk_scale:
+                raise NotImplementedError(f"TODO: inline block scale ({op.scale_fmt!r}) in CudaBackend(ExecCodomain.I8) without I2F; pass defer_blk_scale=True")
+            if has_row and not self.defer_row_scale:
+                raise NotImplementedError(f"TODO: inline row/global scale ({op.global_scale_mode!r}) in CudaBackend(ExecCodomain.I8) without I2F; pass defer_row_scale=True")
+            if op.scale_buf:
+                out.append(f"    (void){op.scale_buf};")
+            if op.row_scale_buf:
+                out.append(f"    (void){op.row_scale_buf};")
+            return (sa, sb)
         is_compact_sub = op.block_size in (16, 32) and 0 < int(op.stratum_width) < 64
         if is_compact_sub:
             n_sub = max(1, (int(op.stratum_width) + op.block_size - 1) // op.block_size)
@@ -3099,22 +3940,21 @@ class CudaBackend:
     def apply_diag(self, op: DiagonalGaugeOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
         _ = p
         if op.folded_into_norm: return src
-        va, vb, s = f"{q}_a", f"{q}_b", ("/" if op.inverse else "*")
         if self.is_i8:
-            out.append(
-                f"    int8_t {va} = static_cast<int8_t>(max(-127, min(127, __float2int_rn(static_cast<float>({src[0]}) {s} {op.diag_buf}[lane * 2u])))), "
-                f"{vb} = static_cast<int8_t>(max(-127, min(127, __float2int_rn(static_cast<float>({src[1]}) {s} {op.diag_buf}[lane * 2u + 1u]))));"
-            )
-            return (va, vb)
+            raise NotImplementedError("TODO: unfolded DiagonalGaugeOp in CudaBackend(ExecCodomain.I8) without I2F; fold gauge into norm")
+        va, vb, s = f"{q}_a", f"{q}_b", ("/" if op.inverse else "*")
         out.append(f"    float {va} = {src[0]} {s} {op.diag_buf}[lane * 2u], {vb} = {src[1]} {s} {op.diag_buf}[lane * 2u + 1u];")
         return (va, vb)
 
     def apply_ortho(self, op: OrthoTransformOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
         _ = p
+        if self.is_i8:
+            raise NotImplementedError(f"TODO: OrthoTransformOp(kind={op.kind!r}) in CudaBackend(ExecCodomain.I8) without I2F; hoist basis with skip_fwht=True")
         (sa, sb), va, vb, m = src, f"{q}_a", f"{q}_b", op.rad_sign_mask & _MASK64
-        if op.kind not in ("fwht64", "ifwht64", "rad_fwht64", "rad_ifwht64"): return src
-        fa, fb = (f"{va}_f", f"{vb}_f") if self.is_i8 else (va, vb)
-        out.append(f"    float {fa} = static_cast<float>({sa}), {fb} = static_cast<float>({sb});")
+        if op.kind not in ("fwht64", "ifwht64", "rad_fwht64", "rad_ifwht64"):
+            raise NotImplementedError(f"TODO: unsupported OrthoTransformOp(kind={op.kind!r}) in CudaBackend")
+        fa, fb = va, vb
+        out.append(f"    float {fa} = {sa}, {fb} = {sb};")
         w_s, lo_s = int(op.stratum_width), int(op.lane_offset)
         if 0 < w_s < 64:
             if (w_s & (w_s - 1)) != 0 or w_s < 2:
@@ -3147,8 +3987,6 @@ class CudaBackend:
             if op.apply_pre_sign and m: out.append(f"    sm120_rad_sign_flip_pair({fa}, {fb}, {m}ULL, lane);")
             out.append(f"    fwht64_warp_pair({fa}, {fb}, lane);")
             if op.apply_post_sign and m: out.append(f"    sm120_rad_sign_flip_pair({fa}, {fb}, {m}ULL, lane);")
-        if self.is_i8:
-            out.append(f"    int8_t {va} = static_cast<int8_t>(max(-127, min(127, __float2int_rn({fa})))), {vb} = static_cast<int8_t>(max(-127, min(127, __float2int_rn({fb}))));")
         return (va, vb)
 
     def combine_strata(self, op: CombineStrataOp, srcs: list[tuple[str, str]], p: str, q: str, out: list[str]) -> tuple[str, str]:
@@ -3164,17 +4002,20 @@ class CudaBackend:
         elif op.kind == CombineKind.SPARSE_OUTLIER and op.sparse_k > 0 and op.sparse_idx_buf and op.sparse_val_buf:
             out.append(f"    {ot} {va} = {srcs[0][0]}, {vb} = {srcs[0][1]};")
             svdt = op.sparse_val_dtype
+            if self.is_i8 and svdt != SparseValDtype.I8:
+                raise NotImplementedError(f"TODO: SPARSE_OUTLIER with sparse_val_dtype={svdt!r} in CudaBackend(ExecCodomain.I8); requires SparseValDtype.I8")
             for si in range(int(op.sparse_k)):
                 if self.is_i8:
-                    out.append(f"    {{ uint32_t _si = (uint32_t){op.sparse_idx_buf}[{si}]; int8_t _sv = (int8_t){op.sparse_val_buf}[{si}]; if (_si == lane * 2u) {va} = (int8_t)({va} + _sv); if (_si == lane * 2u + 1u) {vb} = (int8_t)({vb} + _sv); }}")
+                    sat_a = f"static_cast<int8_t>(max(-127, min(127, static_cast<int32_t>({va}) + static_cast<int32_t>(_sv))))" if op.saturate_i8 else f"static_cast<int8_t>({va} + _sv)"
+                    sat_b = f"static_cast<int8_t>(max(-127, min(127, static_cast<int32_t>({vb}) + static_cast<int32_t>(_sv))))" if op.saturate_i8 else f"static_cast<int8_t>({vb} + _sv)"
+                    out.append(f"    {{ uint32_t _si = (uint32_t){op.sparse_idx_buf}[{si}]; int8_t _sv = (int8_t){op.sparse_val_buf}[{si}]; if (_si == lane * 2u) {va} = {sat_a}; if (_si == lane * 2u + 1u) {vb} = {sat_b}; }}")
                 else:
                     vexpr = f"{op.sparse_val_buf}[{si}]" if svdt == SparseValDtype.F32 else (f"float((int8_t){op.sparse_val_buf}[{si}])" if svdt == SparseValDtype.I8 else (f"fp8_e4m3_to_f32((uint8_t){op.sparse_val_buf}[{si}])" if svdt == SparseValDtype.FP8 else f"bf16_to_f32({op.sparse_val_buf}[{si}])"))
                     out.append(f"    {{ uint32_t _si = (uint32_t){op.sparse_idx_buf}[{si}]; float _sv = {vexpr}; if (_si == lane * 2u) {va} += _sv; if (_si == lane * 2u + 1u) {vb} += _sv; }}")
         elif op.op == MicroOpKind.FMA and len(srcs) >= 2 and op.residual_scale_buf:
             if self.is_i8:
-                out.append(f"    int32_t {q}_sa = (int32_t){srcs[0][0]} + (int32_t)rintf(float({srcs[1][0]}) * {op.residual_scale_buf}[0]), {q}_sb = (int32_t){srcs[0][1]} + (int32_t)rintf(float({srcs[1][1]}) * {op.residual_scale_buf}[0]);\n    int8_t {va} = (int8_t)max(-127, min(127, {q}_sa)), {vb} = (int8_t)max(-127, min(127, {q}_sb));")
-            else:
-                out.append(f"    float {va} = fmaf({srcs[1][0]}, {op.residual_scale_buf}[0], {srcs[0][0]}), {vb} = fmaf({srcs[1][1]}, {op.residual_scale_buf}[0], {srcs[0][1]});")
+                raise NotImplementedError("TODO: float residual FMA in CudaBackend(ExecCodomain.I8) without I2F; use integer dyadic rescale")
+            out.append(f"    float {va} = fmaf({srcs[1][0]}, {op.residual_scale_buf}[0], {srcs[0][0]}), {vb} = fmaf({srcs[1][1]}, {op.residual_scale_buf}[0], {srcs[0][1]});")
         elif self.is_i8 and op.saturate_i8:
             sa_s, sb_s = " + ".join(f"(int32_t){s[0]}" for s in srcs) or "0", " + ".join(f"(int32_t){s[1]}" for s in srcs) or "0"
             out.append(f"    int8_t {va} = (int8_t)max(-127, min(127, {sa_s})), {vb} = (int8_t)max(-127, min(127, {sb_s}));")
@@ -3184,6 +4025,19 @@ class CudaBackend:
 
     def sparse_select(self, op: SparseSelectOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
         _ = p
+        if self.is_i8:
+            if op.val_dtype != SparseValDtype.I8:
+                raise NotImplementedError(f"TODO: SparseSelectOp(val_dtype={op.val_dtype!r}) in CudaBackend(ExecCodomain.I8); requires SparseValDtype.I8")
+            sa, sb, va, vb = src[0], src[1], f"{q}_a", f"{q}_b"
+            out.append(f"    int8_t {va} = {sa}, {vb} = {sb};")
+            for ki in range(int(op.sparse_k)):
+                out.append(
+                    f"    {{ int32_t _aa = abs((int32_t){va}), _ab = abs((int32_t){vb}); int32_t _bm = (_ab > _aa) ? _ab : _aa; uint32_t _bi = (_ab > _aa) ? (lane * 2u + 1u) : (lane * 2u); int32_t _bv = (_ab > _aa) ? (int32_t){vb} : (int32_t){va};\n"
+                    + "".join(f"      {{ int32_t _om = {self._shfl('_bm', m)}; uint32_t _oi = {self._shfl('_bi', m)}; int32_t _ov = {self._shfl('_bv', m)}; if (_om > _bm || (_om == _bm && _oi < _bi)) {{ _bm = _om; _bi = _oi; _bv = _ov; }} }}\n" for m in (16, 8, 4, 2, 1))
+                    + f"      if (lane == 0u) {{ {op.idx_buf}[{ki}] = (uint8_t)_bi; {op.val_buf}[{ki}] = (int8_t)_bv; }}\n"
+                    + f"      if (_bi == lane * 2u) {va} = 0; if (_bi == lane * 2u + 1u) {vb} = 0; }}"
+                )
+            return (va, vb)
         sa, sb, va, vb, svdt = src[0], src[1], f"{q}_a", f"{q}_b", op.val_dtype
         out.append(f"    float {va} = {sa}, {vb} = {sb};")
         for ki in range(int(op.sparse_k)):
@@ -3257,6 +4111,50 @@ class CudaBackend:
             if not is_compact:
                 return f"    {op.out_buf}[lane] = (uint8_t)((({val0}) & 0xFu) | ((({val1}) & 0xFu) << 4u));"
             return _c_store_compact_bits(val0, val1, 4, f"{q}_n")
+
+        if self.is_i8:
+            if op.scale_buf:
+                out.append(f"    (void){op.scale_buf};")
+            if op.row_scale_buf:
+                out.append(f"    (void){op.row_scale_buf};")
+            if ak in (MicroAtom.INT8, MicroAtom.MIXED_RADIX_I8):
+                out.append(_c_store_elem(f"(uint8_t){sa}", f"(uint8_t){sb}", "uint8_t") + f"\n    int8_t {va} = {sa}, {vb} = {sb};")
+                return (va, vb)
+            if ak == MicroAtom.INT4:
+                out.append(
+                    f"    int32_t {q}_i0 = max(-7, min(7, (int32_t){sa})), {q}_i1 = max(-7, min(7, (int32_t){sb}));\n"
+                    + _c_store_nib(f"(uint32_t){q}_i0", f"(uint32_t){q}_i1") + "\n"
+                    f"    int8_t {va} = (int8_t){q}_i0, {vb} = (int8_t){q}_i1;"
+                )
+                return (va, vb)
+            if ak == MicroAtom.INT2:
+                out.append(
+                    f"    int32_t {q}_i0 = max(-1, min(1, (int32_t){sa})), {q}_i1 = max(-1, min(1, (int32_t){sb}));\n"
+                    + (
+                        _c_store_compact_bits(f"(uint32_t){q}_i0", f"(uint32_t){q}_i1", 2, f"{q}_i2")
+                        if is_compact else
+                        f"    uint32_t {q}_p4 = ((uint32_t){q}_i0 & 3u) | (((uint32_t){q}_i1 & 3u) << 2u), {q}_pn = {self._shfl(f'{q}_p4', 1)};\n"
+                        f"    if ((lane & 1u) == 0u) {op.out_buf}[lane >> 1u] = (uint8_t)({q}_p4 | ({q}_pn << 4u));"
+                    )
+                    + f"\n    int8_t {va} = (int8_t){q}_i0, {vb} = (int8_t){q}_i1;"
+                )
+                return (va, vb)
+            if ak == MicroAtom.INT6:
+                out.append(
+                    f"    int32_t {q}_i0 = max(-31, min(31, (int32_t){sa})), {q}_i1 = max(-31, min(31, (int32_t){sb}));\n"
+                    + (
+                        _c_store_compact_bits(f"(uint32_t)({q}_i0 + 31)", f"(uint32_t)({q}_i1 + 31)", 6, f"{q}_i6")
+                        if is_compact else
+                        f"    uint32_t {q}_p12 = (((uint32_t)({q}_i0 + 31)) & 63u) | ((((uint32_t)({q}_i1 + 31)) & 63u) << 6u), {q}_gl = lane & 7u, {q}_gb = (lane >> 3u) * 3u;\n"
+                        f"    uint32_t {q}_x1 = {self._shfl(f'{q}_p12', 1)}, {q}_x2 = {self._shfl(f'{q}_p12', 2)}, {q}_x3 = {self._shfl(f'{q}_p12', 3)};\n"
+                        f"    if ({q}_gl == 0u) {{ {op.out_buf}[{q}_gb] = {q}_p12 | ({q}_x1 << 12u) | (({q}_x2 & 0xFFu) << 24u); }}\n"
+                        f"    if ({q}_gl == 3u) {{ uint32_t _p4 = {self._shfl(f'{q}_p12', 7)}, _p5 = {self._shfl(f'{q}_p12', 6)}; {op.out_buf}[{q}_gb + 1u] = ({q}_x1 >> 8u) | ({q}_p12 << 4u) | (_p4 << 16u) | ((_p5 & 0xFu) << 28u); }}\n"
+                        f"    if ({q}_gl == 6u) {{ {op.out_buf}[{q}_gb + 2u] = ({q}_x3 >> 4u) | ({q}_p12 << 8u) | ({q}_x1 << 20u); }}"
+                    )
+                    + f"\n    int8_t {va} = (int8_t){q}_i0, {vb} = (int8_t){q}_i1;"
+                )
+                return (va, vb)
+            raise NotImplementedError(f"TODO: QuantEncodeOp(atom_kind={ak!r}) in CudaBackend(ExecCodomain.I8) without I2F")
 
         if ak == MicroAtom.BF16 or (pk == Packing.U16 and ak != MicroAtom.LOG_RANGE):
             out.append(
@@ -3659,13 +4557,17 @@ class CudaBackend:
     def residual_sub(self, op: ResidualSubOp, lhs: tuple[str, str], rhs: tuple[str, str], q: str, out: list[str]) -> tuple[str, str]:
         _ = op
         va, vb = f"{q}_a", f"{q}_b"
+        if self.is_i8:
+            out.append(f"    int8_t {va} = static_cast<int8_t>(max(-127, min(127, (int32_t){lhs[0]} - (int32_t){rhs[0]}))), {vb} = static_cast<int8_t>(max(-127, min(127, (int32_t){lhs[1]} - (int32_t){rhs[1]})));")
+            return (va, vb)
         out.append(f"    float {va} = {lhs[0]} - {rhs[0]}, {vb} = {lhs[1]} - {rhs[1]};")
         return (va, vb)
 
     def slice_stratum(self, op: SliceStratumOp, src: tuple[str, str], p: str, q: str, out: list[str]) -> tuple[str, str]:
         _ = p
         va, vb, lo, hi = f"{q}_a", f"{q}_b", int(op.col_start), int(op.col_start) + int(op.col_width)
-        out.append(f"    float {va} = (lane * 2u >= {lo}u && lane * 2u < {hi}u) ? {src[0]} : 0.0f, {vb} = (lane * 2u + 1u >= {lo}u && lane * 2u + 1u < {hi}u) ? {src[1]} : 0.0f;")
+        ot, z = (self.out_ty, "0" if self.is_i8 else "0.0f")
+        out.append(f"    {ot} {va} = (lane * 2u >= {lo}u && lane * 2u < {hi}u) ? {src[0]} : {z}, {vb} = (lane * 2u + 1u >= {lo}u && lane * 2u + 1u < {hi}u) ? {src[1]} : {z};")
         return (va, vb)
 
 
@@ -3726,8 +4628,9 @@ def emit_codec_air_ssa(
 # ---------------------------------------------------------------------------
 
 _I8_DECODABLE_ATOMS = frozenset({
-    MicroAtom.INT8, MicroAtom.INT6, MicroAtom.INT4, MicroAtom.LUT_I8, MicroAtom.LUT16, MicroAtom.NVFP4,
-    MicroAtom.LATTICE_E8_I8, MicroAtom.LATTICE_D4_I8, MicroAtom.MEALY_RANS_I8, MicroAtom.RANS_I8, MicroAtom.OZAKI_CRT_I8, MicroAtom.ZERO,
+    MicroAtom.INT8, MicroAtom.INT6, MicroAtom.INT4, MicroAtom.INT2, MicroAtom.LUT_I8, MicroAtom.LUT16, MicroAtom.NVFP4,
+    MicroAtom.LATTICE_E8_I8, MicroAtom.LATTICE_D4_I8, MicroAtom.MEALY_RANS_I8, MicroAtom.RANS_I8, MicroAtom.MIXED_RADIX_I8,
+    MicroAtom.OZAKI_CRT_I8, MicroAtom.ZERO,
 })
 
 
@@ -4100,9 +5003,10 @@ def lower_codec_to_transducer(
 
     from .hardware_model import HwOperand as _HwOp
     hw_i4_ok = _has_hw_i4(node)
-    supports_i8_micro = True if node is None else (hasattr(node, "supports_isa") and bool(node.supports_isa("apple_nax")))
-    supports_fp8_micro = bool(node is not None and not supports_i8_micro and hasattr(node, "supports_mma") and node.supports_mma(_HwOp.FP8))
-    sm120_tc = hasattr(node, "supports_isa") and node.supports_isa("sm120_tc")
+    is_apple_nax = hasattr(node, "supports_isa") and bool(node.supports_isa("apple_nax"))
+    sm120_tc = hasattr(node, "supports_isa") and bool(node.supports_isa("sm120_tc"))
+    supports_i8_micro = True if node is None else (is_apple_nax or sm120_tc)
+    supports_fp8_micro = bool(node is not None and not is_apple_nax and hasattr(node, "supports_mma") and node.supports_mma(_HwOp.FP8))
     return _transducer(air_capability_fingerprint(node), codec, k_dim, skip_fwht, hw_i4_ok,
                        supports_i8_micro, supports_fp8_micro, sm120_tc)
 
@@ -4378,8 +5282,16 @@ def sm120_raw_payload(micro: CodecMicroProgram):
 def sm120_stratum_mma(st: TransducerStratum) -> ExecCodomain:
     if st.radix_spec is not None and isinstance(st.codec.unwrap_transforms().core, MixedRadixPack):
         return ExecCodomain.I8
+    if st.ozaki_spec is not None:
+        return ExecCodomain.I8
     if st.is_pure_nvfp4 and st.k_len % 64 == 0:
         return ExecCodomain.FP4
+    if st.is_pure_fp8:
+        return ExecCodomain.FP8
+    if st.is_pure_bf16:
+        return ExecCodomain.BF16
+    if ExecCodomain.I8 in st.legal_codomains and st.stratum_kind in (StratumKind.DIRECT_I8, StratumKind.PIPE_I8):
+        return ExecCodomain.I8
     return ExecCodomain.BF16
 
 
@@ -4506,18 +5418,68 @@ def describe_transducer_footprint(
         codebook_space_s=0, codebook_group_dim=1,
     )
 
-def emit_codec_cuda(prog: CodecMicroProgram, fn_name: str, *, row_var: str | None = None) -> str:
-    return CodecMicroEmitter(CudaBackend(ExecCodomain.F32, row_var=row_var)).emit(prog, fn_name)
+def resolve_cuda_codomain(prog: CodecMicroProgram) -> ExecCodomain:
+    """Resolve canonical SM 120 CUDA execution codomain for a ``CodecMicroProgram``.
+
+    Codecs whose ``DequantAtomOp``s declare ``output_codomain == ExecCodomain.I8``
+    (e.g. ``StreamLutCode(codebook_codomain=ExecCodomain.I8)``, ``E8``, ``D4``, ``rANS``,
+    ``mealy_rans``, carry-free ``MixedRadixPack``, ``OzakiCrtCode``, ``ZERO``) lower to
+    ``ExecCodomain.I8`` when I8-targetable (no un-hoisted ``OrthoTransformOp`` or float FMA);
+    all other decode/encode programs lower to ``ExecCodomain.F32`` unless overridden explicitly.
+    """
+    if prog.direction == Direction.ENCODE:
+        return ExecCodomain.F32
+    deqs = [op for op in prog.ops if isinstance(op, DequantAtomOp)]
+    if deqs and all(op.output_codomain == ExecCodomain.I8 for op in deqs) and _micro_is_i8_targetable(prog):
+        return ExecCodomain.I8
+    return ExecCodomain.F32
 
 
-def emit_page_cuda(page: CodecPage, fn_name: str, direction: Direction) -> str:
+def emit_codec_cuda(
+    prog: CodecMicroProgram,
+    fn_name: str,
+    *,
+    codomain: ExecCodomain | None = None,
+    row_var: str | None = None,
+    defer_row_scale: bool = True,
+    defer_blk_scale: bool = True,
+    alu_policy: CudaAluMode | str = "auto",
+) -> str:
+    eff_cd = resolve_cuda_codomain(prog) if codomain is None else codomain
+    return CodecMicroEmitter(
+        CudaBackend(
+            eff_cd,
+            row_var=row_var,
+            defer_row_scale=defer_row_scale,
+            defer_blk_scale=defer_blk_scale,
+            alu_policy=alu_policy,
+        )
+    ).emit(prog, fn_name)
+
+
+def emit_page_cuda(
+    page: CodecPage,
+    fn_name: str,
+    direction: Direction,
+    *,
+    codomain: ExecCodomain | None = None,
+    with_scale: bool = False,
+    alu_policy: CudaAluMode | str = "auto",
+) -> str:
     is_enc = direction == Direction.ENCODE
     prog = page.program(direction)
+    eff_cd = resolve_cuda_codomain(prog) if codomain is None else codomain
+    if eff_cd not in (ExecCodomain.I8, ExecCodomain.F32):
+        raise NotImplementedError(f"TODO: emit_page_cuda unsupported codomain={eff_cd!r}")
+    is_i8 = eff_cd == ExecCodomain.I8
+    io_ty = "int8_t" if is_i8 else "float"
     smap, inner_fn = page.layout.stream_map(), f"{fn_name}_core"
-    core_src = CodecMicroEmitter(CudaBackend(ExecCodomain.F32)).emit(prog, inner_fn)
+    core_src = CodecMicroEmitter(CudaBackend(eff_cd, alu_policy=alu_policy)).emit(prog, inner_fn)
     ptr_lines: list[str] = []
     extra_params: list[str] = []
     call_args: list[str] = []
+    scale_roles = (StreamRole.SCALE, StreamRole.ROW_SCALE, StreamRole.GLOBAL_SCALE, StreamRole.BLK64_SCALE)
+    scale_spec: BufferSpec | None = None
     if is_enc:
         call_args.extend(["in_a", "in_b"])
         for sp in prog.inputs:
@@ -4531,6 +5493,8 @@ def emit_page_cuda(page: CodecPage, fn_name: str, direction: Direction) -> str:
             dt, bb, off, _ = smap[sp.name]; cty = BUFFER_ABI[dt].cuda
             ptr_lines.append(f"    {cty}* p_{sp.name} = reinterpret_cast<{cty}*>(page_base + {off}u + blk_idx * {bb}u);")
             call_args.append(f"p_{sp.name}")
+            if scale_spec is None and sp.role in scale_roles:
+                scale_spec = sp
     else:
         for sp in prog.inputs:
             if sp.is_scalar:
@@ -4539,22 +5503,96 @@ def emit_page_cuda(page: CodecPage, fn_name: str, direction: Direction) -> str:
                 dt, bb, off, _ = smap[sp.name]; cty = BUFFER_ABI[dt].cuda
                 ptr_lines.append(f"    const {cty}* p_{sp.name} = reinterpret_cast<const {cty}*>(page_base + {off}u + blk_idx * {bb}u);")
                 call_args.append(f"p_{sp.name}")
+                if scale_spec is None and sp.role in scale_roles:
+                    scale_spec = sp
             else:
                 cty = BUFFER_ABI[sp.dtype].cuda
                 extra_params.append(f"const {cty}* __restrict__ p_{sp.name}")
                 call_args.append(f"p_{sp.name}")
-    base_sig = "float in_a, float in_b, uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane" if is_enc else "const uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane, float& out_a, float& out_b"
+    scale_lines: list[str] = []
+    if with_scale:
+        if is_enc:
+            if scale_spec is None:
+                scale_lines.append("    (void)in_scale;")
+            elif scale_spec.dtype == BufferDtype.F32:
+                scale_lines.append(f"    if (lane == 0u) {{ p_{scale_spec.name}[0] = in_scale; }}")
+            elif scale_spec.dtype == BufferDtype.F16:
+                scale_lines.append(f"    if (lane == 0u) {{ *reinterpret_cast<__half*>(&p_{scale_spec.name}[0]) = f32_to_f16_rn(in_scale); }}")
+            else:
+                raise NotImplementedError(f"TODO: emit_page_cuda(ENCODE, with_scale=True) unsupported scale dtype={scale_spec.dtype!r}")
+        else:
+            if scale_spec is None:
+                scale_lines.append("    out_scale = 1.0f;")
+            elif scale_spec.dtype == BufferDtype.F32:
+                scale_lines.append(f"    out_scale = p_{scale_spec.name}[0];")
+            elif scale_spec.dtype == BufferDtype.F16:
+                scale_lines.append(f"    out_scale = __half2float(*reinterpret_cast<const __half*>(&p_{scale_spec.name}[0]));")
+            elif scale_spec.dtype == BufferDtype.U8:
+                sc_op = next((o for o in prog.ops if isinstance(o, ScaleApplyOp) and o.scale_buf == scale_spec.name), None)
+                if sc_op is not None and sc_op.scale_fmt == ScaleEncoding.E4M3:
+                    scale_lines.append(f"    out_scale = fp8_e4m3_to_f32(p_{scale_spec.name}[lane >> 3u]);")
+                elif sc_op is not None and sc_op.scale_fmt == ScaleEncoding.E8M0:
+                    scale_lines.append(f"    out_scale = __uint_as_float(static_cast<uint32_t>(p_{scale_spec.name}[lane >> 4u]) << 23u);")
+                else:
+                    raise NotImplementedError(f"TODO: emit_page_cuda(DECODE, with_scale=True) unsupported u8 scale_fmt for {scale_spec.name!r}")
+            else:
+                raise NotImplementedError(f"TODO: emit_page_cuda(DECODE, with_scale=True) unsupported scale dtype={scale_spec.dtype!r}")
+    if is_enc:
+        base_sig = (
+            f"{io_ty} in_a, {io_ty} in_b, float in_scale, uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane"
+            if with_scale else
+            f"{io_ty} in_a, {io_ty} in_b, uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane"
+        )
+    else:
+        base_sig = (
+            f"const uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane, {io_ty}& out_a, {io_ty}& out_b, float& out_scale"
+            if with_scale else
+            f"const uint8_t* __restrict__ page_base, uint32_t blk_idx, uint32_t lane, {io_ty}& out_a, {io_ty}& out_b"
+        )
     sig = base_sig + ((", " + ", ".join(extra_params)) if extra_params else "")
     tail = ["lane"] if is_enc else ["lane", "out_a", "out_b"]
-    return core_src + f"\n__device__ __forceinline__ void {fn_name}({sig}) {{\n" + "\n".join(ptr_lines) + f"\n    {inner_fn}(" + ", ".join(call_args + tail) + ");\n}\n"
+    body_lines = [*ptr_lines, f"    {inner_fn}(" + ", ".join(call_args + tail) + ");", *scale_lines]
+    return core_src + f"\n__device__ __forceinline__ void {fn_name}({sig}) {{\n" + "\n".join(body_lines) + "\n}\n"
 
 
-def emit_codec_page_pack_cuda(expr: CodecExpr, fn_name: str, *, page_bytes: int = 4096, skip_fwht: bool = True) -> str:
-    return emit_page_cuda(CodecPage.bind(expr, skip_fwht=skip_fwht, page_bytes=page_bytes), fn_name, Direction.ENCODE)
+def emit_codec_page_pack_cuda(
+    expr: CodecExpr,
+    fn_name: str,
+    *,
+    page_bytes: int = 4096,
+    skip_fwht: bool = True,
+    codomain: ExecCodomain | None = None,
+    with_scale: bool = False,
+    alu_policy: CudaAluMode | str = "auto",
+) -> str:
+    return emit_page_cuda(
+        CodecPage.bind(expr, skip_fwht=skip_fwht, page_bytes=page_bytes),
+        fn_name,
+        Direction.ENCODE,
+        codomain=codomain,
+        with_scale=with_scale,
+        alu_policy=alu_policy,
+    )
 
 
-def emit_codec_page_unpack_cuda(expr: CodecExpr, fn_name: str, *, page_bytes: int = 4096, skip_fwht: bool = True) -> str:
-    return emit_page_cuda(CodecPage.bind(expr, skip_fwht=skip_fwht, page_bytes=page_bytes), fn_name, Direction.DECODE)
+def emit_codec_page_unpack_cuda(
+    expr: CodecExpr,
+    fn_name: str,
+    *,
+    page_bytes: int = 4096,
+    skip_fwht: bool = True,
+    codomain: ExecCodomain | None = None,
+    with_scale: bool = False,
+    alu_policy: CudaAluMode | str = "auto",
+) -> str:
+    return emit_page_cuda(
+        CodecPage.bind(expr, skip_fwht=skip_fwht, page_bytes=page_bytes),
+        fn_name,
+        Direction.DECODE,
+        codomain=codomain,
+        with_scale=with_scale,
+        alu_policy=alu_policy,
+    )
 
 
 def pack_waterfilling_breakpoint_table(table: Any) -> bytes:
@@ -4709,7 +5747,7 @@ def emit_waterfilling_dispatch_cuda(
     cases: list[str] = []
     for cid_i, c_expr in seen_cids:
         h_fn = f"{fn_name}_enc_c{cid_i}"
-        helpers.append(emit_codec_page_pack_cuda(c_expr, h_fn, page_bytes=page_bytes, skip_fwht=True))
+        helpers.append(emit_codec_page_pack_cuda(c_expr, h_fn, page_bytes=page_bytes, skip_fwht=True, codomain=ExecCodomain.F32))
         cases.append(f"        case {cid_i}: {h_fn}(x0, x1, page_ptr, 0u, lane); break;")
     return "\n".join(helpers) + f"""
 extern "C" __global__ void {fn_name}(
@@ -4752,11 +5790,15 @@ extern "C" __global__ void {fn_name}(
 
 __all__ = [
     "AirSsaBackend", "AppleNaxSramLayout", "BufferSpec", "CodecMicroEmitter", "CodecMicroOp", "CodecMicroProgram",
-    "CodecPageLayout", "CodecTransducerSpec", "CombineStrataOp", "CudaBackend", "DequantAtomOp", "DiagonalGaugeOp", "LoadBitsOp", "MmseGainOp", "OrthoTransformOp",
+    "CodecPageLayout", "CodecTransducerSpec", "CombineStrataOp", "CudaAluChainProfile", "CudaAluCostDecision",
+    "CudaAluMode", "CudaBackend", "DequantAtomOp", "DiagonalGaugeOp", "LoadBitsOp", "MmseGainOp", "OrthoTransformOp",
     "QuantEncodeOp", "RadixPackOp", "RadixUnpackOp", "ResidualSubOp", "ScaleApplyOp", "SliceStratumOp",
-    "SparseSelectOp", "StratumKind", "TransducerFootprint", "TransducerPermutation", "TransducerProduct", "TransducerStratum",
-    "codec_page_layout", "compute_apple_nax_sram_layout",
-    "describe_transducer_footprint", "emit_codec_air_ssa", "emit_codec_cuda", "emit_codec_page_pack_cuda",
-    "emit_codec_page_unpack_cuda", "emit_waterfilling_dispatch_air_ssa", "emit_waterfilling_dispatch_cuda",
-    "lift_domain_to_codec_expr", "lower_codec_expr", "lower_codec_to_transducer", "pack_waterfilling_breakpoint_table",
+    "SparseSelectOp", "StratumKind", "TRIT5_LUT_U32", "TransducerFootprint", "TransducerPermutation",
+    "TransducerProduct", "TransducerStratum", "build_swar_tans_table", "codec_page_layout",
+    "compute_apple_nax_sram_layout", "describe_transducer_footprint", "emit_codec_air_ssa", "emit_codec_cuda",
+    "emit_codec_page_pack_cuda", "emit_codec_page_unpack_cuda", "emit_dyadic_rescale_cuda", "emit_page_cuda",
+    "emit_swar_tans_to_mr2x2_cuda", "emit_swar_trit5_to_mr2x2_cuda", "emit_waterfilling_dispatch_air_ssa",
+    "emit_waterfilling_dispatch_cuda", "lift_domain_to_codec_expr", "lower_codec_expr", "lower_codec_to_transducer",
+    "pack_swar_tans_block", "pack_trit5_bytes", "pack_waterfilling_breakpoint_table", "resolve_cuda_codomain",
+    "select_cuda_alu_mode", "unpack_swar_tans_block", "unpack_trit5_bytes",
 ]
