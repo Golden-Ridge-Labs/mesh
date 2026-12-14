@@ -37,6 +37,8 @@ from typing import Any, Literal
 
 import torch
 
+from .eager_guard import allow_compiler_frontend
+
 EngramStorageDtype = Literal["int8", "bf16", "fp16"]
 EngramIoBackendKind = Literal["io_uring", "pread", "mmap"]
 
@@ -111,7 +113,7 @@ def _u8_tensor_memoryview(tensor: torch.Tensor) -> memoryview:
     if n == 0:
         return memoryview(bytearray())
     arr = (ctypes.c_ubyte * n).from_address(int(tensor.data_ptr()))
-    return memoryview(arr)
+    return memoryview(arr).cast("B")
 
 
 def require_sm120_cuda_device(device: str | torch.device | None = None) -> torch.device:
@@ -183,7 +185,8 @@ def compute_engram_ngram_slots(
     if not orders or any(o < 1 for o in orders):
         raise ValueError(f"ngram_orders must be non-empty positive integers, got {ngram_orders!r}")
 
-    toks_cpu = token_ids.detach().to(device="cpu", dtype=torch.int64).contiguous()
+    with allow_compiler_frontend("engram_ssd_offload"):
+        toks_cpu = token_ids.detach().to(device="cpu", dtype=torch.int64).contiguous()
     if toks_cpu.ndim == 1:
         toks_2d = toks_cpu.unsqueeze(0)
     else:
@@ -476,20 +479,26 @@ def _encode_head_rows(
     expected_shape = (spec.vocab_slots_per_head, spec.engram_dim)
     if tuple(head_data.shape) != expected_shape:
         raise ValueError(f"Expected head tensor shape {expected_shape}, got {tuple(head_data.shape)}")
-    head_cpu = head_data.detach().to(device="cpu").contiguous()
+    with allow_compiler_frontend("engram_ssd_offload"):
+        head_cpu = head_data.detach().to(device="cpu").contiguous()
+        head_scales_cpu = (
+            head_scales.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            if head_scales is not None
+            else None
+        )
     packed = torch.zeros((spec.vocab_slots_per_head, spec.row_stride_bytes), dtype=torch.uint8, device="cpu")
 
     if spec.storage_dtype == "int8":
         if head_cpu.dtype == torch.int8:
-            if head_scales is None:
+            if head_scales_cpu is None:
                 raise ValueError(
                     "Explicit per-row scales tensor is required when writing raw torch.int8 Engram rows"
                 )
             q_i8 = head_cpu
-            sc = head_scales.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            sc = head_scales_cpu
         elif head_cpu.dtype in (torch.float32, torch.bfloat16, torch.float16):
-            if head_scales is not None:
-                sc = head_scales.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            if head_scales_cpu is not None:
+                sc = head_scales_cpu
             else:
                 f32 = head_cpu.to(torch.float32)
                 max_abs = f32.abs().amax(dim=-1).clamp_min(1e-8)
@@ -1627,26 +1636,27 @@ class EngramSsdPrefetcher:
             return ring
         ring = []
         shape = (self._max_tokens, self._spec.engram_dim)
-        for _ in range(self._num_staging_slots):
-            host_pinned: dict[int, torch.Tensor] = {}
-            device_bufs: dict[int, torch.Tensor] = {}
-            layer_events: dict[int, torch.cuda.Event] = {}
-            for layer in self._spec.engram_layers:
-                host_pinned[layer] = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
-                dev_buf = torch.empty(shape, dtype=dtype, device=self._device)
-                device_bufs[layer] = dev_buf
-                self._vram_bytes += int(dev_buf.numel() * dev_buf.element_size())
-                layer_events[layer] = torch.cuda.Event(enable_timing=False)
-            ring.append(
-                _StagingSlotBuffers(
-                    host_pinned=host_pinned,
-                    device_bufs=device_bufs,
-                    layer_events=layer_events,
-                    h2d_start_event=torch.cuda.Event(enable_timing=True),
-                    h2d_end_event=torch.cuda.Event(enable_timing=True),
-                    in_flight=False,
+        with allow_compiler_frontend("engram_ssd_offload"):
+            for _ in range(self._num_staging_slots):
+                host_pinned: dict[int, torch.Tensor] = {}
+                device_bufs: dict[int, torch.Tensor] = {}
+                layer_events: dict[int, torch.cuda.Event] = {}
+                for layer in self._spec.engram_layers:
+                    host_pinned[layer] = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+                    dev_buf = torch.empty(shape, dtype=dtype, device=self._device)
+                    device_bufs[layer] = dev_buf
+                    self._vram_bytes += int(dev_buf.numel() * dev_buf.element_size())
+                    layer_events[layer] = torch.cuda.Event(enable_timing=False)
+                ring.append(
+                    _StagingSlotBuffers(
+                        host_pinned=host_pinned,
+                        device_bufs=device_bufs,
+                        layer_events=layer_events,
+                        h2d_start_event=torch.cuda.Event(enable_timing=True),
+                        h2d_end_event=torch.cuda.Event(enable_timing=True),
+                        in_flight=False,
+                    )
                 )
-            )
         self._staging_rings[dtype] = ring
         return ring
 
@@ -1841,30 +1851,31 @@ class EngramSsdPrefetcher:
                     cache.put_batch(uniq_keys, miss_buf[ub_t])
 
         # Reduce across heads into pinned staging first so H2D timing measures pure PCIe DMA.
-        for layer in spec.engram_layers:
-            reduced = _reduce_rows_u8(
-                assembled_by_layer[layer],
-                spec=spec,
-                m_tokens=m_tokens,
-                output_dtype=out_dtype,
-                int8_reduce_shift=self._int8_reduce_shift,
-            )
-            slot_buf.host_pinned[layer][:m_tokens].copy_(reduced)
-
-        # Launch async H2D copies on the dedicated non-blocking CUDA copy stream.
-        with torch.cuda.stream(self._h2d_stream):
-            slot_buf.h2d_start_event.record(self._h2d_stream)
+        with allow_compiler_frontend("engram_ssd_offload"):
             for layer in spec.engram_layers:
-                host_view = slot_buf.host_pinned[layer][:m_tokens]
-                dev_view = slot_buf.device_bufs[layer][:m_tokens]
-                dev_view.copy_(host_view, non_blocking=True)
-                ev = slot_buf.layer_events[layer]
-                ev.record(self._h2d_stream)
+                reduced = _reduce_rows_u8(
+                    assembled_by_layer[layer],
+                    spec=spec,
+                    m_tokens=m_tokens,
+                    output_dtype=out_dtype,
+                    int8_reduce_shift=self._int8_reduce_shift,
+                )
+                slot_buf.host_pinned[layer][:m_tokens].copy_(reduced)
 
-                layer_tensors[layer] = dev_view
-                layer_events[layer] = ev
-                step_pcie_h2d_bytes += int(dev_view.numel() * dev_view.element_size())
-            slot_buf.h2d_end_event.record(self._h2d_stream)
+            # Launch async H2D copies on the dedicated non-blocking CUDA copy stream.
+            with torch.cuda.stream(self._h2d_stream):
+                slot_buf.h2d_start_event.record(self._h2d_stream)
+                for layer in spec.engram_layers:
+                    host_view = slot_buf.host_pinned[layer][:m_tokens]
+                    dev_view = slot_buf.device_bufs[layer][:m_tokens]
+                    dev_view.copy_(host_view, non_blocking=True)
+                    ev = slot_buf.layer_events[layer]
+                    ev.record(self._h2d_stream)
+
+                    layer_tensors[layer] = dev_view
+                    layer_events[layer] = ev
+                    step_pcie_h2d_bytes += int(dev_view.numel() * dev_view.element_size())
+                slot_buf.h2d_end_event.record(self._h2d_stream)
 
         slot_buf.in_flight = True
         self._pcie_h2d_bytes += step_pcie_h2d_bytes
