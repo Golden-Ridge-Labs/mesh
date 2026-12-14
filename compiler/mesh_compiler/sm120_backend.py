@@ -378,8 +378,6 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
         "k": k, "kv": k, "in_dim": k, "out_dim": n, "split_k": sk, "split_kv": int(tcfg.get("split_kv", sk)), "splits": sk, "n_parts": sk, "numel": nel, "total": nel,
         "num_blocks": (nel + 63) // 64,
         "pub_epoch": int(meta.get("pub_epoch", 1) or 1),
-        "dyadic_m": int(meta.get("dyadic_m", getattr(attrs, "dyadic_m", 0) or 0)),
-        "dyadic_shift": int(meta.get("dyadic_shift", getattr(attrs, "dyadic_shift", 0) or 0)),
         "prng_seed": int(meta.get("prng_seed", getattr(attrs, "prng_seed", 0x9E3779B9) or 0x9E3779B9)) & 0xFFFFFFFF,
         "k_hi": int(meta.get("outlier_split_k", getattr(attrs, "outlier_split_k", 0) or 0)),
         "flags": rc_flags, "eps": _fscalar("eps", 1e-6), "scale": _fscalar("scale", 1.0),
@@ -400,9 +398,9 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
         elif imode is IndirectMode.PAGED_KV:
             scalars["batch_seqs"] = int(b if (bs := (attrs.batch_seqs if attrs.batch_seqs is not None else meta.get('batch_seqs', b))) is None else bs)
             if (mp := (attrs.max_pages if attrs.max_pages is not None else meta.get('max_pages'))) is not None: scalars["max_pages"] = int(mp)
-    for ok in ("num_experts", "num_ranks", "total_routed", "batch_seqs", "max_pages", "vc_id", "sf_expert_stride", "slot_div_magic"):
-        if (value := getattr(attrs, ok)) is not None: scalars[ok] = value
-        elif ok in meta and ok not in scalars: scalars[ok] = meta[ok]
+    for ok in ("num_experts", "num_ranks", "total_routed", "batch_seqs", "max_pages", "vc_id", "sf_expert_stride", "slot_div_magic", "dyadic_m", "dyadic_shift"):
+        if (value := getattr(attrs, ok, None)) is not None: scalars[ok] = value
+        elif ok in meta and meta[ok] is not None and ok not in scalars: scalars[ok] = meta[ok]
     if (tx_e := extract_transfer_edge(sop)) is not None and "vc_id" not in scalars: scalars["vc_id"] = int(getattr(tx_e, "vc_id", 0))
     if len(in_l) >= 2 and getattr(in_l[1], "domain", None) is not None:
         for s_idx, spec in enumerate(getattr(in_l[1].domain, "strata", ()) or ()): scalars[f"k_s{s_idx}"] = int(getattr(spec, "col_extent", 0))

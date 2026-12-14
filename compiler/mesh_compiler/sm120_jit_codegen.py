@@ -2604,7 +2604,7 @@ def _emit_swar_i8_pointwise_kernel(
         "    const int64_t blk_base = blk << 6;",
         "    if (blk_base >= total_elems) return;",
         "    const int64_t elem4 = blk_base + (static_cast<int64_t>(lane) << 2);",
-        "    const int32_t rem4 = (elem4 < total_elems) ? static_cast<int32_t>(min(4LL, total_elems - elem4)) : 0;",
+        "    const int32_t rem4 = (elem4 < total_elems) ? (((total_elems - elem4) < 4) ? static_cast<int32_t>(total_elems - elem4) : 4) : 0;",
     ]
     if has_tail_in and in0_info is None:
         body.append(f"    const float* x_tail_sc = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(X) + {emit_tail_scale_offset_c_expr('total_elems', elem_bytes=1, align=al)});")
@@ -2937,6 +2937,8 @@ def _emit_swar_i8_page_contract_kernel(
     a_ty = "uint8_t" if a_info is not None else "int8_t"
     b_ty = "uint8_t" if b_info is not None else "int8_t"
     o_ty = "uint8_t" if o_info is not None else "int8_t"
+    meta = dict(prog.metadata)
+    use_dyadic = (o_info is None) or ("dyadic_m" in meta) or ("dyadic_shift" in meta)
     params = [
         (f"const {a_ty}* __restrict__ A", "A", "ptr"),
         (f"const {b_ty}* __restrict__ B", "B", "ptr"),
@@ -2944,8 +2946,7 @@ def _emit_swar_i8_page_contract_kernel(
         ("int32_t M", "M", "i32"),
         ("int32_t N", "N", "i32"),
         ("int32_t K", "K", "i32"),
-        ("int32_t dyadic_m", "dyadic_m", "i32"),
-        ("int32_t dyadic_shift", "dyadic_shift", "i32"),
+        *( [("int32_t dyadic_m", "dyadic_m", "i32"), ("int32_t dyadic_shift", "dyadic_shift", "i32")] if use_dyadic else [] ),
         ("uint32_t prng_seed", "prng_seed", "u32"),
         ("float scale_a", "scale_a", "f32"),
         ("float scale_b", "scale_b", "f32"),
@@ -3013,12 +3014,12 @@ def _emit_swar_i8_page_contract_kernel(
         "    const int64_t o_blk = static_cast<int64_t>(row) * n_blks_n + n_blk;",
         "    uint32_t lmax = max((acc_pair[0] < 0 ? 0u - static_cast<uint32_t>(acc_pair[0]) : static_cast<uint32_t>(acc_pair[0])), (acc_pair[1] < 0 ? 0u - static_cast<uint32_t>(acc_pair[1]) : static_cast<uint32_t>(acc_pair[1])));",
         "    const uint32_t bmax = sm120_swar_warp_max_u32(lmax);",
-        "    const uint32_t sh = (dyadic_m > 0) ? static_cast<uint32_t>(max(0, dyadic_shift)) : sm120_swar_min_shift_for_i8(bmax);",
+        *(["    const uint32_t sh = (dyadic_m > 0) ? static_cast<uint32_t>(max(0, dyadic_shift)) : sm120_swar_min_shift_for_i8(bmax);"] if use_dyadic else ["    const uint32_t sh = sm120_swar_min_shift_for_i8(bmax);"]),
         "    const uint32_t h0 = sm120_swar_hash32(prng_seed ^ static_cast<uint32_t>((o_blk << 5) + lane));",
         "    int8_t q_out[2] = {0, 0};",
         "    #pragma unroll",
         "    for (int p = 0; p < 2; ++p) {",
-        "        int64_t v = (dyadic_m > 0) ? (static_cast<int64_t>(acc_pair[p]) * static_cast<int64_t>(dyadic_m)) : static_cast<int64_t>(acc_pair[p]);",
+        *(["        int64_t v = (dyadic_m > 0) ? (static_cast<int64_t>(acc_pair[p]) * static_cast<int64_t>(dyadic_m)) : static_cast<int64_t>(acc_pair[p]);"] if use_dyadic else ["        int64_t v = static_cast<int64_t>(acc_pair[p]);"]),
         "        const uint64_t mag = (v < 0) ? (0ull - static_cast<uint64_t>(v)) : static_cast<uint64_t>(v);",
         "        const uint32_t r = (p == 0) ? (h0 & 0xFFFFu) : (h0 >> 16);",
         "        const uint64_t mask = (sh == 0u) ? 0ull : ((sh >= 16u) ? 0xFFFFull : ((1ull << sh) - 1ull));",
@@ -3384,7 +3385,7 @@ def emit_sm120_i8_transfer_fold_cuda(
             "    const int64_t blk_base = blk << 6;",
             "    if (blk_base >= total_elems) return;",
             "    const int64_t elem4 = blk_base + (static_cast<int64_t>(lane) << 2);",
-            "    const int32_t rem4 = (elem4 < total_elems) ? static_cast<int32_t>(min(4LL, total_elems - elem4)) : 0;",
+            "    const int32_t rem4 = (elem4 < total_elems) ? (((total_elems - elem4) < 4) ? static_cast<int32_t>(total_elems - elem4) : 4) : 0;",
         ]
         if has_tail_scale:
             body.extend([
