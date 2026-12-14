@@ -5664,6 +5664,7 @@ def _lower_physical_graph(
                 page_codec is None
                 and oi_out == 0
                 and node.supports_isa(LoweringISA.SM120_SIMT)
+                and eff_edge_st.is_i8
                 and isinstance(sp.op, (PointwiseOp, FrameCastOp, RowFoldOp, ContractOp, Stream2COp, TransferOp))
             ):
                 page_codec = eff_edge_st.codec_page
