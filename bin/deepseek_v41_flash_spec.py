@@ -310,7 +310,7 @@ class DeepSeekV41FlashGraphSpec:
     kv_pool_map: dict[int, int]
     kv_fanout_targets: dict[str, tuple[int, ...]]
     persistent_ports: tuple[PersistentStatePort, ...]
-    grouped_moe_node_meta: dict[str, tuple[int, int, int, str, str]]
+    grouped_moe_node_meta: dict[str, tuple[int, int, int, str, str, str]]
 
 
 def _edge_id(ckpt_key: str) -> str:
@@ -362,7 +362,7 @@ def build_deepseek_v41_flash_fx_graph(
     weight_shapes: dict[str, tuple[int, ...]] = {}
     weight_roles: dict[str, str] = {}
     weight_layers: dict[str, int] = {}
-    grouped_moe_meta: dict[str, tuple[int, int, int, str, str]] = {}
+    grouped_moe_meta: dict[str, tuple[int, int, int, str, str, str]] = {}
 
     def _meta(node: fx.Node, shape: tuple[int, ...], dt: torch.dtype = dtype) -> fx.Node:
         node.meta["tensor_meta"] = _TensorMeta(shape=tuple(shape), dtype=dt, device=dev)
@@ -412,6 +412,8 @@ def build_deepseek_v41_flash_fx_graph(
     used_pools = sorted({config.kv_pool_for_layer(l) for l in range(l_start, l_end)})
     kv_pools: dict[int, tuple[fx.Node, fx.Node, fx.Node, fx.Node, fx.Node, fx.Node]] = {}
     persistent_ports: list[PersistentStatePort] = []
+    k_pool_bytes = num_pages * config.num_kv_heads * config.page_size * (config.d_k // 2)
+    v_pool_bytes = num_pages * config.num_kv_heads * config.page_size * (config.d_v // 2)
     for p in used_pools:
         kp = _inp(f"kv_pool_{p}_k", (num_pages, config.num_kv_heads, config.page_size, config.d_k // 2), torch.uint8)
         vp = _inp(f"kv_pool_{p}_v", (num_pages, config.num_kv_heads, config.page_size, config.d_v // 2), torch.uint8)
@@ -421,8 +423,8 @@ def build_deepseek_v41_flash_fx_graph(
         vg = _inp(f"kv_pool_{p}_v_gscale", (1,), torch.float32)
         kv_pools[p] = (kp, vp, ks, vs, kg, vg)
         persistent_ports.extend((
-            PersistentStatePort(f"kv_pool_{p}_k", f"kv_pool_{p}_k", "kv_cache"),
-            PersistentStatePort(f"kv_pool_{p}_v", f"kv_pool_{p}_v", "kv_cache"),
+            PersistentStatePort(f"kv_pool_{p}_k", f"kv_pool_{p}_k", f"kv_pool_{p}_k", k_pool_bytes, is_kv_cache=True),
+            PersistentStatePort(f"kv_pool_{p}_v", f"kv_pool_{p}_v", f"kv_pool_{p}_v", v_pool_bytes, is_kv_cache=True),
         ))
 
     kv_pool_map: dict[int, int] = {l: config.kv_pool_for_layer(l) for l in range(l_start, l_end)}
@@ -569,8 +571,8 @@ def build_deepseek_v41_flash_fx_graph(
                 w_ed = _weight(f"layers.{l}.moe.experts.down.weight", (config.num_routed_experts * d, config.expert_ffn_dim), "moe_expert", l)
                 routed_mid = _linear(x_ffn, w_eg, (m_tokens, config.expert_ffn_dim))
                 routed_out = _linear(routed_mid, w_ed, (m_tokens, d))
-                grouped_moe_meta[routed_mid.name] = (config.num_routed_experts, config.expert_ffn_dim, d, tasks_n.name, toks_n.name)
-                grouped_moe_meta[routed_out.name] = (config.num_routed_experts, d, config.expert_ffn_dim, tasks_n.name, toks_n.name)
+                grouped_moe_meta[routed_mid.name] = (config.num_routed_experts, config.expert_ffn_dim, d, tasks_n.name, toks_n.name, "swiglu")
+                grouped_moe_meta[routed_out.name] = (config.num_routed_experts, d, config.expert_ffn_dim, tasks_n.name, toks_n.name, "")
                 ffn_out = _add(ffn_out, routed_out, (m_tokens, d))
             else:
                 for e_slot in range(config.top_k):
@@ -720,15 +722,22 @@ def lower_deepseek_spec_to_mesh_ir(
     for nd in ir_graph.nodes:
         out0 = nd.outputs[0] if nd.outputs else None
         if out0 and out0 in spec.grouped_moe_node_meta:
-            n_exp, n_out, k_in, tasks_e, toks_e = spec.grouped_moe_node_meta[out0]
-            nd.attrs = nd.attrs.updated(
-                indirect_domain=IndirectTileDomain(
+            n_exp, n_out, k_in, tasks_e, toks_e, act_s = spec.grouped_moe_node_meta[out0]
+            nd.inputs = [*nd.inputs[:2], tasks_e, toks_e]
+            nd.u = [spec.batch * spec.q_len, n_out, k_in, *nd.u[3:]]
+            upd: dict[str, Any] = {
+                "tile_program": None,
+                "contract": None,
+                "indirect_domain": IndirectTileDomain(
                     mode=IndirectMode.GROUPED_MOE,
                     group_count=n_exp,
                     ragged_extent=RaggedExtent(tasks_e, toks_e, max(1, spec.batch * spec.q_len), max(1, spec.batch * spec.q_len * spec.config.top_k)),
                 ),
-                num_experts=n_exp,
-            )
+                "num_experts": n_exp,
+            }
+            if act_s:
+                upd["act"] = act_s
+            nd.attrs = nd.attrs.updated(**upd)
     return annotate_mesh_ir_with_tile_programs(ir_graph)
 
 

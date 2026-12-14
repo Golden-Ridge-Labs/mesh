@@ -41,18 +41,12 @@ from deepseek_v41_flash_spec import (
     require_sm120_node,
 )
 from mesh_compiler.codec_algebra import (
-    ATOM_FP8_E4M3,
-    ATOM_INT2,
     ATOM_INT8,
     ATOM_WIRE_BF16,
     CodecExpr,
     DiagonalGauge,
-    MixedRadixPack,
     OrthoWrap,
     RAD_FWHT64_BASIS,
-    ScaleFmt,
-    SparseOutlierSplit,
-    StreamLutCode,
     TensorMoments,
 )
 from mesh_compiler.codec_optimizer import (
@@ -65,7 +59,6 @@ from mesh_compiler.codec_optimizer import (
     quantize_nvfp4_2d,
     quantize_weight_fwht_diag_ldlq,
 )
-from mesh_compiler.codec_types import ExecCodomain
 from mesh_compiler.eager_guard import allow_compiler_frontend
 from mesh_compiler.hardware_model import NodeArch, RTX_5090_NODE
 from mesh_compiler.sm120_backend import CompiledSM120MeshGraph
@@ -350,23 +343,6 @@ def plan_deepseek_v41_flash_codecs(
     return plan
 
 
-def _default_packable_moe_codec(expr: CodecExpr) -> CodecExpr:
-    """Select the exact SM 120 AOT-packable <2.25 bpw codec matching DP choice."""
-    unw = expr.unwrap_transforms()
-    if isinstance(unw.core, (MixedRadixPack, SparseOutlierSplit)):
-        return expr
-    if isinstance(unw.core, StreamLutCode):
-        # Use dense 5-trit/byte ternary + FP8 sparse outlier split when rANS pair-state stream isn't compacted
-        if unw.core.entropy_wrap in ("rans", "mealy_rans"):
-            trit5 = MixedRadixPack(
-                ATOM_INT2, row_pack=1, col_pack=5, base_a=1, base_w=3,
-                q_a_max=1, q_w_max=1, hw_a_bits=8, hw_w_bits=8,
-                carry_free_mma=False, scale_fmt=ScaleFmt.PER_ROW_FP32,
-            )
-            return OrthoWrap(RAD_FWHT64_BASIS, DiagonalGauge(SparseOutlierSplit(1, 64, ATOM_FP8_E4M3, trit5), alpha=0.5, folded_into_norm=True))
-    return expr
-
-
 @dataclass(frozen=True)
 class DeepSeekAOTQuantResult:
     """Full 40-layer offline AOT quantization summary & packed weight artifacts."""
@@ -420,16 +396,16 @@ def quantize_deepseek_v41_flash_aot(
 
     def _codec_for_key(ckpt_key: str, role: str, layer_idx: int) -> CodecExpr:
         if ckpt_key in assign_by_name:
-            return _default_packable_moe_codec(assign_by_name[ckpt_key])
+            return assign_by_name[ckpt_key]
         if role == "moe_expert":
             for suffix in ("gate_proj.weight", "up_proj.weight", "down_proj.weight"):
                 if ckpt_key.endswith(suffix):
                     agg = f"layers.{layer_idx}.moe.experts.{suffix}"
                     if agg in assign_by_name:
-                        return _default_packable_moe_codec(assign_by_name[agg])
+                        return assign_by_name[agg]
             agg_g = f"layers.{layer_idx}.moe.experts.gate_proj.weight"
             if agg_g in assign_by_name:
-                return _default_packable_moe_codec(assign_by_name[agg_g])
+                return assign_by_name[agg_g]
             raise KeyError(f"Missing DP codec assignment for routed MoE expert {ckpt_key!r}")
         if role in DEFAULT_SENSITIVITY_FLOOR_ROLES:
             fl = DEFAULT_SENSITIVITY_FLOOR_ROLES[role]

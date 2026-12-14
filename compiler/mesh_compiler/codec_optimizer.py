@@ -89,11 +89,22 @@ def _build_layer_frontier(
     tm = spec.tensor_moments
     if spec.act_moments is not None and tm is not None and spec.act_moments.act_active_fraction < tm.act_active_fraction:
         tm = replace(tm, act_active_fraction=spec.act_moments.act_active_fraction)
+    def _bpe_within_bounds(ex: CodecExpr) -> bool:
+        eb = ca.effective_bpe(ex)
+        if spec.min_bpe > 0.0 and eb < float(spec.min_bpe) - 1e-6:
+            return False
+        if spec.max_bpe is not None and eb > float(spec.max_bpe) + 1e-6:
+            return False
+        return True
+
+    bpe_filter = _bpe_within_bounds if (spec.min_bpe > 0.0 or spec.max_bpe is not None) else None
+
     def candidates(target, k, depth):
         return ca.solve_compositional_codec_dp(
             target, node=node, channel_energies=energies, tensor_moments=tm, partner_bases=spec.partner_bases,
             depth_L=depth, depth_idx=depth_idx, temperature=temperature, m=spec.m, n=spec.n, k=k,
             max_lyapunov_shift=max_lyapunov_shift, require_measured=require_measured,
+            candidate_filter=bpe_filter,
         )
     if spec.domain in (DataDomain.KV_HOT, DataDomain.KV_COLD):
         kv_pts = candidates(node, spec.k, depth_L)
@@ -125,9 +136,16 @@ def _build_layer_frontier(
         else:
             energies = None
         rr = "ldlq" if (spec.has_hessian or spec.hessian_64 is not None) else "rtn"
-        cands = [pt.expr for pt in candidates(node, kt, depth_L)]
+        if spec.extra_candidates and (spec.min_bpe >= 16.0 or (spec.max_bpe is not None and spec.max_bpe <= 2.25)):
+            cands = list(spec.extra_candidates)
+        else:
+            cands = [pt.expr for pt in candidates(node, kt, depth_L)]
     if spec.extra_candidates:
         cands = list(dict.fromkeys((*cands, *spec.extra_candidates)))
+    if bpe_filter is not None and not (spec.is_recurrent or spec.error_feedback):
+        filtered = [ex for ex in cands if _bpe_within_bounds(ex)]
+        if filtered:
+            cands = filtered
     if spec.is_recurrent or spec.error_feedback:
         carries = spec.carry_choices or tuple(dict.fromkeys(cands))
         cands = (RecurrentCarryCodec(base, carry) for base in tuple(cands) for carry in carries)
@@ -187,12 +205,44 @@ def optimize_network_codecs(
     def axes(c):
         return (c.total_bytes, c.weighted_kl, resource(c), *(cost_fn(c) if cost_fn else ()))
     frontiers = []
+    base_cache: dict[tuple[Any, ...], list[LayerCodecCandidate]] = {}
     for layer in layers:
-        choices = _build_layer_frontier(
-            layer, node, cluster=cluster, depth_L=len(layers), depth_idx=layer.layer_idx,
-            temperature=temperature, max_lyapunov_shift=max_lyapunov_shift,
-            require_measured=require_measured,
+        can_cache = (
+            layer.channel_norms is None
+            and layer.tensor_moments is None
+            and layer.act_moments is None
+            and layer.hessian_64 is None
+            and not layer.comm_cut_left
+            and not layer.comm_cut_right
+            and not require_measured
         )
+        if can_cache:
+            ckey = (
+                layer.domain, layer.m, layer.n, layer.k,
+                layer.min_bpe, layer.max_bpe, layer.extra_candidates,
+                layer.is_recurrent, layer.error_feedback, layer.has_hessian,
+                layer.kv_mode, layer.seq_len, layer.window_len, layer.hot_window,
+                layer.key_value_tied, layer.preserve_sink, layer.kv_storage_factor,
+                layer.basis_hoisted_qk, layer.pipelined, layer.link_gbs,
+                layer.partner_bases, layer.act_codec, layer.carry_choices,
+            )
+            base_choices = base_cache.get(ckey)
+            if base_choices is None:
+                unit_layer = replace(layer, fisher_sensitivity=1.0)
+                base_choices = _build_layer_frontier(
+                    unit_layer, node, cluster=cluster, depth_L=len(layers), depth_idx=0,
+                    temperature=temperature, max_lyapunov_shift=max_lyapunov_shift,
+                    require_measured=require_measured,
+                )
+                base_cache[ckey] = base_choices
+            f_sens = float(layer.fisher_sensitivity)
+            choices = [replace(c, weighted_kl=c.weighted_kl * f_sens) for c in base_choices]
+        else:
+            choices = _build_layer_frontier(
+                layer, node, cluster=cluster, depth_L=len(layers), depth_idx=layer.layer_idx,
+                temperature=temperature, max_lyapunov_shift=max_lyapunov_shift,
+                require_measured=require_measured,
+            )
         frontiers.append(ca.pareto_nondominated(choices, axes, eps=0.0))
     kl_cap = math.inf if max_total_kl is None else max_total_kl
     pos = allocate_frontiers(frontiers, resource, byte_cap, kl_cap)
@@ -2779,36 +2829,20 @@ def deepseek_sub4_moe_candidates() -> tuple[CodecExpr, ...]:
         ),
         ca.OrthoWrap(
             RAD_FWHT64_BASIS,
-            ca.DiagonalGauge(ca.SparseOutlierSplit(2, 64, ca.ATOM_FP8_E4M3, trit5), alpha=0.5, folded_into_norm=True),
-        ),
-        ca.OrthoWrap(
-            RAD_FWHT64_BASIS,
-            ca.DiagonalGauge(
-                ca.StreamLutCode(
-                    bits_per_index=2, group_dim=1, stages=1, codebook_codomain=ExecCodomain.I8,
-                    dyadic_default=True, lattice_coset="e8", entropy_wrap="mealy_rans",
-                    block_size=64, scale_fmt=ScaleFmt.PER_ROW_FP32,
-                ),
-                alpha=0.5, folded_into_norm=True,
-            ),
-        ),
-        ca.OrthoWrap(
-            RAD_FWHT64_BASIS,
-            ca.DiagonalGauge(
-                ca.StreamLutCode(
-                    bits_per_index=2, group_dim=1, stages=1, codebook_codomain=ExecCodomain.I8,
-                    dyadic_default=True, lattice_coset="e8", entropy_wrap="rans",
-                    block_size=64, scale_fmt=ScaleFmt.PER_ROW_FP32,
-                ),
-                alpha=0.5, folded_into_norm=True,
-            ),
-        ),
-        ca.OrthoWrap(
-            RAD_FWHT64_BASIS,
             ca.DiagonalGauge(
                 ca.StreamLutCode(
                     bits_per_index=2, group_dim=1, stages=1, codebook_codomain=ExecCodomain.I8,
                     dyadic_default=True, block_size=64, scale_fmt=ScaleFmt.PER_ROW_FP32,
+                ),
+                alpha=0.5, folded_into_norm=True,
+            ),
+        ),
+        ca.OrthoWrap(
+            RAD_FWHT64_BASIS,
+            ca.DiagonalGauge(
+                ca.StreamLutCode(
+                    bits_per_index=2, group_dim=1, stages=1, codebook_codomain=ExecCodomain.I8,
+                    dyadic_default=True, block_size=64, scale_fmt=ScaleFmt.BLK64_FP16,
                 ),
                 alpha=0.5, folded_into_norm=True,
             ),
