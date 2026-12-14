@@ -2409,8 +2409,22 @@ def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTra
         if not std_sm:
             return
         is_bwd = prog.ad_phase == ADPhase.BACKWARD
-        bkvs: tuple[int, ...] = (64,) if is_bwd else (32, 64)
-        if prog.indirect_domain is not None and prog.indirect_domain.mode is IndirectMode.PAGED_KV:
+        meta = dict(prog.metadata)
+        eff_kvc_raw = getattr(prog, "kv_codec", None)
+        eff_ig = meta.get("index_gather") if isinstance(meta.get("index_gather"), IndexGatherSpec) else None
+        is_paged = bool((prog.indirect_domain is not None or eff_ig is not None) and prog.dual_view_kv is None and not is_bwd)
+        need_bkv64 = is_bwd
+        if is_paged:
+            from .codec_algebra import AtomKind, KVCacheCodec
+            kv_atom_nvfp4 = bool(len(prog.inputs) >= 2 and prog.inputs[1].primary_atom == TensorAtom.NVFP4_E2M1)
+            eff_shared_pool = bool(
+                meta.get("shared_kv_pool", False)
+                or (isinstance(eff_kvc_raw, KVCacheCodec) and (eff_kvc_raw.key_value_tied or eff_kvc_raw.kv_mode in ("tied_kv", "mla_latent")))
+            )
+            kvc_nvfp4 = bool(eff_kvc_raw is not None and any(getattr(n, "kind", None) == AtomKind.FP4_E2M1 for n in eff_kvc_raw.walk()))
+            need_bkv64 = bool(meta.get("nvfp4_kv", False) or eff_shared_pool or kv_atom_nvfp4 or kvc_nvfp4 or eff_ig is not None)
+        bkvs: tuple[int, ...] = (64,) if need_bkv64 else (32, 64)
+        if not need_bkv64 and prog.indirect_domain is not None and prog.indirect_domain.mode is IndirectMode.PAGED_KV:
             ps = max(1, int(prog.indirect_domain.page_size))
             bkvs = tuple(b for b in bkvs if (b % ps) == 0 or (ps % b) == 0) or ((ps, ps * 2) if ps >= 16 else bkvs)
         sp_cands = (1,) if is_bwd else (1, 2, 4, 8)

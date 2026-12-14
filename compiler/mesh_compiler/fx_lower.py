@@ -762,7 +762,8 @@ def _lift_paged_mixed_attention(n: fx.Node, c: _LiftCtx) -> bool:
     attrs = NodeAnnotations(
         fx_node=n.name, device=q_dev or c.dev, attention_kind="paged_mixed_attention",
         batch=B, num_q_heads=Hq, num_kv_heads=Hkv, head_dim=D_k, D_k=D_k, D_v=D_v,
-        max_seq_len=max_seq_len, q_len=Q_len, page_size=page_size, causal=causal,
+        max_seq_len=max_seq_len, max_pages=(max_seq_len + max(1, page_size) - 1) // max(1, page_size),
+        q_len=Q_len, page_size=page_size, causal=causal,
         softcap=softcap, window_size=window_size, save_lse=save_lse, scale=scale,
         kv_codec=kv_codec if isinstance(kv_codec, CodecExpr) else None,
         index_gather=ig if isinstance(ig, IndexGatherSpec) else (bool(ig) if ig is not None else None),

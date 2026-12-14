@@ -19,7 +19,7 @@ import math
 import struct
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -620,7 +620,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             with allow_compiler_frontend("deepseek_v41_flash.sm120_inputs"):
                 gpu_inputs = {k: v.to(device=dev).contiguous() for k, v in live_inputs.items()}
                 gpu_params = {k: v.to(device=dev).contiguous() for k, v in bundle.packed_tensors.items()}
-            compiled = CompiledSM120MeshGraph(solved, node=node, param_tensors=gpu_params)
+            gpu_bundle = replace(bundle, packed_tensors=gpu_params)
+            compiled = CompiledSM120MeshGraph(solved, node=node, packed_weights=gpu_bundle)
             try:
                 out = compiled(*[gpu_inputs[nm] for nm in spec.input_names])
                 logits = out[0] if isinstance(out, (tuple, list)) else out

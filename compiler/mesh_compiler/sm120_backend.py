@@ -397,7 +397,7 @@ def _infer_kernel_args(src: Any, sop: Any, solved: Any) -> list[Any]:
         elif imode is IndirectMode.RAGGED_EP: scalars.update({"num_ranks": gcnt, "total_routed": int(m if (tr := (attrs.total_routed if attrs.total_routed is not None else meta.get('total_routed', m))) is None else tr)})
         elif imode is IndirectMode.PAGED_KV:
             scalars["batch_seqs"] = int(b if (bs := (attrs.batch_seqs if attrs.batch_seqs is not None else meta.get('batch_seqs', b))) is None else bs)
-            if (mp := (attrs.max_pages if attrs.max_pages is not None else meta.get('max_pages'))) is not None: scalars["max_pages"] = int(mp)
+            if (mp := (attrs.max_pages if attrs.max_pages is not None else meta.get('max_pages', meta.get('max_pages_per_seq')))) is not None: scalars["max_pages"] = int(mp)
     for ok in ("num_experts", "num_ranks", "total_routed", "batch_seqs", "max_pages", "vc_id", "sf_expert_stride", "slot_div_magic", "dyadic_m", "dyadic_shift"):
         if (value := getattr(attrs, ok, None)) is not None: scalars[ok] = value
         elif ok in meta and meta[ok] is not None and ok not in scalars: scalars[ok] = meta[ok]
