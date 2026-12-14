@@ -32,7 +32,10 @@ from mesh_compiler.codec_optimizer import (
 from mesh_compiler.contract_ir import IndexGatherSpec
 from mesh_compiler.fx_lower import annotate_mesh_ir_with_tile_programs, lift_fx_to_mesh_ir
 from mesh_compiler.graph_lowering_dp import (
+    HAD64_BF16_STATE,
+    HAD64_INT8_RS_STATE,
     PhysicalEdgeRepr,
+    STD_BF16_STATE,
     SolvedTileGraph,
     compile_to_solved_tile_graph,
 )
@@ -88,15 +91,16 @@ class DeepSeekV41FlashConfig:
     csa2_index_dim: int = 128
     csa2_topk: int = 64
     dense_ffn_dim: int = 16_384
-    num_routed_experts: int = 384
-    expert_ffn_dim: int = 2_368
+    num_routed_experts: int = 512
+    expert_ffn_dim: int = 1_792
     shared_ffn_dim: int = 1_792
-    top_k: int = 6
+    top_k: int = 10
     engram_layers: tuple[int, ...] = (2, 15, 22, 35)
     engram_num_heads: int = 8
     engram_dim: int = 1_280
     engram_vocab_slots_per_head: int = 4_785_156
     mhc_streams: int = 4
+    mhc_dim: int = 256
     dspark_block_size: int = 8
     dspark_sub_block_size: int = 2
     dspark_topology: str = "block_recurrent"
@@ -120,8 +124,8 @@ class DeepSeekV41FlashConfig:
             raise ValueError("kv_pool_producer_layers must be non-empty")
         if any(not (0 <= l < self.num_encoder_layers) for l in self.kv_pool_producer_layers):
             raise ValueError(f"kv_pool_producer_layers must lie inside encoder [0, {self.num_encoder_layers})")
-        if self.mhc_streams < 1:
-            raise ValueError(f"mhc_streams must be >= 1, got {self.mhc_streams}")
+        if self.mhc_streams < 1 or self.mhc_dim <= 0 or (self.mhc_dim % 64) != 0:
+            raise ValueError(f"mhc_streams >= 1 and mhc_dim multiple of 64 required, got {(self.mhc_streams, self.mhc_dim)}")
 
     @classmethod
     def full_748b(cls) -> DeepSeekV41FlashConfig:
@@ -172,6 +176,7 @@ class DeepSeekV41FlashConfig:
             engram_dim=engram_dim,
             engram_vocab_slots_per_head=64,
             mhc_streams=4,
+            mhc_dim=64,
             dspark_block_size=8,
             dspark_sub_block_size=2,
             dspark_topology="block_recurrent",
@@ -237,7 +242,8 @@ class DeepSeekV41FlashConfig:
         attn_q_o = self.num_layers * (d * (self.num_q_heads * self.d_k) + d * (self.num_q_heads * self.d_v))
         attn_kv_prod = self.num_kv_pools * (d * self.num_kv_heads * (self.d_k + self.d_v))
         csa2 = self.num_layers * (d * self.csa2_index_dim + d * self.csa2_index_heads) + self.num_kv_pools * (d * self.csa2_index_dim)
-        mhc = self.num_layers * (3 * d * d)
+        mhc_layer = 2 * d * self.mhc_dim + self.mhc_dim * self.mhc_dim
+        mhc = self.num_layers * mhc_layer
         l0_ffn = 3 * d * self.dense_ffn_dim
         routers = n_moe * (d * self.num_routed_experts)
         shared_exp = n_moe * (3 * d * self.shared_ffn_dim)
@@ -249,7 +255,7 @@ class DeepSeekV41FlashConfig:
         engram_mem = n_eng_tot * self.engram_num_heads * self.engram_vocab_slots_per_head * self.engram_dim
         enc_attn = self.num_encoder_layers * (d * (self.num_q_heads * self.d_k) + d * (self.num_q_heads * self.d_v)) + attn_kv_prod
         enc_csa2 = self.num_encoder_layers * (d * self.csa2_index_dim + d * self.csa2_index_heads) + self.num_kv_pools * (d * self.csa2_index_dim)
-        enc_mhc = self.num_encoder_layers * (3 * d * d)
+        enc_mhc = self.num_encoder_layers * mhc_layer
         enc_engram = n_eng_enc * (2 * self.engram_dim * d + 2 * d * d + 2 * d)
         active_prefill = (
             (v * d) + enc_attn + enc_csa2 + enc_mhc + l0_ffn + enc_engram
@@ -311,6 +317,7 @@ class DeepSeekV41FlashGraphSpec:
     kv_fanout_targets: dict[str, tuple[int, ...]]
     persistent_ports: tuple[PersistentStatePort, ...]
     grouped_moe_node_meta: dict[str, tuple[int, int, int, str, str, str]]
+    layer_boundary_edges: tuple[str, ...] = ()
 
 
 def _edge_id(ckpt_key: str) -> str:
@@ -400,8 +407,9 @@ def build_deepseek_v41_flash_fx_graph(
     def _sigmoid(x: fx.Node, shape: tuple[int, ...]) -> fx.Node:
         return _meta(g.call_function(torch.sigmoid, (x,)), shape)
 
-    # Multi-stream Single-Pass mHC input streams (S_mhc parallel residual streams)
-    streams = [_inp(f"h_stream_{s}", (m_tokens, d)) for s in range(s_mhc)]
+    # Single-Pass mHC multi-stream residual entry (compact width-1 boundary state)
+    h = _inp("h_in", (m_tokens, d))
+    d_mhc = config.mhc_dim
 
     # Shared paged NVFP4 KV cache pools + block tables + CSA2/DSpark gather indices
     block_tables = _inp("block_tables", (batch, max_pages), torch.int32)
@@ -437,28 +445,25 @@ def build_deepseek_v41_flash_fx_graph(
             kv_fanout_targets[f"layers.{prod_l}.attn.v_proj.weight"] = consumers
 
     aux_outputs: list[fx.Node] = []
+    layer_boundary_edges: list[str] = []
 
     for l in range(l_start, l_end):
-        # 1. Single-Pass mHC multi-stream residual collapse + doubly-stochastic mixing
-        h_sum = streams[0]
-        for s in range(1, s_mhc):
-            h_sum = _add(h_sum, streams[s], (m_tokens, d))
+        # 1. Single-Pass mHC multi-stream residual mixing (treewidth <= 2)
         w_attn_norm = _weight(f"layers.{l}.attn_norm.weight", (d,), "layer0" if l == 0 else "norm", l)
-        x_norm = _rms(h_sum, w_attn_norm, (m_tokens, d))
+        x_norm = _rms(h, w_attn_norm, (m_tokens, d))
 
-        w_mhc_pre = _weight(f"layers.{l}.mhc.h_pre_proj.weight", (d, d), "mhc", l)
-        w_mhc_res = _weight(f"layers.{l}.mhc.h_res_proj.weight", (d, d), "mhc", l)
-        mhc_gate = _sigmoid(_linear(x_norm, w_mhc_pre, (m_tokens, d)), (m_tokens, d))
-        mhc_mix = _linear(x_norm, w_mhc_res, (m_tokens, d))
-        x_branch = _mul(x_norm, mhc_gate, (m_tokens, d))
+        w_mhc_pre = _weight(f"layers.{l}.mhc.h_pre_proj.weight", (d_mhc, d), "mhc", l)
+        w_mhc_res = _weight(f"layers.{l}.mhc.h_res_proj.weight", (d_mhc, d_mhc), "mhc", l)
+        w_mhc_post = _weight(f"layers.{l}.mhc.h_post_proj.weight", (d, d_mhc), "mhc", l)
+        mhc_s = _linear(x_norm, w_mhc_pre, (m_tokens, d_mhc))
+        mhc_m = _sigmoid(_linear(mhc_s, w_mhc_res, (m_tokens, d_mhc)), (m_tokens, d_mhc))
+        mhc_delta = _linear(mhc_m, w_mhc_post, (m_tokens, d))
+        x_branch = _add(x_norm, mhc_delta, (m_tokens, d))
 
         # 2. CSA2 hierarchical Top-K sparse indexer + cross-layer shared NVFP4 paged KV attention
         q_dim = config.num_q_heads * config.d_k
         v_dim = config.num_q_heads * config.d_v
         attn_role = "layer0" if l == 0 else "attn_proj"
-        w_q = _weight(f"layers.{l}.attn.q_proj.weight", (q_dim, d), attn_role, l)
-        q_proj = _linear(x_branch, w_q, (m_tokens, q_dim))
-
         w_idx_q = _weight(f"layers.{l}.attn.indexer.wq.weight", (config.csa2_index_dim, d), "csa2_indexer", l)
         w_idx_w = _weight(f"layers.{l}.attn.indexer.weights_proj.weight", (config.csa2_index_heads, d), "csa2_indexer", l)
         idx_q = _linear(x_branch, w_idx_q, (m_tokens, config.csa2_index_dim))
@@ -475,6 +480,9 @@ def build_deepseek_v41_flash_fx_graph(
                 _linear(x_branch, w_v, (m_tokens, config.num_kv_heads * config.d_v)),
                 _linear(x_branch, w_idx_k, (m_tokens, config.csa2_index_dim)),
             ))
+
+        w_q = _weight(f"layers.{l}.attn.q_proj.weight", (q_dim, d), attn_role, l)
+        q_proj = _linear(x_branch, w_q, (m_tokens, q_dim))
 
         kp, vp, ks, vs, kg, vg = kv_pools[pool_id]
         ig_spec = IndexGatherSpec(
@@ -516,7 +524,8 @@ def build_deepseek_v41_flash_fx_graph(
         )
         w_o = _weight(f"layers.{l}.attn.o_proj.weight", (d, v_dim), attn_role, l)
         h_attn = _linear(attn_out, w_o, (m_tokens, d))
-        h_mid = _add(h_sum, h_attn, (m_tokens, d))
+        h = _add(h, h_attn, (m_tokens, d))
+        layer_boundary_edges.append(h.name)
 
         # 3. Optional Engram conditional memory branch (multi-head N-gram gather -> W_K/W_V -> dual norm -> gate)
         if l in config.engram_layers:
@@ -528,16 +537,18 @@ def build_deepseek_v41_flash_fx_graph(
             w_egate = _weight(f"layers.{l}.engram.gate_proj.weight", (d, d), "engram_gate", l)
             w_econv = _weight(f"layers.{l}.engram.conv_proj.weight", (d, d), "engram_gate", l)
             ek = _linear(eng_lookup, w_ek, (m_tokens, d))
-            ev = _linear(eng_lookup, w_ev, (m_tokens, d))
-            qn = _rms(h_mid, w_enq, (m_tokens, d))
+            qn = _rms(h, w_enq, (m_tokens, d))
             kn = _rms(ek, w_enk, (m_tokens, d))
             eg = _sigmoid(_linear(_mul(qn, kn, (m_tokens, d)), w_egate, (m_tokens, d)), (m_tokens, d))
+            ev = _linear(eng_lookup, w_ev, (m_tokens, d))
             eng_out = _silu(_linear(_mul(eg, ev, (m_tokens, d)), w_econv, (m_tokens, d)), (m_tokens, d))
-            h_mid = _add(h_mid, eng_out, (m_tokens, d))
+            h = _add(h, eng_out, (m_tokens, d))
+            layer_boundary_edges.append(h.name)
 
         # 4. Layer 0 dense SwiGLU vs Layers 1..39 fine-grained routed MoE + shared expert
         w_ffn_norm = _weight(f"layers.{l}.ffn_norm.weight", (d,), "layer0" if l == 0 else "norm", l)
-        x_ffn = _rms(h_mid, w_ffn_norm, (m_tokens, d))
+        x_ffn = _rms(h, w_ffn_norm, (m_tokens, d))
+        layer_boundary_edges.append(x_ffn.name)
 
         if l == 0:
             w_g0 = _weight("layers.0.mlp.gate_proj.weight", (config.dense_ffn_dim, d), "layer0", 0)
@@ -549,6 +560,7 @@ def build_deepseek_v41_flash_fx_graph(
                 w_d0,
                 (m_tokens, d),
             )
+            h = _add(h, ffn_out, (m_tokens, d))
         else:
             w_router = _weight(f"layers.{l}.moe.router.weight", (config.num_routed_experts, d), "router", l)
             router_scores = _sigmoid(_linear(x_ffn, w_router, (m_tokens, config.num_routed_experts)), (m_tokens, config.num_routed_experts))
@@ -557,12 +569,14 @@ def build_deepseek_v41_flash_fx_graph(
             w_sg = _weight(f"layers.{l}.moe.shared_expert.gate_proj.weight", (config.shared_ffn_dim, d), "shared_expert", l)
             w_su = _weight(f"layers.{l}.moe.shared_expert.up_proj.weight", (config.shared_ffn_dim, d), "shared_expert", l)
             w_sd = _weight(f"layers.{l}.moe.shared_expert.down_proj.weight", (d, config.shared_ffn_dim), "shared_expert", l)
-            ffn_out = _linear(
+            sh_out = _linear(
                 _mul(_silu(_linear(x_ffn, w_sg, (m_tokens, config.shared_ffn_dim)), (m_tokens, config.shared_ffn_dim)),
                      _linear(x_ffn, w_su, (m_tokens, config.shared_ffn_dim)), (m_tokens, config.shared_ffn_dim)),
                 w_sd,
                 (m_tokens, d),
             )
+            h = _add(h, sh_out, (m_tokens, d))
+            layer_boundary_edges.append(h.name)
 
             if moe_mode == "grouped_indirect":
                 tasks_n = _inp(f"moe_l{l}_tile_tasks", (max(1, config.num_routed_experts * 4),), torch.int32)
@@ -573,7 +587,7 @@ def build_deepseek_v41_flash_fx_graph(
                 routed_out = _linear(routed_mid, w_ed, (m_tokens, d))
                 grouped_moe_meta[routed_mid.name] = (config.num_routed_experts, config.expert_ffn_dim, d, tasks_n.name, toks_n.name, "swiglu")
                 grouped_moe_meta[routed_out.name] = (config.num_routed_experts, d, config.expert_ffn_dim, tasks_n.name, toks_n.name, "")
-                ffn_out = _add(ffn_out, routed_out, (m_tokens, d))
+                h = _add(h, routed_out, (m_tokens, d))
             else:
                 for e_slot in range(config.top_k):
                     w_eg = _weight(f"layers.{l}.moe.experts.{e_slot}.gate_proj.weight", (config.expert_ffn_dim, d), "moe_expert", l)
@@ -585,19 +599,13 @@ def build_deepseek_v41_flash_fx_graph(
                         w_ed,
                         (m_tokens, d),
                     )
-                    ffn_out = _add(ffn_out, e_out, (m_tokens, d))
+                    h = _add(h, e_out, (m_tokens, d))
+                    layer_boundary_edges.append(h.name)
 
-        # 5. Single-Pass mHC post-mix scatter back into all S_mhc residual streams
-        w_mhc_post = _weight(f"layers.{l}.mhc.h_post_proj.weight", (d, d), "mhc", l)
-        mhc_post_gate = _sigmoid(_linear(x_ffn, w_mhc_post, (m_tokens, d)), (m_tokens, d))
-        delta = _add(ffn_out, _mul(mhc_post_gate, mhc_mix, (m_tokens, d)), (m_tokens, d))
-        streams = [_add(st, delta, (m_tokens, d)) for st in streams]
+        layer_boundary_edges.append(h.name)
 
-    h_out = streams[0]
-    for s in range(1, s_mhc):
-        h_out = _add(h_out, streams[s], (m_tokens, d))
     w_final_norm = _weight("model.norm.weight", (d,), "lm_head", config.num_layers - 1)
-    h_norm = _rms(h_out, w_final_norm, (m_tokens, d))
+    h_norm = _rms(h, w_final_norm, (m_tokens, d))
     w_lm_head = _weight("lm_head.weight", (config.vocab_size, d), "lm_head", config.num_layers - 1)
     logits = _linear(h_norm, w_lm_head, (m_tokens, config.vocab_size))
 
@@ -621,6 +629,7 @@ def build_deepseek_v41_flash_fx_graph(
         kv_fanout_targets=kv_fanout_targets,
         persistent_ports=tuple(persistent_ports),
         grouped_moe_node_meta=grouped_moe_meta,
+        layer_boundary_edges=tuple(dict.fromkeys(layer_boundary_edges)),
     )
 
 
@@ -658,11 +667,12 @@ def build_deepseek_layer_codec_specs(
             )
         )
 
+    d_mhc = config.mhc_dim
     for l in range(config.num_layers):
         attn_role = "layer0" if l == 0 else "attn_proj"
-        _add(f"layers.{l}.mhc.h_pre_proj.weight", l, d, d, "mhc")
-        _add(f"layers.{l}.mhc.h_res_proj.weight", l, d, d, "mhc")
-        _add(f"layers.{l}.mhc.h_post_proj.weight", l, d, d, "mhc")
+        _add(f"layers.{l}.mhc.h_pre_proj.weight", l, d_mhc, d, "mhc")
+        _add(f"layers.{l}.mhc.h_res_proj.weight", l, d_mhc, d_mhc, "mhc")
+        _add(f"layers.{l}.mhc.h_post_proj.weight", l, d, d_mhc, "mhc")
         _add(f"layers.{l}.attn.q_proj.weight", l, config.num_q_heads * config.d_k, d, attn_role)
         if config.is_kv_pool_producer(l):
             _add(f"layers.{l}.attn.k_proj.weight", l, config.num_kv_heads * config.d_k, d, attn_role)
@@ -749,6 +759,8 @@ def compile_deepseek_v41_flash_to_solved_graph(
     max_weight_bpe: float | None = None,
     memory_budget_bytes: int | None = None,
     pin_io_bf16: bool = True,
+    pin_layer_boundaries: bool = True,
+    candidate_states: Sequence[PhysicalEdgeRepr] | None = None,
 ) -> SolvedTileGraph:
     """Compile declarative DeepSeek-V4.1-Flash FX spec through ``fx_lower`` -> ``SolvedTileGraph`` (SM 120 only)."""
     arch = require_sm120_node(node)
@@ -760,6 +772,15 @@ def compile_deepseek_v41_flash_to_solved_graph(
             v = ir_graph.values.get(nm)
             if v is not None and v.source_dtype in (torch.bfloat16, torch.float16, torch.float32):
                 pinned[nm] = bf16_state
+    if pin_layer_boundaries:
+        for nm in spec.layer_boundary_edges:
+            if nm in ir_graph.values:
+                pinned[nm] = bf16_state
+    eff_cands = (
+        tuple(candidate_states)
+        if candidate_states is not None
+        else (STD_BF16_STATE, HAD64_BF16_STATE, HAD64_INT8_RS_STATE)
+    )
     mapped_wc: dict[str, CodecExpr] | None = None
     if weight_codecs:
         mapped_wc = {}
@@ -771,6 +792,7 @@ def compile_deepseek_v41_flash_to_solved_graph(
     return compile_to_solved_tile_graph(
         ir_graph,
         arch,
+        candidate_states=eff_cands,
         input_names=spec.input_names,
         output_names=spec.output_names,
         memory_budget_bytes=memory_budget_bytes,

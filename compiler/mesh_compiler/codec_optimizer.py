@@ -7,6 +7,7 @@ from .physical_types import TransformSide, PanelLayout
 
 from .codec_types import Direction, ExecCodomain, ExecutionMode, StreamRole
 
+import heapq
 import math, os, tempfile, time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -54,6 +55,7 @@ class LayerCodecSpec:
     max_bpe: float | None = None
     extra_candidates: tuple[CodecExpr, ...] = ()
     role: str = ""
+    restrict_candidates: bool = False
 
 @dataclass(frozen=True)
 class LayerCodecCandidate:
@@ -136,7 +138,9 @@ def _build_layer_frontier(
         else:
             energies = None
         rr = "ldlq" if (spec.has_hessian or spec.hessian_64 is not None) else "rtn"
-        if spec.extra_candidates and (spec.min_bpe >= 16.0 or (spec.max_bpe is not None and spec.max_bpe <= 2.25)):
+        if spec.restrict_candidates and spec.extra_candidates:
+            cands = list(spec.extra_candidates)
+        elif spec.extra_candidates and (spec.min_bpe >= 16.0 or (spec.max_bpe is not None and spec.max_bpe <= 2.25)):
             cands = list(spec.extra_candidates)
         else:
             cands = [pt.expr for pt in candidates(node, kt, depth_L)]
@@ -181,6 +185,110 @@ def _build_layer_frontier(
     return stable
 
 
+def _allocate_frontiers_lagrangian(
+    frontiers: Sequence[Sequence[LayerCodecCandidate]],
+    resource: Callable[[LayerCodecCandidate], float],
+    byte_cap: float,
+    kl_cap: float,
+) -> list[int] | None:
+    """Bounded-memory O(M log L) Lagrangian convex-hull RD allocator for deep (>48-stage) networks."""
+    n_stages = len(frontiers)
+    if n_stages == 0:
+        return []
+    # Build per-stage index ordering by (total_bytes, resource) and upper convex hull of -resource vs bytes
+    sorted_idx: list[list[int]] = []
+    hulls: list[list[int]] = []
+    pos = [0] * n_stages
+    cur_b = 0.0
+    cur_kl = 0.0
+    for i, fr in enumerate(frontiers):
+        if not fr:
+            return None
+        order = sorted(range(len(fr)), key=lambda j: (fr[j].total_bytes, resource(fr[j]), fr[j].weighted_kl))
+        # Keep only strictly decreasing resource along strictly increasing bytes
+        monotone: list[int] = []
+        best_r = math.inf
+        for j in order:
+            rv = resource(fr[j])
+            if rv < best_r - 1e-15:
+                monotone.append(j)
+                best_r = rv
+        sorted_idx.append(monotone)
+        pos[i] = monotone[0]
+        cur_b += fr[pos[i]].total_bytes
+        cur_kl += fr[pos[i]].weighted_kl
+        # Lower convex hull of resource(bytes) -> steepest marginal reduction first
+        hull: list[int] = []
+        for j in monotone:
+            bj, rj = fr[j].total_bytes, resource(fr[j])
+            while len(hull) >= 2:
+                a, b = hull[-2], hull[-1]
+                ba, ra = fr[a].total_bytes, resource(fr[a])
+                bb, rb = fr[b].total_bytes, resource(fr[b])
+                if (bb - ba) <= 0.0 or (bj - bb) <= 0.0:
+                    hull.pop()
+                    continue
+                if (ra - rb) / (bb - ba) <= (rb - rj) / (bj - bb):
+                    hull.pop()
+                else:
+                    break
+            hull.append(j)
+        hulls.append(hull)
+    if cur_b > byte_cap + 1e-9:
+        return None
+    hull_step = [0] * n_stages
+    heap: list[tuple[float, int, int]] = []
+    for i in range(n_stages):
+        if len(hulls[i]) > 1:
+            j0, j1 = hulls[i][0], hulls[i][1]
+            db = frontiers[i][j1].total_bytes - frontiers[i][j0].total_bytes
+            dr = resource(frontiers[i][j0]) - resource(frontiers[i][j1])
+            if db > 0.0 and dr > 0.0:
+                heapq.heappush(heap, (-(dr / db), i, 1))
+    while heap:
+        _, i, step = heapq.heappop(heap)
+        if step != hull_step[i] + 1:
+            continue
+        j_prev = pos[i]
+        j_next = hulls[i][step]
+        db = frontiers[i][j_next].total_bytes - frontiers[i][j_prev].total_bytes
+        dkl = frontiers[i][j_next].weighted_kl - frontiers[i][j_prev].weighted_kl
+        if cur_b + db <= byte_cap + 1e-9:
+            pos[i] = j_next
+            hull_step[i] = step
+            cur_b += db
+            cur_kl += dkl
+            if step + 1 < len(hulls[i]):
+                jn2 = hulls[i][step + 1]
+                db2 = frontiers[i][jn2].total_bytes - frontiers[i][j_next].total_bytes
+                dr2 = resource(frontiers[i][j_next]) - resource(frontiers[i][jn2])
+                if db2 > 0.0 and dr2 > 0.0:
+                    heapq.heappush(heap, (-(dr2 / db2), i, step + 1))
+    # Residual knapsack polish: check any remaining monotone point that fits in leftover budget
+    if cur_b < byte_cap:
+        rem_steps: list[tuple[float, int, int]] = []
+        for i in range(n_stages):
+            cur_j = pos[i]
+            cb, cr = frontiers[i][cur_j].total_bytes, resource(frontiers[i][cur_j])
+            for j in sorted_idx[i]:
+                db = frontiers[i][j].total_bytes - cb
+                dr = cr - resource(frontiers[i][j])
+                if db > 0.0 and dr > 0.0 and cur_b + db <= byte_cap + 1e-9:
+                    rem_steps.append((-(dr / db), i, j))
+        rem_steps.sort()
+        for _, i, j in rem_steps:
+            cur_j = pos[i]
+            db = frontiers[i][j].total_bytes - frontiers[i][cur_j].total_bytes
+            dr = resource(frontiers[i][cur_j]) - resource(frontiers[i][j])
+            if db > 0.0 and dr > 0.0 and cur_b + db <= byte_cap + 1e-9:
+                pos[i] = j
+                cur_b += db
+                cur_kl += frontiers[i][j].weighted_kl - frontiers[i][cur_j].weighted_kl
+    if cur_kl > kl_cap + 1e-9:
+        return None
+    return pos
+
+
 def optimize_network_codecs(
     layers: Sequence[LayerCodecSpec], target: str | NodeArch, *, cluster: ClusterGraph | None = None,
     max_avg_bpe: float | None = None, max_total_bytes: float | None = None, max_total_kl: float | None = None,
@@ -219,7 +327,7 @@ def optimize_network_codecs(
         if can_cache:
             ckey = (
                 layer.domain, layer.m, layer.n, layer.k,
-                layer.min_bpe, layer.max_bpe, layer.extra_candidates,
+                layer.min_bpe, layer.max_bpe, layer.extra_candidates, layer.restrict_candidates,
                 layer.is_recurrent, layer.error_feedback, layer.has_hessian,
                 layer.kv_mode, layer.seq_len, layer.window_len, layer.hot_window,
                 layer.key_value_tied, layer.preserve_sink, layer.kv_storage_factor,
@@ -245,7 +353,10 @@ def optimize_network_codecs(
             )
         frontiers.append(ca.pareto_nondominated(choices, axes, eps=0.0))
     kl_cap = math.inf if max_total_kl is None else max_total_kl
-    pos = allocate_frontiers(frontiers, resource, byte_cap, kl_cap)
+    if len(frontiers) > 48 and cost_fn is None:
+        pos = _allocate_frontiers_lagrangian(frontiers, resource, byte_cap, kl_cap)
+    else:
+        pos = allocate_frontiers(frontiers, resource, byte_cap, kl_cap)
     if pos is None:
         raise NoFeasiblePlanError(f"No allocation within {byte_cap} bytes and {kl_cap} weighted KL")
     cur_b = cur_kl = 0.0
@@ -2850,17 +2961,29 @@ def deepseek_sub4_moe_candidates() -> tuple[CodecExpr, ...]:
     )
 
 
+def deepseek_dense_candidates() -> tuple[CodecExpr, ...]:
+    return (
+        ca.OrthoWrap(RAD_FWHT64_BASIS, ca.DiagonalGauge(ca.ATOM_FP4_E2M1, alpha=0.5, folded_into_norm=True)),
+        ca.OrthoWrap(RAD_FWHT64_BASIS, ca.DiagonalGauge(ca.ATOM_INT4, alpha=0.5, folded_into_norm=True)),
+        ca.OrthoWrap(RAD_FWHT64_BASIS, ca.DiagonalGauge(ca.ATOM_INT6, alpha=0.5, folded_into_norm=True)),
+        ca.OrthoWrap(RAD_FWHT64_BASIS, ca.DiagonalGauge(ca.ATOM_INT8, alpha=0.5, folded_into_norm=True)),
+        ca.ATOM_WIRE_BF16,
+    )
+
+
 def apply_sensitivity_floors(
     layers: Sequence[LayerCodecSpec],
     *,
     role_floors: Mapping[str, float] | None = None,
     moe_expert_bpe_range: tuple[float, float] = (1.6, 2.25),
+    compact_frontier: bool = True,
 ) -> list[LayerCodecSpec]:
     floors = dict(DEFAULT_SENSITIVITY_FLOOR_ROLES)
     if role_floors:
         floors.update({str(k): float(v) for k, v in role_floors.items()})
     moe_lo, moe_hi = float(moe_expert_bpe_range[0]), float(moe_expert_bpe_range[1])
     moe_cands = deepseek_sub4_moe_candidates()
+    dense_cands = deepseek_dense_candidates()
     out: list[LayerCodecSpec] = []
     for s in layers:
         role = s.role.strip().lower()
@@ -2885,13 +3008,22 @@ def apply_sensitivity_floors(
             min_bpe = max(min_bpe, float(floors.get("layer0", 8.0)))
         max_bpe = s.max_bpe
         extra = list(s.extra_candidates)
+        restrict = bool(s.restrict_candidates)
         if min_bpe >= 8.0:
             extra.extend(deepseek_floor_candidates(min_bpe))
+            restrict = restrict or compact_frontier
         elif role == "moe_expert":
             min_bpe = max(min_bpe, moe_lo)
             max_bpe = min(float(max_bpe), moe_hi) if max_bpe is not None else moe_hi
             extra.extend(moe_cands)
-        out.append(replace(s, role=role, min_bpe=min_bpe, max_bpe=max_bpe, extra_candidates=tuple(dict.fromkeys(extra))))
+            restrict = restrict or compact_frontier
+        elif compact_frontier and s.domain == DataDomain.WEIGHT:
+            extra.extend(dense_cands)
+            restrict = True
+        out.append(replace(
+            s, role=role, min_bpe=min_bpe, max_bpe=max_bpe,
+            extra_candidates=tuple(dict.fromkeys(extra)), restrict_candidates=restrict,
+        ))
     return out
 
 
@@ -3054,7 +3186,7 @@ __all__ = [
     "NetworkCodecPlan", "NoFeasiblePlanError", "OnlineActivationStats", "PackedWeightBundle", "PackedWeightEntry",
     "QuantizedWeightArtifact",
     "absorb_fwht64_into_linear_weight", "apply_sensitivity_floors", "compute_depthwise_sensitivity",
-    "deepseek_floor_candidates", "deepseek_sub4_moe_candidates",
+    "deepseek_dense_candidates", "deepseek_floor_candidates", "deepseek_sub4_moe_candidates",
     "dequant_packed_codec_expr", "fwht64_antithetic_torch", "fwht64_blocks",
     "measure_1d_norm_moments", "measure_2d_operand_moments", "measure_nax_contraction_moments", "measure_operand_moments",
     "optimize_network_codecs", "pack_codec_streams_for_micro_ir",

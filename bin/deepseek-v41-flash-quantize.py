@@ -252,9 +252,9 @@ def generate_synthetic_deepseek_data(
         max_pages = (spec.max_seq_len + cfg.page_size - 1) // cfg.page_size
         num_pages = max(1, spec.batch * max_pages)
         eff_topk = min(spec.max_seq_len, cfg.csa2_topk)
-        inputs: dict[str, torch.Tensor] = {}
-        for s in range(cfg.mhc_streams):
-            inputs[f"h_stream_{s}"] = (torch.randn((m_tok, cfg.hidden_size), generator=gen, dtype=torch.float32) * 0.25).to(dtype).contiguous()
+        inputs: dict[str, torch.Tensor] = {
+            "h_in": (torch.randn((m_tok, cfg.hidden_size), generator=gen, dtype=torch.float32) * 0.25).to(dtype).contiguous(),
+        }
         inputs["block_tables"] = torch.arange(num_pages, dtype=torch.int32).reshape(spec.batch, max_pages).contiguous()
         inputs["kv_seq_lens"] = torch.full((spec.batch,), spec.max_seq_len, dtype=torch.int32)
         inputs["ctx_idx"] = torch.arange(eff_topk, dtype=torch.int32).unsqueeze(0).expand(spec.batch, eff_topk).contiguous()
@@ -304,13 +304,14 @@ def plan_deepseek_v41_flash_codecs(
     config: DeepSeekV41FlashConfig,
     *,
     node: str | NodeArch | None = None,
-    max_avg_bpe: float = 2.35,
+    max_avg_bpe: float | None = None,
     temperature: float = 0.7,
     weight_moments: Mapping[str, TensorMoments] | None = None,
     include_all_routed_experts_per_layer: bool = False,
 ) -> NetworkCodecPlan:
     """Run 40-layer DP bit allocation via ``codec_optimizer.py`` with strict sensitivity floors."""
     arch = require_sm120_node(node)
+    eff_max_avg = float(max_avg_bpe) if max_avg_bpe is not None else (6.0 if config.is_synthetic_profile else 2.35)
     layer_specs = build_deepseek_layer_codec_specs(
         config,
         m=1,
@@ -323,10 +324,10 @@ def plan_deepseek_v41_flash_codecs(
     plan = optimize_network_codecs(
         layer_specs,
         arch,
-        max_avg_bpe=max_avg_bpe,
+        max_avg_bpe=eff_max_avg,
         max_total_bytes=float("inf"),
         temperature=temperature,
-        cost_objective="total_bytes",
+        cost_objective="weighted_kl",
     )
     # Strictly verify every sensitivity floor and routed MoE <2.25 bpw target on the DP plan
     for a in plan.assignments:
@@ -366,7 +367,7 @@ def quantize_deepseek_v41_flash_aot(
     node: str | NodeArch | None = None,
     act_rms_by_key: Mapping[str, torch.Tensor] | None = None,
     hessian_64_by_key: Mapping[str, torch.Tensor] | None = None,
-    max_avg_bpe: float = 2.35,
+    max_avg_bpe: float | None = None,
     measure_moments: bool = False,
 ) -> DeepSeekAOTQuantResult:
     """Execute full 40-layer FWHT64 + DiagFold + LDLQ + DP bit allocation offline AOT quantizer."""
@@ -520,7 +521,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--phase", choices=("prefill", "decode"), default="decode")
     p.add_argument("--moe-mode", choices=("explicit_active", "grouped_indirect"), default="explicit_active")
     p.add_argument("--dspark-topology", choices=("parallel", "causal", "block_recurrent"), default="block_recurrent")
-    p.add_argument("--max-avg-bpe", type=float, default=2.35)
+    p.add_argument("--max-avg-bpe", type=float, default=None)
     p.add_argument("--batch", type=int, default=1)
     p.add_argument("--q-len", type=int, default=1)
     p.add_argument("--max-seq-len", type=int, default=128)
