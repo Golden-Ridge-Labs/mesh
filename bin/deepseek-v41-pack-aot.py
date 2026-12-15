@@ -664,7 +664,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default="trit5_sparse_outlier",
         choices=list(_VALID_SUB4_CODECS),
-        help="Phase-3 sub-4 codec for bulk layers (default: trit5_sparse_outlier).",
+        help=(
+            "Phase-3 sub-4 codec for bulk layers "
+            "(default: trit5_sparse_outlier; supports zero-LUT bitplane_ternary_sparse_outlier and bitplane_ternary)."
+        ),
     )
     p.add_argument(
         "--sub4-sparse-k",
@@ -849,6 +852,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             old_sub4 = old_m.get("sub4_layout") or {}
             old_dig = str(old_sub4.get("codec_digest_hex", ""))
             old_lay = str(old_m.get("layout") or old_sub4.get("layout") or SEPARATE_STREAMS_LAYOUT_ID)
+            exp_tile_offsets = (
+                {k: sp.to_manifest_dict() for k, sp in sub4_layout.proj_copack_specs.items()}
+                if sub4_layout.proj_copack_specs is not None
+                else None
+            )
+            old_tile_offsets = old_m.get("tile_offsets")
+            tile_offsets_mismatch = (
+                exp_tile_offsets is not None
+                and old_tile_offsets is not None
+                and old_tile_offsets != exp_tile_offsets
+            )
             if (
                 old_lay != sub4_layout.layout_id
                 or old_m.get("codec") != codec_name
@@ -856,6 +870,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 or bool(old_m.get("fwht64")) != use_fwht64
                 or str(old_m.get("layer0_mode")) != layer0_mode
                 or (old_dig and old_dig != sub4_layout.codec_digest_hex)
+                or tile_offsets_mismatch
             ):
                 raise ValueError(
                     f"Existing manifest at {manifest_path} has incompatible config "
