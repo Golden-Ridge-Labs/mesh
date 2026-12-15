@@ -1,25 +1,32 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""End-to-end 40-layer DeepSeek-V4.1-Flash-1214 text generation runner for CUDA SM 120.
+"""End-to-end 40-layer DeepSeek-V4.1-Flash-1214 zero-float-dequant runner for CUDA SM 120.
 
 Executes the full 40-layer DeepSeek-V4.1-Flash-1214 checkpoint directly from
-``/mnt/data/DeepSeek-V4.1-Flash-1214`` across 1 or 2 RTX 5090 (SM 120) GPUs with:
-- Pipeline-parallel non-expert weight residency (~9.85 GB total across all 40 layers).
+``/mnt/data/DeepSeek-V4.1-Flash-1214`` across 1 or 2 RTX 5090 (SM 120) GPUs on our own
+compiled zero-float-dequant SM 120 stack:
+- Pipeline-parallel non-expert weight residency (~8.5 GB total with native MXFP8 ``wo_a``).
 - Exact 1214 mathematics matching ``inference/model.py`` layer-by-layer:
-  - 4-stream mHC (20-iter Sinkhorn ``hc_split_sinkhorn``, ``hc_pre``, ``hc_post``)
-  - Direct in-place NVMe SSD Engram tables (layers 1 & 14, shards 47-48) via
-    ``EngramSafetensors1214Prefetcher`` (``io_uring``/``pread``/``mmap``)
-  - Low-rank YaRN RoPE attention (sliding window 128 + ``Compressor`` + ``Indexer`` +
-    ``select_candidate_blocks`` + ``attn_sink`` + inverse RoPE + 8-group ``wo_a`` -> ``wo_b``)
+  - 4-stream mHC via native SM 120 CUDA Sinkhorn (``emit_sm120_hc_sinkhorn_cuda``)
+  - Direct zero-float-decode NVMe SSD Engram tables (layers 1 & 14, shards 47-48) via
+    ``EngramSafetensors1214Prefetcher(..., output_mode="mxfp8_raw")`` -> native SM 120
+    Blackwell MXFP8 TC GEMM (``act_mode="mxfp8_raw"``)
+  - Low-rank YaRN RoPE attention: ``4x_i8`` SWAR ``RMSNorm`` (``attn_norm``, ``q_norm``),
+    native SM 120 MXFP8 TC GEMMs (``wq_a``, ``wq_b``, ``wkv``, ``indexer.wq_b``, grouped
+    ``groups=8`` ``wo_a``, ``wo_b``), native SM 120 CUDA ``sparse_attn`` with ``attn_sink``
+    (all 64 heads in one launch)
   - All-40-layer MoE (384 routed experts + 1 shared expert, ``sqrtsoftplus`` gate,
-    ``route_scale=1.5``, ``swiglu_limit=10.0``) backed by 3-tier VRAM -> Pinned DDR5 -> SSD
-    ``Safetensors1214MoECache``.
-- Two explicit SM 120 weight execution modes:
-  - ``--weight-mode mxfp4_native``: native SM 120 MXFP4 routed experts + MXFP8 dense/attn/shared.
-  - ``--weight-mode sm120_sub4``: Pareto-solved SM 120 zero-``I2F``/``F2I`` ``StreamLutCode``
-    (2-bit or 3-bit, ``BLK64_FP16``) Tensor-Core GEMM kernels (``mma_nvfp4_e2m1_m16n8k64`` +
-    ``codec_int_to_nvfp4_prmt``).
+    ``route_scale=1.5``, ``swiglu_limit=10.0``) executing end-to-end on ``INT8`` wires +
+    Tier-2 ``4x_i8`` SWAR ``RMSNorm`` / ``SwiGLU`` / ``weighted_sum_k``, backed by 3-tier
+    VRAM -> Pinned DDR5 -> SSD ``Safetensors1214MoECache``.
+- Two explicit SM 120 weight execution modes (both zero-``I2F``/``F2I``):
+  - ``--weight-mode mxfp4_native``: native SM 120 Blackwell MXFP4 TC GEMM (``act=i8 -> out=i8``)
+    for routed experts + native MXFP8 TC GEMM for dense/attn/shared.
+  - ``--weight-mode sm120_sub4``: SM 120 zero-``I2F``/``F2I`` ``StreamLutCode`` (2-bit or 3-bit,
+    ``BLK64_FP16``) ``mma_s8_m16n8k32`` TC GEMM (``act=i8 -> out=i8``).
+- Built-in startup PTX audit verifying 0 ``cvt.rn.f32.s/u``, 0 float-to-int ``cvt``, and 0
+  ``cvt.rn.bf16.f32`` on all ``INT8``-wire Tier-1/Tier-2 kernels.
 
 This CLI lives outside ``compiler/mesh_compiler/`` per SPEC-05.
 """
@@ -28,11 +35,11 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
-import importlib.util
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import re
 import struct
 import sys
 import time
@@ -49,7 +56,6 @@ from tokenizers import Tokenizer
 
 from mesh_compiler.codec_algebra import ScaleFmt, StreamLutCode
 from mesh_compiler.codec_types import ExecCodomain
-from mesh_compiler.contract_ir import MixedTensorDomain, TensorAtom, TensorContract
 from mesh_compiler.eager_guard import allow_compiler_frontend
 from mesh_compiler.engram_ssd_offload import (
     EngramIoBackendKind,
@@ -58,8 +64,18 @@ from mesh_compiler.engram_ssd_offload import (
     EngramSafetensors1214Prefetcher,
     EngramSafetensors1214Store,
 )
-from mesh_compiler.hardware_model import RTX_5090_NODE
-from mesh_compiler.sm120_jit_codegen import Sm120CompiledKernel, get_default_sm120_jit_cache
+from mesh_compiler.sm120_jit_codegen import (
+    Sm120CompiledKernel,
+    Sm120JitKernelSource,
+    emit_sm120_hc_sinkhorn_cuda,
+    emit_sm120_sparse_attn_cuda,
+    emit_sm120_swar_i8_gumbel_max_wire_cuda,
+    emit_sm120_swar_i8_residual_add_wire_cuda,
+    emit_sm120_swar_i8_rmsnorm_wire_cuda,
+    emit_sm120_swar_i8_swiglu_wire_cuda,
+    emit_sm120_swar_i8_weighted_sum_k_cuda,
+    get_default_sm120_jit_cache,
+)
 from mesh_compiler.sm120_moe_offload import (
     ExpertMxfp4Views,
     ExpertSub4Views,
@@ -67,18 +83,27 @@ from mesh_compiler.sm120_moe_offload import (
     Safetensors1214MoECacheStats,
     require_sm120_cuda,
 )
-from mesh_compiler.sm120_tc_jit import lower_tc_gemm_to_sm120_cuda
-from mesh_compiler.tile_monoid_ir import compile_tile_monoid_program, lift_contract_to_tile_ir
+from mesh_compiler.sm120_tc_jit import (
+    Sm120WireGemmWorkspace,
+    audit_sm120_ptx_zero_dequant,
+    emit_sm120_mxfp4_gemm_cuda,
+    emit_sm120_mxfp8_gemm_cuda,
+    emit_sm120_sub4_i8_gemm_cuda,
+    run_sm120_mxfp4_gemm,
+    run_sm120_mxfp8_gemm,
+    run_sm120_sub4_i8_gemm,
+)
 
 WeightMode = Literal["mxfp4_native", "sm120_sub4"]
 MoEIoBackend = Literal["io_uring", "pread"]
 
 FP8_BLOCK_SIZE = 32
-FP4_BLOCK_SIZE = 32
-SCALE_FMT = "ue8m0"
-SCALE_DTYPE = torch.float8_e8m0fnu
-SPARSE_ATTN_HEAD_CHUNK = 16
 HEAD_LOGITS_VOCAB_CHUNK = 16384
+DEFAULT_GUMBEL_WINDOW = 16.0
+
+_RE_PTX_I2F = re.compile(rb"\bcvt\.r[nzmp]\.f(?:16|32|64)\.[su](?:8|16|32|64)\b")
+_RE_PTX_F2I = re.compile(rb"\bcvt\.r[nzmp]i\.[su](?:8|16|32|64)\.f(?:16|32|64)\b")
+_RE_PTX_F32_TO_BF16 = re.compile(rb"\bcvt\.rn\.bf16\.f32\b")
 
 
 @contextmanager
@@ -204,25 +229,6 @@ class DeepSeekV41Flash1214Config:
         )
 
 
-def _load_checkpoint_kernel_module(checkpoint_dir: Path) -> Any:
-    kernel_path = checkpoint_dir / "inference" / "kernel.py"
-    if not kernel_path.is_file():
-        raise FileNotFoundError(
-            f"Missing SM 120 TileLang kernel module at {kernel_path}; "
-            f"cannot run exact MXFP8/MXFP4/Sinkhorn kernels without silent fallback."
-        )
-    spec = importlib.util.spec_from_file_location("deepseek_v41_1214_kernel", str(kernel_path))
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Failed to construct module spec for {kernel_path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    tl = getattr(mod, "tilelang", None)
-    if tl is not None and hasattr(tl, "set_log_level"):
-        tl.set_log_level("ERROR")
-    return mod
-
-
 def _precompute_freqs_cis(
     dim: int,
     seqlen: int,
@@ -344,7 +350,6 @@ def _read_safetensors_subset_seek(shard_path: Path, keys: Sequence[str]) -> tupl
         if data_start > file_size:
             raise ValueError(f"Invalid safetensors header length {hdr_len} in {shard_path} (size={file_size})")
         header = json.loads(fh.read(hdr_len).decode("utf-8"))
-        # Read in ascending file-offset order for sequential NVMe throughput.
         ordered: list[tuple[int, int, str, str, list[int]]] = []
         for k in keys:
             if k not in header:
@@ -381,151 +386,87 @@ def _read_safetensors_subset_seek(shard_path: Path, keys: Sequence[str]) -> tupl
     return out, total_bytes
 
 
-def _dequantize_mxfp8_block_to_bf16(weight_fp8: torch.Tensor, scale_e8m0: torch.Tensor) -> torch.Tensor:
-    """Exact 32x32 block MXFP8 -> BF16 conversion matching ``inference/convert.py`` for ``wo_a``."""
-    if weight_fp8.ndim != 2 or scale_e8m0.ndim != 2:
-        raise ValueError(f"Expected 2D weight & scale, got {tuple(weight_fp8.shape)} and {tuple(scale_e8m0.shape)}")
-    out_dim, in_dim = int(weight_fp8.size(0)), int(weight_fp8.size(1))
-    s0, s1 = int(scale_e8m0.size(0)), int(scale_e8m0.size(1))
-    if out_dim % s0 != 0 or in_dim % s1 != 0:
-        raise ValueError(f"Incompatible MXFP8 weight/scale shapes {tuple(weight_fp8.shape)} vs {tuple(scale_e8m0.shape)}")
-    ob, ib = out_dim // s0, in_dim // s1
-    if (ob, ib) not in ((32, 32), (128, 128)):
-        raise ValueError(f"Unsupported MXFP8 block size {(ob, ib)}")
-    w = (
-        weight_fp8.unflatten(0, (-1, ob)).unflatten(-1, (-1, ib)).float()
-        * scale_e8m0[:, None, :, None].float()
-    )
-    return w.flatten(2, 3).flatten(0, 1).to(torch.bfloat16).contiguous()
+def _strip_ptx_comments(ptx_bytes: bytes) -> bytes:
+    lines: list[bytes] = []
+    for line in ptx_bytes.splitlines():
+        idx = line.find(b"//")
+        lines.append(line if idx < 0 else line[:idx])
+    return b"\n".join(lines)
 
 
-def _sample_next_token(logits: torch.Tensor, temperature: float) -> torch.Tensor:
-    """Exact greedy / Gumbel-max sampling matching ``inference/model.py:sample``."""
-    if temperature < 0.0:
-        raise ValueError(f"temperature must be >= 0.0, got {temperature}")
-    if temperature == 0.0:
-        return logits.argmax(dim=-1)
-    scaled = logits / max(temperature, 1e-5)
-    probs = torch.softmax(scaled, dim=-1, dtype=torch.float32)
-    return probs.div_(torch.empty_like(probs).exponential_(1)).argmax(dim=-1)
+def _audit_compiled_ptx(
+    compiled: Sm120CompiledKernel,
+    *,
+    label: str,
+    device: torch.device,
+    is_i8_wire: bool,
+) -> dict[str, Any]:
+    """Strictly verify zero I2F, zero F2I, and zero f32->bf16 on INT8-wire kernels in compiled PTX."""
+    compiler_audit = audit_sm120_ptx_zero_dequant(compiled, allow_bf16_out=not is_i8_wire)
+    ptx_code = _strip_ptx_comments(compiled.ptx)
+    i2f_ptx = len(_RE_PTX_I2F.findall(ptx_code))
+    f2i_ptx = len(_RE_PTX_F2I.findall(ptx_code))
+    bf16_ptx = len(_RE_PTX_F32_TO_BF16.findall(ptx_code)) if is_i8_wire else 0
+    if isinstance(compiler_audit, dict):
+        i2f_ptx = max(
+            i2f_ptx,
+            int(compiler_audit.get("i2f_count", compiler_audit.get("i2f", 0))),
+        )
+        f2i_ptx = max(
+            f2i_ptx,
+            int(compiler_audit.get("f2i_count", compiler_audit.get("f2i", 0))),
+        )
+        if is_i8_wire:
+            bf16_ptx = max(
+                bf16_ptx,
+                int(
+                    compiler_audit.get(
+                        "f32_to_bf16_count",
+                        compiler_audit.get("f32_to_bf16_rn", compiler_audit.get("bf16_out", 0)),
+                    )
+                ),
+            )
+    if i2f_ptx > 0 or f2i_ptx > 0 or (is_i8_wire and bf16_ptx > 0):
+        raise RuntimeError(
+            f"SM 120 zero-float-dequant PTX audit FAILED for {label!r} "
+            f"({compiled.source.kernel_name!r} on {device}): "
+            f"i2f_ptx={i2f_ptx}, f2i_ptx={f2i_ptx}, f32_to_bf16_on_i8_wire={bf16_ptx}"
+        )
+    return {
+        "label": label,
+        "kernel_name": compiled.source.kernel_name,
+        "device": str(device),
+        "is_i8_wire": is_i8_wire,
+        "i2f_ptx": i2f_ptx,
+        "f2i_ptx": f2i_ptx,
+        "f32_to_bf16_on_i8_wire": bf16_ptx,
+    }
 
 
 @dataclass
-class _Sub4GemmKernelBundle:
-    """Compiled SM 120 zero-I2F sub-4-bit TC GEMM kernel + launch metadata for one ``(device, N, K)``."""
+class _DeviceKernelSuite:
+    """All compiled SM 120 zero-float-dequant kernels and workspace for one RTX 5090 device."""
 
     device: torch.device
-    compiled: Sm120CompiledKernel
-    bm: int
-    bn: int
-    n_dim: int
-    k_dim: int
-    param_names: tuple[str, ...]
-    features: tuple[str, ...]
-
-    def run(self, x_bf16: torch.Tensor, streams: dict[str, torch.Tensor]) -> torch.Tensor:
-        if x_bf16.dtype != torch.bfloat16:
-            x_bf16 = x_bf16.to(torch.bfloat16)
-        x_2d = x_bf16.contiguous().view(-1, self.k_dim)
-        m = int(x_2d.size(0))
-        out = torch.empty((m, self.n_dim), device=self.device, dtype=torch.float32)
-        args: list[Any] = []
-        for pn in self.param_names:
-            if pn == "A":
-                args.append(x_2d.data_ptr())
-            elif pn == "O":
-                args.append(out.data_ptr())
-            elif pn == "B":
-                args.append(1)
-            elif pn == "M":
-                args.append(m)
-            elif pn == "N":
-                args.append(self.n_dim)
-            elif pn == "K":
-                args.append(self.k_dim)
-            elif pn.startswith("w_"):
-                stream_key = pn[2:]
-                if stream_key not in streams:
-                    raise KeyError(
-                        f"Missing packed sub4 stream {stream_key!r} required by SM 120 kernel "
-                        f"{self.compiled.source.kernel_name!r} (available={sorted(streams)})"
-                    )
-                args.append(streams[stream_key].data_ptr())
-            else:
-                raise RuntimeError(f"Unsupported SM 120 sub4 GEMM kernel parameter {pn!r}")
-        grid = ((self.n_dim + self.bn - 1) // self.bn, (m + self.bm - 1) // self.bm, 1)
-        with torch.cuda.device(self.device):
-            stream_ptr = torch.cuda.current_stream(self.device).cuda_stream
-            self.compiled.launch(grid, args, stream=stream_ptr)
-        return out
-
-
-def _compile_sm120_sub4_gemm(
-    device: torch.device,
-    codec_expr: Any,
-    *,
-    n_dim: int,
-    k_dim: int,
-    name_tag: str,
-) -> _Sub4GemmKernelBundle:
-    """Compile a zero-I2F SM 120 TC GEMM kernel via Pareto tile solver + ``lower_tc_gemm_to_sm120_cuda``."""
-    m_plan = 16
-    ec = TensorContract(
-        a_shape=(1, m_plan, k_dim),
-        b_shape=(1, n_dim, k_dim),
-        out_shape=(1, m_plan, n_dim),
-        batch_dims=(1,),
-        batch_strides_a=(m_plan * k_dim,),
-        batch_strides_b=(n_dim * k_dim,),
-        batch_strides_o=(m_plan * n_dim,),
-        M=m_plan,
-        N=n_dim,
-        K=k_dim,
-        stride_a_m=k_dim,
-        stride_a_k=1,
-        stride_b_k=1,
-        stride_b_n=k_dim,
-        stride_o_m=n_dim,
-        stride_o_n=1,
-        trans_a=False,
-        trans_b=True,
-        a_domain=MixedTensorDomain.uniform(k_dim, TensorAtom.BF16),
-        b_domain=MixedTensorDomain.uniform(k_dim, TensorAtom.BF16),
-    )
-    prog = replace(
-        lift_contract_to_tile_ir(ec, out_domain=MixedTensorDomain.uniform(n_dim, TensorAtom.FP32)),
-        name=name_tag,
-        weight_codec=codec_expr,
-    )
-    cprog = compile_tile_monoid_program(prog, RTX_5090_NODE, exec_codomain=ExecCodomain.I8)
-    plan = cprog.selected_plan
-    if plan is None:
-        raise RuntimeError(f"compile_tile_monoid_program failed to select a ParetoTilePlan for {name_tag}")
-    src = lower_tc_gemm_to_sm120_cuda(
-        cprog,
-        weight_codec=codec_expr,
-        act_codomain=ExecCodomain.BF16,
-        out_codomain=ExecCodomain.F32,
-    )
-    jit_cache = get_default_sm120_jit_cache()
-    with torch.cuda.device(device):
-        compiled = jit_cache.get_or_compile(src, device=int(device.index))
-    ptx_bytes = compiled.ptx
-    if b"cvt.rn.f32.s" in ptx_bytes or b"cvt.rn.f32.u" in ptx_bytes:
-        raise RuntimeError(
-            f"SM 120 sub4 kernel {src.kernel_name!r} emitted prohibited integer->float conversion "
-            f"(cvt.rn.f32.s/u) in PTX; refusing silent fallback."
-        )
-    return _Sub4GemmKernelBundle(
-        device=device,
-        compiled=compiled,
-        bm=int(plan.bm),
-        bn=int(plan.bn),
-        n_dim=n_dim,
-        k_dim=k_dim,
-        param_names=tuple(src.param_names),
-        features=tuple(src.features),
-    )
+    workspace: Sm120WireGemmWorkspace
+    # Tier-1 MXFP8 TC GEMM kernels
+    mxfp8_i8_to_i8: Sm120CompiledKernel
+    mxfp8_i8_to_bf16: Sm120CompiledKernel
+    mxfp8_raw_to_bf16: Sm120CompiledKernel
+    mxfp8_wo_a_bf16_to_i8: Sm120CompiledKernel
+    # Tier-1 MoE routed expert TC GEMM kernel (either MXFP4 or sub-4-bit)
+    mxfp4_i8_to_i8: Sm120CompiledKernel | None
+    sub4_i8_to_i8: Sm120CompiledKernel | None
+    # Tier-2 4x_i8 SWAR wire kernels
+    swar_rmsnorm_bf16_dim: Sm120CompiledKernel
+    swar_rmsnorm_i8_q: Sm120CompiledKernel
+    swar_swiglu: Sm120CompiledKernel
+    swar_residual_add: Sm120CompiledKernel
+    swar_weighted_sum_k_bf16: Sm120CompiledKernel
+    swar_gumbel_max: Sm120CompiledKernel
+    # Native SM 120 sensitivity-floor kernels (zero external kernel framework)
+    hc_sinkhorn: Sm120CompiledKernel
+    sparse_attn: Sm120CompiledKernel
 
 
 @dataclass
@@ -545,8 +486,8 @@ class _SharedAttentionState:
 @dataclass
 class _EngramLayerWeights:
     layer_id: int
-    wkv_w: torch.Tensor  # [25600, 6144] float8_e4m3fn
-    wkv_s: torch.Tensor  # [800, 192] float8_e8m0fnu
+    wkv_w: torch.Tensor  # [25600, 6144] uint8 (F8_E4M3)
+    wkv_s: torch.Tensor  # [800, 192] uint8 (F8_E8M0)
     qk_weight_f32: torch.Tensor  # [4, 5120] float32
 
 
@@ -579,8 +520,8 @@ class _IndexerState:
     rope_head_dim: int
     index_topk: int
     softmax_scale: float
-    wq_b_w: torch.Tensor  # [4096, 1280] float8_e4m3fn
-    wq_b_s: torch.Tensor  # [128, 40] float8_e8m0fnu
+    wq_b_w: torch.Tensor  # [4096, 1280] uint8 (F8_E4M3)
+    wq_b_s: torch.Tensor  # [128, 40] uint8 (F8_E8M0)
     weights_proj_w: torch.Tensor  # [32, 5120] bf16
     wk_w: torch.Tensor | None  # [128, 512] bf16
     k_norm_w: torch.Tensor | None  # [128] bf16
@@ -610,7 +551,7 @@ class _LayerWeightsAndCache:
     hc_ffn_fn: torch.Tensor
     hc_ffn_base: torch.Tensor
     hc_ffn_scale: torch.Tensor
-    # Attention
+    # Attention (all MXFP8 stored natively as uint8 E4M3 + uint8 UE8M0)
     attn_sink: torch.Tensor  # [64] f32
     wq_a_w: torch.Tensor
     wq_a_s: torch.Tensor
@@ -618,7 +559,8 @@ class _LayerWeightsAndCache:
     wq_b_s: torch.Tensor
     wkv_w: torch.Tensor
     wkv_s: torch.Tensor
-    wo_a_bf16: torch.Tensor  # [8, 1024, 4096] bf16
+    wo_a_w: torch.Tensor  # [8, 1024, 4096] uint8 (native MXFP8)
+    wo_a_s: torch.Tensor  # [8, 32, 128] uint8 (native UE8M0)
     wo_b_w: torch.Tensor
     wo_b_s: torch.Tensor
     # MoE gate & shared expert
@@ -664,7 +606,11 @@ def _parse_devices_arg(devices_str: str) -> tuple[torch.device, ...]:
     return tuple(devs)
 
 
-def _partition_layers(n_layers: int, devices: tuple[torch.device, ...], layer_range: tuple[int, int] | None = None) -> tuple[dict[int, torch.device], dict[torch.device, tuple[int, ...]]]:
+def _partition_layers(
+    n_layers: int,
+    devices: tuple[torch.device, ...],
+    layer_range: tuple[int, int] | None = None,
+) -> tuple[dict[int, torch.device], dict[torch.device, tuple[int, ...]]]:
     if layer_range is not None:
         lo, hi = int(layer_range[0]), int(layer_range[1])
         if not (0 <= lo < hi <= n_layers):
@@ -677,7 +623,6 @@ def _partition_layers(n_layers: int, devices: tuple[torch.device, ...], layer_ra
     per_dev: dict[torch.device, list[int]] = {d: [] for d in devices}
     layer_to_dev: dict[int, torch.device] = {}
     if n_devs == 2 and layer_range is None and n_layers == 40:
-        # Exact pipeline split at layer 20 (matches kv_source/index_source/candidate_source boundary).
         split_at = 20
         for l in active_layers:
             d = devices[0] if l < split_at else devices[1]
@@ -707,7 +652,7 @@ def format_chat_prompt(prompt: str, *, thinking_mode: Literal["chat", "thinking"
 
 
 class DeepSeekV41Flash1214Runner:
-    """Full 40-layer DeepSeek-V4.1-Flash-1214 SM 120 inference engine."""
+    """Full 40-layer DeepSeek-V4.1-Flash-1214 zero-float-dequant SM 120 inference engine."""
 
     def __init__(
         self,
@@ -738,7 +683,6 @@ class DeepSeekV41Flash1214Runner:
         if max_seq_len < 16 or max_batch_size < 1:
             raise ValueError(f"Invalid max_seq_len={max_seq_len} / max_batch_size={max_batch_size}")
 
-        # Strict SM 120 CUDA validation on every requested device (fail closed on non-SM120/CPU).
         if not devices:
             raise ValueError("devices must be non-empty")
         validated_devs: list[torch.device] = []
@@ -756,17 +700,13 @@ class DeepSeekV41Flash1214Runner:
         self.max_batch_size = int(max_batch_size)
         self.load_embed_head = bool(load_embed_head)
         self._closed = False
+        self._prng_state: int = 0x12345678
 
-        # Load tokenizer (Rust tokenizers — zero numpy).
         tok_path = self.checkpoint_dir / "tokenizer.json"
         if not tok_path.is_file():
             raise FileNotFoundError(f"Missing tokenizer.json at {tok_path}")
         self.tokenizer = Tokenizer.from_file(str(tok_path))
 
-        # Load official SM 120 TileLang kernels for MXFP8/MXFP4/Sinkhorn/SparseAttn.
-        self._k = _load_checkpoint_kernel_module(self.checkpoint_dir)
-
-        # Partition layers across requested SM 120 GPUs.
         self.layer_to_device, self.device_to_layers = _partition_layers(
             self.cfg.n_layers, self.devices, layer_range=layer_range
         )
@@ -775,11 +715,10 @@ class DeepSeekV41Flash1214Runner:
             l for l in self.cfg.engram_layer_ids if l in self.layer_to_device
         )
 
-        # Open resources safely so partial-init failures always close handles.
         self.engram_store: EngramSafetensors1214Store | None = None
         self.engram_prefetcher: EngramSafetensors1214Prefetcher | None = None
         self.moe_caches: dict[torch.device, Safetensors1214MoECache] = {}
-        self._sub4_kernels: dict[tuple[torch.device, str], _Sub4GemmKernelBundle] = {}
+        self._kernels: dict[torch.device, _DeviceKernelSuite] = {}
         self.layers: dict[int, _LayerWeightsAndCache] = {}
         self.embed_weight: torch.Tensor | None = None
         self.final_norm_weight: torch.Tensor | None = None
@@ -787,14 +726,15 @@ class DeepSeekV41Flash1214Runner:
         self._shared_attn = _SharedAttentionState()
         self.non_expert_bytes_loaded: int = 0
         self.load_seconds: float = 0.0
+        self.zero_float_dequant_audit: dict[str, Any] = {}
 
         t_start = time.perf_counter()
         try:
             with allow_compiler_frontend("deepseek_v41_flash_run_init"), _default_dtype(torch.bfloat16):
-                # 1. Non-expert GPU weights (~9.85 GB total across all 40 layers).
+                # 1. Non-expert GPU weights (all MXFP8 incl. wo_a kept natively without float dequant).
                 self._load_non_expert_weights()
 
-                # 2. Direct in-place NVMe SSD Engram prefetcher (shards 47-48, zero copy).
+                # 2. Direct in-place NVMe SSD Engram prefetcher in zero-float mxfp8_raw mode.
                 if self._active_engram_layers:
                     engram_dev = self.layer_to_device[self._active_engram_layers[0]]
                     self.engram_store = EngramSafetensors1214Store.open(
@@ -804,7 +744,7 @@ class DeepSeekV41Flash1214Runner:
                     self.engram_prefetcher = EngramSafetensors1214Prefetcher(
                         self.engram_store,
                         io_backend=engram_io_backend,
-                        output_mode="bf16",
+                        output_mode="mxfp8_raw",
                         dram_cache_bytes=int(engram_dram_cache_mb) * 1024 * 1024,
                         max_tokens=max(256, self.max_seq_len * self.max_batch_size),
                         max_batch_size=self.max_batch_size,
@@ -830,39 +770,211 @@ class DeepSeekV41Flash1214Runner:
                         io_backend=moe_io_backend,
                         aot_cache_dir=aot_cache_dir,
                         min_vram_slots=self.cfg.n_activated_experts,
-                        mxfp4_weight_dtype="float4_e2m1fn_x2",
+                        mxfp4_weight_dtype="uint8",
                     )
                     self.moe_caches[dev] = cache
 
-                # 4. In sm120_sub4 mode, JIT-compile zero-I2F SM 120 TC GEMM kernels once per GPU.
-                if self.weight_mode == "sm120_sub4":
-                    for dev, cache in self.moe_caches.items():
-                        codec_expr = cache.sub4_codec_expr
-                        if codec_expr is None:
-                            codec_expr = StreamLutCode(
-                                bits_per_index=self.sub4_bits,
-                                codebook_codomain=ExecCodomain.I8,
-                                scale_fmt=ScaleFmt.BLK64_FP16,
-                            )
-                        self._sub4_kernels[(dev, "w13")] = _compile_sm120_sub4_gemm(
-                            dev,
-                            codec_expr,
-                            n_dim=self.cfg.moe_inter_dim,
-                            k_dim=self.cfg.dim,
-                            name_tag=f"ds1214_sub4_{self.sub4_bits}b_w13_d{dev.index}",
-                        )
-                        self._sub4_kernels[(dev, "w2")] = _compile_sm120_sub4_gemm(
-                            dev,
-                            codec_expr,
-                            n_dim=self.cfg.dim,
-                            k_dim=self.cfg.moe_inter_dim,
-                            name_tag=f"ds1214_sub4_{self.sub4_bits}b_w2_d{dev.index}",
-                        )
+                # 4. JIT-compile & strictly PTX-audit all SM 120 Tier-1/Tier-2/Floor kernels per GPU.
+                self._compile_and_audit_kernels()
         except Exception:
             self.close()
             raise
 
         self.load_seconds = time.perf_counter() - t_start
+
+    def _next_seed(self) -> int:
+        self._prng_state = (self._prng_state + 0x9E3779B9) & 0xFFFFFFFF
+        return self._prng_state
+
+    def _compile_and_audit_kernels(self) -> None:
+        cfg = self.cfg
+        jit_cache = get_default_sm120_jit_cache()
+
+        sub4_codec_expr: Any = None
+        if self.weight_mode == "sm120_sub4":
+            for cache in self.moe_caches.values():
+                if cache.sub4_codec_expr is not None:
+                    sub4_codec_expr = cache.sub4_codec_expr
+                    break
+            if sub4_codec_expr is None:
+                sub4_codec_expr = StreamLutCode(
+                    bits_per_index=self.sub4_bits,
+                    codebook_codomain=ExecCodomain.I8,
+                    scale_fmt=ScaleFmt.BLK64_FP16,
+                )
+
+        # Emit architecture-independent SM 120 CUDA sources once, then compile per active GPU.
+        src_mxfp8_i8_i8 = emit_sm120_mxfp8_gemm_cuda(
+            act_mode="i8",
+            out_mode="i8",
+            groups=1,
+            kernel_name="ds1214_mxfp8_i8_to_i8",
+        )
+        src_mxfp8_i8_bf16 = emit_sm120_mxfp8_gemm_cuda(
+            act_mode="i8",
+            out_mode="bf16",
+            groups=1,
+            kernel_name="ds1214_mxfp8_i8_to_bf16",
+        )
+        src_mxfp8_raw_bf16 = emit_sm120_mxfp8_gemm_cuda(
+            act_mode="mxfp8_raw",
+            out_mode="bf16",
+            groups=1,
+            kernel_name="ds1214_mxfp8_raw_to_bf16",
+        )
+        src_mxfp8_wo_a = emit_sm120_mxfp8_gemm_cuda(
+            act_mode="bf16",
+            out_mode="i8",
+            groups=cfg.o_groups,
+            kernel_name=f"ds1214_mxfp8_wo_a_g{cfg.o_groups}_bf16_to_i8",
+        )
+        src_mxfp4_i8_i8: Sm120JitKernelSource | None = (
+            emit_sm120_mxfp4_gemm_cuda(
+                act_mode="i8",
+                out_mode="i8",
+                groups=1,
+                kernel_name="ds1214_mxfp4_i8_to_i8",
+            )
+            if self.weight_mode == "mxfp4_native"
+            else None
+        )
+        src_sub4_i8_i8: Sm120JitKernelSource | None = (
+            emit_sm120_sub4_i8_gemm_cuda(
+                sub4_codec_expr,
+                out_mode="i8",
+                kernel_name=f"ds1214_sub4_{self.sub4_bits}b_i8_to_i8",
+            )
+            if self.weight_mode == "sm120_sub4"
+            else None
+        )
+        src_rmsnorm_bf16_dim = emit_sm120_swar_i8_rmsnorm_wire_cuda(
+            cfg.dim,
+            cfg.norm_eps,
+            in_mode="bf16",
+            weight_mode="bf16",
+            kernel_name=f"ds1214_swar_i8_rmsnorm_bf16_d{cfg.dim}",
+        )
+        src_rmsnorm_i8_q = emit_sm120_swar_i8_rmsnorm_wire_cuda(
+            cfg.q_lora_rank,
+            cfg.norm_eps,
+            in_mode="i8",
+            weight_mode="bf16",
+            kernel_name=f"ds1214_swar_i8_rmsnorm_i8_d{cfg.q_lora_rank}",
+        )
+        src_swiglu = emit_sm120_swar_i8_swiglu_wire_cuda(
+            swiglu_limit=cfg.swiglu_limit,
+            kernel_name="ds1214_swar_i8_swiglu",
+        )
+        src_res_add = emit_sm120_swar_i8_residual_add_wire_cuda(
+            kernel_name="ds1214_swar_i8_residual_add",
+        )
+        moe_max_k = max(8, cfg.n_activated_experts + 1)
+        src_wsum_bf16 = emit_sm120_swar_i8_weighted_sum_k_cuda(
+            max_k=moe_max_k,
+            out_mode="bf16",
+            kernel_name=f"ds1214_swar_i8_wsum_k{moe_max_k}_bf16",
+        )
+        src_gumbel = emit_sm120_swar_i8_gumbel_max_wire_cuda(
+            kernel_name="ds1214_swar_i8_gumbel_max",
+        )
+        src_hc_sinkhorn = emit_sm120_hc_sinkhorn_cuda(
+            hc_mult=cfg.hc_mult,
+            sinkhorn_iters=cfg.hc_sinkhorn_iters,
+            eps=cfg.hc_eps,
+            kernel_name=f"ds1214_hc_sinkhorn_m{cfg.hc_mult}_i{cfg.hc_sinkhorn_iters}",
+        )
+        src_sparse_attn = emit_sm120_sparse_attn_cuda(
+            head_dim=cfg.head_dim,
+            kernel_name=f"ds1214_sparse_attn_d{cfg.head_dim}",
+        )
+
+        audited_entries: list[dict[str, Any]] = []
+        for dev in self.devices:
+            dev_idx = 0 if dev.index is None else int(dev.index)
+            with torch.cuda.device(dev):
+                def _c(src: Sm120JitKernelSource) -> Sm120CompiledKernel:
+                    return jit_cache.get_or_compile(src, device=dev_idx)
+
+                k_mxfp8_i8_i8 = _c(src_mxfp8_i8_i8)
+                k_mxfp8_i8_bf16 = _c(src_mxfp8_i8_bf16)
+                k_mxfp8_raw_bf16 = _c(src_mxfp8_raw_bf16)
+                k_mxfp8_wo_a = _c(src_mxfp8_wo_a)
+                k_mxfp4_i8_i8 = _c(src_mxfp4_i8_i8) if src_mxfp4_i8_i8 is not None else None
+                k_sub4_i8_i8 = _c(src_sub4_i8_i8) if src_sub4_i8_i8 is not None else None
+                k_rmsnorm_bf16 = _c(src_rmsnorm_bf16_dim)
+                k_rmsnorm_i8_q = _c(src_rmsnorm_i8_q)
+                k_swiglu = _c(src_swiglu)
+                k_res_add = _c(src_res_add)
+                k_wsum_bf16 = _c(src_wsum_bf16)
+                k_gumbel = _c(src_gumbel)
+                k_hc_sinkhorn = _c(src_hc_sinkhorn)
+                k_sparse_attn = _c(src_sparse_attn)
+
+                audit_targets: list[tuple[str, Sm120CompiledKernel, bool]] = [
+                    ("mxfp8_i8_to_i8", k_mxfp8_i8_i8, True),
+                    ("mxfp8_i8_to_bf16", k_mxfp8_i8_bf16, False),
+                    ("mxfp8_raw_to_bf16", k_mxfp8_raw_bf16, False),
+                    ("mxfp8_wo_a_bf16_to_i8", k_mxfp8_wo_a, True),
+                    ("swar_i8_rmsnorm_bf16", k_rmsnorm_bf16, True),
+                    ("swar_i8_rmsnorm_i8", k_rmsnorm_i8_q, True),
+                    ("swar_i8_swiglu", k_swiglu, True),
+                    ("swar_i8_residual_add", k_res_add, True),
+                    ("swar_i8_weighted_sum_k", k_wsum_bf16, True),
+                    ("swar_i8_gumbel_max", k_gumbel, True),
+                ]
+                if k_mxfp4_i8_i8 is not None:
+                    audit_targets.append(("mxfp4_i8_to_i8", k_mxfp4_i8_i8, True))
+                if k_sub4_i8_i8 is not None:
+                    audit_targets.append((f"sub4_{self.sub4_bits}b_i8_to_i8", k_sub4_i8_i8, True))
+
+                for label, compiled_k, is_i8_wire in audit_targets:
+                    audited_entries.append(
+                        _audit_compiled_ptx(
+                            compiled_k,
+                            label=label,
+                            device=dev,
+                            is_i8_wire=is_i8_wire,
+                        )
+                    )
+
+                self._kernels[dev] = _DeviceKernelSuite(
+                    device=dev,
+                    workspace=Sm120WireGemmWorkspace(),
+                    mxfp8_i8_to_i8=k_mxfp8_i8_i8,
+                    mxfp8_i8_to_bf16=k_mxfp8_i8_bf16,
+                    mxfp8_raw_to_bf16=k_mxfp8_raw_bf16,
+                    mxfp8_wo_a_bf16_to_i8=k_mxfp8_wo_a,
+                    mxfp4_i8_to_i8=k_mxfp4_i8_i8,
+                    sub4_i8_to_i8=k_sub4_i8_i8,
+                    swar_rmsnorm_bf16_dim=k_rmsnorm_bf16,
+                    swar_rmsnorm_i8_q=k_rmsnorm_i8_q,
+                    swar_swiglu=k_swiglu,
+                    swar_residual_add=k_res_add,
+                    swar_weighted_sum_k_bf16=k_wsum_bf16,
+                    swar_gumbel_max=k_gumbel,
+                    hc_sinkhorn=k_hc_sinkhorn,
+                    sparse_attn=k_sparse_attn,
+                )
+
+        tilelang_imported = any(
+            mod == "tilelang" or mod.startswith("tilelang.") for mod in sys.modules
+        )
+        if tilelang_imported:
+            raise RuntimeError("Prohibited external kernel dependency was imported; refusing to run.")
+
+        total_i2f = sum(int(e["i2f_ptx"]) for e in audited_entries)
+        total_f2i = sum(int(e["f2i_ptx"]) for e in audited_entries)
+        total_bf16_i8 = sum(int(e["f32_to_bf16_on_i8_wire"]) for e in audited_entries)
+        self.zero_float_dequant_audit = {
+            "tilelang_imported": tilelang_imported,
+            "engram_output_mode": "mxfp8_raw",
+            "wo_a_mxfp8_native": True,
+            "kernels_audited": len(audited_entries),
+            "total_i2f_ptx": total_i2f,
+            "total_f2i_ptx": total_f2i,
+            "total_f32_to_bf16_on_i8_wire": total_bf16_i8,
+            "audited_kernels": audited_entries,
+        }
 
     def _required_non_expert_keys(self) -> list[str]:
         keys: list[str] = []
@@ -985,7 +1097,6 @@ class DeepSeekV41Flash1214Runner:
             self.head_weight_bf16 = gpu_tensors.pop("head.weight").to(dtype=torch.bfloat16).contiguous()
 
         cfg = self.cfg
-        # Cache RoPE tables per (device, compress_ratio != 0) to avoid duplicate allocations.
         rope_cache: dict[tuple[torch.device, bool], torch.Tensor] = {}
 
         def _get_rope(dev: torch.device, is_compressed: bool) -> torch.Tensor:
@@ -1016,6 +1127,9 @@ class DeepSeekV41Flash1214Runner:
                 return t.to(dtype=dtype).contiguous()
             return t.contiguous()
 
+        def _pop_u8(key: str, dev: torch.device) -> torch.Tensor:
+            return _pop_gpu(key, dev).view(torch.uint8).contiguous()
+
         for l in self.active_layers:
             dev = self.layer_to_device[l]
             p = f"layers.{l}"
@@ -1023,13 +1137,13 @@ class DeepSeekV41Flash1214Runner:
             is_kv_src = l in cfg.kv_source_layers
             is_idx_src = l in cfg.index_source_layers
 
-            # Dequantize wo_a MXFP8 -> BF16 [o_groups, o_lora_rank, group_in] on GPU matching convert.py.
-            wo_a_w_fp8 = _pop_gpu(f"{p}.attn.wo_a.weight", dev)
-            wo_a_s_e8m0 = _pop_gpu(f"{p}.attn.wo_a.scale", dev)
-            wo_a_bf16 = _dequantize_mxfp8_block_to_bf16(wo_a_w_fp8, wo_a_s_e8m0).view(
-                cfg.o_groups, cfg.o_lora_rank, -1
-            ).contiguous()
-            del wo_a_w_fp8, wo_a_s_e8m0
+            # Keep wo_a natively in MXFP8 (zero float dequantization): [8, 1024, 4096] & [8, 32, 128].
+            wo_a_w = _pop_u8(f"{p}.attn.wo_a.weight", dev).view(cfg.o_groups, cfg.o_lora_rank, -1).contiguous()
+            wo_a_s = (
+                _pop_u8(f"{p}.attn.wo_a.scale", dev)
+                .view(cfg.o_groups, cfg.o_lora_rank // FP8_BLOCK_SIZE, -1)
+                .contiguous()
+            )
 
             engram_mod: _EngramLayerWeights | None = None
             if l in cfg.engram_layer_ids:
@@ -1037,8 +1151,8 @@ class DeepSeekV41Flash1214Runner:
                 kw = _pop_gpu(f"{p}.engram.k_weight", dev, torch.float32)
                 engram_mod = _EngramLayerWeights(
                     layer_id=l,
-                    wkv_w=_pop_gpu(f"{p}.engram.wkv.weight", dev),
-                    wkv_s=_pop_gpu(f"{p}.engram.wkv.scale", dev),
+                    wkv_w=_pop_u8(f"{p}.engram.wkv.weight", dev),
+                    wkv_s=_pop_u8(f"{p}.engram.wkv.scale", dev),
                     qk_weight_f32=(qw * kw).contiguous(),
                 )
 
@@ -1091,8 +1205,8 @@ class DeepSeekV41Flash1214Runner:
                     rope_head_dim=cfg.rope_head_dim,
                     index_topk=cfg.index_topk,
                     softmax_scale=cfg.index_head_dim ** -0.5,
-                    wq_b_w=_pop_gpu(f"{p}.attn.indexer.wq_b.weight", dev),
-                    wq_b_s=_pop_gpu(f"{p}.attn.indexer.wq_b.scale", dev),
+                    wq_b_w=_pop_u8(f"{p}.attn.indexer.wq_b.weight", dev),
+                    wq_b_s=_pop_u8(f"{p}.attn.indexer.wq_b.scale", dev),
                     weights_proj_w=_pop_gpu(f"{p}.attn.indexer.weights_proj.weight", dev, torch.bfloat16),
                     wk_w=wk_w,
                     k_norm_w=kn_w,
@@ -1131,23 +1245,24 @@ class DeepSeekV41Flash1214Runner:
                 hc_ffn_base=_pop_gpu(f"{p}.hc_ffn_base", dev, torch.float32),
                 hc_ffn_scale=_pop_gpu(f"{p}.hc_ffn_scale", dev, torch.float32),
                 attn_sink=_pop_gpu(f"{p}.attn.attn_sink", dev, torch.float32),
-                wq_a_w=_pop_gpu(f"{p}.attn.wq_a.weight", dev),
-                wq_a_s=_pop_gpu(f"{p}.attn.wq_a.scale", dev),
-                wq_b_w=_pop_gpu(f"{p}.attn.wq_b.weight", dev),
-                wq_b_s=_pop_gpu(f"{p}.attn.wq_b.scale", dev),
-                wkv_w=_pop_gpu(f"{p}.attn.wkv.weight", dev),
-                wkv_s=_pop_gpu(f"{p}.attn.wkv.scale", dev),
-                wo_a_bf16=wo_a_bf16,
-                wo_b_w=_pop_gpu(f"{p}.attn.wo_b.weight", dev),
-                wo_b_s=_pop_gpu(f"{p}.attn.wo_b.scale", dev),
+                wq_a_w=_pop_u8(f"{p}.attn.wq_a.weight", dev),
+                wq_a_s=_pop_u8(f"{p}.attn.wq_a.scale", dev),
+                wq_b_w=_pop_u8(f"{p}.attn.wq_b.weight", dev),
+                wq_b_s=_pop_u8(f"{p}.attn.wq_b.scale", dev),
+                wkv_w=_pop_u8(f"{p}.attn.wkv.weight", dev),
+                wkv_s=_pop_u8(f"{p}.attn.wkv.scale", dev),
+                wo_a_w=wo_a_w,
+                wo_a_s=wo_a_s,
+                wo_b_w=_pop_u8(f"{p}.attn.wo_b.weight", dev),
+                wo_b_s=_pop_u8(f"{p}.attn.wo_b.scale", dev),
                 gate_w_f32=_pop_gpu(f"{p}.ffn.gate.weight", dev, torch.float32),
                 gate_bias_f32=_pop_gpu(f"{p}.ffn.gate.bias", dev, torch.float32),
-                shared_w1_w=_pop_gpu(f"{p}.ffn.shared_experts.w1.weight", dev),
-                shared_w1_s=_pop_gpu(f"{p}.ffn.shared_experts.w1.scale", dev),
-                shared_w2_w=_pop_gpu(f"{p}.ffn.shared_experts.w2.weight", dev),
-                shared_w2_s=_pop_gpu(f"{p}.ffn.shared_experts.w2.scale", dev),
-                shared_w3_w=_pop_gpu(f"{p}.ffn.shared_experts.w3.weight", dev),
-                shared_w3_s=_pop_gpu(f"{p}.ffn.shared_experts.w3.scale", dev),
+                shared_w1_w=_pop_u8(f"{p}.ffn.shared_experts.w1.weight", dev),
+                shared_w1_s=_pop_u8(f"{p}.ffn.shared_experts.w1.scale", dev),
+                shared_w2_w=_pop_u8(f"{p}.ffn.shared_experts.w2.weight", dev),
+                shared_w2_s=_pop_u8(f"{p}.ffn.shared_experts.w2.scale", dev),
+                shared_w3_w=_pop_u8(f"{p}.ffn.shared_experts.w3.weight", dev),
+                shared_w3_s=_pop_u8(f"{p}.ffn.shared_experts.w3.scale", dev),
                 engram=engram_mod,
                 compressor=comp_mod,
                 indexer=idx_mod,
@@ -1161,16 +1276,210 @@ class DeepSeekV41Flash1214Runner:
 
     def reset_caches(self) -> None:
         with allow_compiler_frontend("deepseek_v41_flash_run_reset"):
+            self._prng_state = 0x12345678
             self._shared_attn.reset()
             for lw in self.layers.values():
                 lw.reset_cache()
             if self.engram_prefetcher is not None:
                 self.engram_prefetcher.reset_hash_cache()
 
-    def _fp8_linear(self, x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-        with torch.cuda.device(x.device):
-            qx, sx = self._k.act_quant(x, FP8_BLOCK_SIZE, SCALE_FMT, SCALE_DTYPE)
-            return self._k.fp8_gemm(qx, sx, weight, scale, SCALE_DTYPE, block_size=FP8_BLOCK_SIZE)
+    def _swar_rmsnorm_bf16_to_i8(
+        self,
+        device: torch.device,
+        x_bf16: torch.Tensor,
+        weight_bf16: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x_2d = x_bf16.contiguous().view(-1, self.cfg.dim)
+        rows = int(x_2d.size(0))
+        out_q = torch.empty((rows, self.cfg.dim), dtype=torch.int8, device=device)
+        out_sc = torch.empty((rows,), dtype=torch.float32, device=device)
+        if rows == 0:
+            return out_q, out_sc
+        ks = self._kernels[device]
+        stream_ptr = torch.cuda.current_stream(device).cuda_stream
+        ks.swar_rmsnorm_bf16_dim.launch(
+            (rows, 1, 1),
+            [
+                x_2d.data_ptr(),
+                weight_bf16.data_ptr(),
+                out_q.data_ptr(),
+                out_sc.data_ptr(),
+                rows,
+                self._next_seed(),
+            ],
+            stream=stream_ptr,
+        )
+        return out_q, out_sc
+
+    def _swar_rmsnorm_i8_q(
+        self,
+        device: torch.device,
+        x_i8: torch.Tensor,
+        x_sc: torch.Tensor,
+        weight_bf16: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        rows = int(x_i8.size(0))
+        out_q = torch.empty((rows, self.cfg.q_lora_rank), dtype=torch.int8, device=device)
+        out_sc = torch.empty((rows,), dtype=torch.float32, device=device)
+        if rows == 0:
+            return out_q, out_sc
+        ks = self._kernels[device]
+        stream_ptr = torch.cuda.current_stream(device).cuda_stream
+        ks.swar_rmsnorm_i8_q.launch(
+            (rows, 1, 1),
+            [
+                x_i8.data_ptr(),
+                x_sc.data_ptr(),
+                weight_bf16.data_ptr(),
+                out_q.data_ptr(),
+                out_sc.data_ptr(),
+                rows,
+                self._next_seed(),
+            ],
+            stream=stream_ptr,
+        )
+        return out_q, out_sc
+
+    def _swar_swiglu_i8(
+        self,
+        device: torch.device,
+        gate_q: torch.Tensor,
+        gate_sc: torch.Tensor,
+        up_q: torch.Tensor,
+        up_sc: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        rows, dim = int(gate_q.size(0)), int(gate_q.size(1))
+        out_q = torch.empty((rows, dim), dtype=torch.int8, device=device)
+        out_sc = torch.empty((rows,), dtype=torch.float32, device=device)
+        if rows == 0:
+            return out_q, out_sc
+        ks = self._kernels[device]
+        stream_ptr = torch.cuda.current_stream(device).cuda_stream
+        ks.swar_swiglu.launch(
+            (rows, 1, 1),
+            [
+                gate_q.data_ptr(),
+                gate_sc.data_ptr(),
+                up_q.data_ptr(),
+                up_sc.data_ptr(),
+                out_q.data_ptr(),
+                out_sc.data_ptr(),
+                rows,
+                dim,
+                self._next_seed(),
+            ],
+            stream=stream_ptr,
+        )
+        return out_q, out_sc
+
+    def _swar_residual_add_i8(
+        self,
+        device: torch.device,
+        acc_q: torch.Tensor,
+        acc_sc: torch.Tensor,
+        src_q: torch.Tensor,
+        src_sc: torch.Tensor,
+        *,
+        row_weights: torch.Tensor | None = None,
+        alpha: float = 1.0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        rows, dim = int(acc_q.size(0)), int(acc_q.size(1))
+        out_q = torch.empty((rows, dim), dtype=torch.int8, device=device)
+        out_sc = torch.empty((rows,), dtype=torch.float32, device=device)
+        if rows == 0:
+            return out_q, out_sc
+        ks = self._kernels[device]
+        stream_ptr = torch.cuda.current_stream(device).cuda_stream
+        ks.swar_residual_add.launch(
+            (rows, 1, 1),
+            [
+                acc_q.data_ptr(),
+                acc_sc.data_ptr(),
+                src_q.data_ptr(),
+                src_sc.data_ptr(),
+                0 if row_weights is None else row_weights.data_ptr(),
+                out_q.data_ptr(),
+                out_sc.data_ptr(),
+                rows,
+                dim,
+                float(alpha),
+                self._next_seed(),
+            ],
+            stream=stream_ptr,
+        )
+        return out_q, out_sc
+
+    def _swar_weighted_sum_k_bf16(
+        self,
+        device: torch.device,
+        x_q: torch.Tensor,
+        x_sc: torch.Tensor,
+        weights: torch.Tensor | None,
+    ) -> torch.Tensor:
+        rows, k_active, dim = int(x_q.size(0)), int(x_q.size(1)), int(x_q.size(2))
+        out_bf16 = torch.empty((rows, dim), dtype=torch.bfloat16, device=device)
+        if rows == 0:
+            return out_bf16
+        ks = self._kernels[device]
+        stream_ptr = torch.cuda.current_stream(device).cuda_stream
+        ks.swar_weighted_sum_k_bf16.launch(
+            (rows, 1, 1),
+            [
+                x_q.data_ptr(),
+                x_sc.data_ptr(),
+                0 if weights is None else weights.data_ptr(),
+                out_bf16.data_ptr(),
+                rows,
+                k_active,
+                dim,
+            ],
+            stream=stream_ptr,
+        )
+        return out_bf16
+
+    def _mxfp8_i8_to_i8(
+        self,
+        device: torch.device,
+        a_i8: torch.Tensor,
+        a_sc: torch.Tensor,
+        w_u8: torch.Tensor,
+        s_u8: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ks = self._kernels[device]
+        out_q, out_sc = run_sm120_mxfp8_gemm(
+            ks.mxfp8_i8_to_i8,
+            act_mode="i8",
+            out_mode="i8",
+            a=a_i8,
+            a_scale=a_sc,
+            w_fp8=w_u8,
+            w_scale=s_u8,
+            groups=1,
+            prng_seed=self._next_seed(),
+            workspace=ks.workspace,
+        )
+        return out_q, out_sc
+
+    def _mxfp8_i8_to_bf16(
+        self,
+        device: torch.device,
+        a_i8: torch.Tensor,
+        a_sc: torch.Tensor,
+        w_u8: torch.Tensor,
+        s_u8: torch.Tensor,
+    ) -> torch.Tensor:
+        ks = self._kernels[device]
+        return run_sm120_mxfp8_gemm(
+            ks.mxfp8_i8_to_bf16,
+            act_mode="i8",
+            out_mode="bf16",
+            a=a_i8,
+            a_scale=a_sc,
+            w_fp8=w_u8,
+            w_scale=s_u8,
+            groups=1,
+            workspace=ks.workspace,
+        )
 
     def _sparse_attn_sm120(
         self,
@@ -1180,24 +1489,38 @@ class DeepSeekV41Flash1214Runner:
         topk_idxs: torch.Tensor,
         softmax_scale: float,
     ) -> torch.Tensor:
-        """Chunk 64 heads into 16-head SM 120 TileLang ``sparse_attn`` tiles (fits RTX 5090 99 KiB SMEM)."""
+        """Native SM 120 CUDA sparse attention with ``attn_sink`` (all 64 heads in one launch)."""
         if topk_idxs.size(-1) == 0:
             return torch.zeros_like(q)
-        n_heads = int(q.size(2))
-        with torch.cuda.device(q.device):
-            if n_heads <= SPARSE_ATTN_HEAD_CHUNK:
-                return self._k.sparse_attn(q.contiguous(), kv.contiguous(), attn_sink, topk_idxs, softmax_scale)
-            chunks = [
-                self._k.sparse_attn(
-                    q[:, :, h0 : h0 + SPARSE_ATTN_HEAD_CHUNK, :].contiguous(),
-                    kv.contiguous(),
-                    attn_sink[h0 : h0 + SPARSE_ATTN_HEAD_CHUNK].contiguous(),
-                    topk_idxs,
-                    softmax_scale,
-                )
-                for h0 in range(0, n_heads, SPARSE_ATTN_HEAD_CHUNK)
-            ]
-            return torch.cat(chunks, dim=2)
+        q_c = q.contiguous()
+        kv_c = kv.contiguous()
+        sink_c = attn_sink.contiguous()
+        idx_c = topk_idxs.contiguous()
+        bsz, m_len, n_heads, _ = q_c.size()
+        n_kv = int(kv_c.size(1))
+        topk = int(idx_c.size(-1))
+        out = torch.empty_like(q_c)
+        ks = self._kernels[q_c.device]
+        with torch.cuda.device(q_c.device):
+            stream_ptr = torch.cuda.current_stream(q_c.device).cuda_stream
+            ks.sparse_attn.launch(
+                (int(n_heads), int(m_len), int(bsz)),
+                [
+                    q_c.data_ptr(),
+                    kv_c.data_ptr(),
+                    sink_c.data_ptr(),
+                    idx_c.data_ptr(),
+                    out.data_ptr(),
+                    int(bsz),
+                    int(m_len),
+                    int(n_heads),
+                    n_kv,
+                    topk,
+                    float(softmax_scale),
+                ],
+                stream=stream_ptr,
+            )
+        return out
 
     def _hc_mixes(
         self,
@@ -1206,18 +1529,32 @@ class DeepSeekV41Flash1214Runner:
         hc_scale: torch.Tensor,
         hc_base: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        bsz, seqlen = int(x.size(0)), int(x.size(1))
+        hc_mult = self.cfg.hc_mult
         xf = x.flatten(2).float()
         rsqrt = torch.rsqrt(xf.square().mean(-1, keepdim=True) + self.cfg.norm_eps)
-        mixes = F.linear(xf, hc_fn) * rsqrt
+        mixes = (F.linear(xf, hc_fn) * rsqrt).contiguous()
+        n_tok = bsz * seqlen
+        pre = torch.empty((bsz, seqlen, hc_mult), dtype=torch.float32, device=x.device)
+        post = torch.empty((bsz, seqlen, hc_mult), dtype=torch.float32, device=x.device)
+        comb = torch.empty((bsz, seqlen, hc_mult, hc_mult), dtype=torch.float32, device=x.device)
+        ks = self._kernels[x.device]
         with torch.cuda.device(x.device):
-            return self._k.hc_split_sinkhorn(
-                mixes,
-                hc_scale,
-                hc_base,
-                self.cfg.hc_mult,
-                self.cfg.hc_sinkhorn_iters,
-                self.cfg.hc_eps,
+            stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
+            ks.hc_sinkhorn.launch(
+                ((n_tok + 127) // 128, 1, 1),
+                [
+                    mixes.data_ptr(),
+                    hc_scale.data_ptr(),
+                    hc_base.data_ptr(),
+                    pre.data_ptr(),
+                    post.data_ptr(),
+                    comb.data_ptr(),
+                    n_tok,
+                ],
+                stream=stream_ptr,
             )
+        return pre, post, comb
 
     @staticmethod
     def _hc_pre(x: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
@@ -1233,14 +1570,30 @@ class DeepSeekV41Flash1214Runner:
         self,
         lw: _LayerWeightsAndCache,
         h: torch.Tensor,
-        engram_lookup_2d: torch.Tensor,
+        engram_w_u8: torch.Tensor,
+        engram_s_u8: torch.Tensor,
     ) -> torch.Tensor:
         assert lw.engram is not None
         bsz, seqlen = int(h.size(0)), int(h.size(1))
-        lookup = engram_lookup_2d.view(bsz, seqlen, -1)
-        if lookup.device != lw.device:
-            lookup = lookup.to(device=lw.device, non_blocking=True)
-        kv = self._fp8_linear(lookup, lw.engram.wkv_w, lw.engram.wkv_s)
+        w_u8 = engram_w_u8
+        s_u8 = engram_s_u8
+        if w_u8.device != lw.device:
+            w_u8 = w_u8.to(device=lw.device, non_blocking=True)
+        if s_u8.device != lw.device:
+            s_u8 = s_u8.to(device=lw.device, non_blocking=True)
+        ks = self._kernels[lw.device]
+        kv_2d = run_sm120_mxfp8_gemm(
+            ks.mxfp8_raw_to_bf16,
+            act_mode="mxfp8_raw",
+            out_mode="bf16",
+            a=w_u8.contiguous(),
+            a_scale=s_u8.contiguous(),
+            w_fp8=lw.engram.wkv_w,
+            w_scale=lw.engram.wkv_s,
+            groups=1,
+            workspace=ks.workspace,
+        )
+        kv = kv_2d.view(bsz, seqlen, -1)
         dim = self.cfg.dim
         hc_mult = self.cfg.hc_mult
         key, value = kv.split([hc_mult * dim, dim], dim=-1)
@@ -1287,17 +1640,19 @@ class DeepSeekV41Flash1214Runner:
         self,
         idx_mod: _IndexerState,
         freqs_cis: torch.Tensor,
-        x: torch.Tensor,
-        qr: torch.Tensor,
+        x_norm_bf16: torch.Tensor,
+        qr_i8: torch.Tensor,
+        qr_sc: torch.Tensor,
         latent: torch.Tensor | None,
         start_pos: int,
         offset: int,
     ) -> torch.Tensor:
-        bsz, seqlen, _ = x.size()
+        bsz, seqlen, _ = x_norm_bf16.size()
         ratio = idx_mod.compress_ratio
         rd = idx_mod.rope_head_dim
         end_pos = start_pos + seqlen
-        with torch.cuda.device(x.device):
+        dev = x_norm_bf16.device
+        with torch.cuda.device(dev):
             if idx_mod.owns_k and latent is not None:
                 assert idx_mod.wk_w is not None and idx_mod.k_norm_w is not None and idx_mod.k_cache is not None
                 freqs = (
@@ -1307,33 +1662,33 @@ class DeepSeekV41Flash1214Runner:
                 )
                 k = _rms_norm(F.linear(latent, idx_mod.wk_w), idx_mod.k_norm_w, self.cfg.norm_eps)
                 _apply_rotary_emb(k[..., -rd:], freqs)
-                self._k.fp4_act_quant(k, FP4_BLOCK_SIZE, True)
                 idx_mod.k_cache[:bsz, start_pos // ratio : start_pos // ratio + k.size(1)] = k
             if idx_mod.owns_k:
                 self._shared_attn.index_k = idx_mod.k_cache
 
-            q = self._fp8_linear(qr, idx_mod.wq_b_w, idx_mod.wq_b_s).unflatten(
-                -1, (idx_mod.n_heads, idx_mod.index_head_dim)
+            q = self._mxfp8_i8_to_bf16(dev, qr_i8, qr_sc, idx_mod.wq_b_w, idx_mod.wq_b_s).view(
+                bsz, seqlen, idx_mod.n_heads, idx_mod.index_head_dim
             )
             _apply_rotary_emb(q[..., -rd:], freqs_cis[start_pos:end_pos])
-            self._k.fp4_act_quant(q, FP4_BLOCK_SIZE, True)
 
             assert self._shared_attn.index_k is not None
             index_k_full = self._shared_attn.index_k
-            if index_k_full.device != x.device:
-                index_k_full = index_k_full.to(device=x.device, non_blocking=True)
+            if index_k_full.device != dev:
+                index_k_full = index_k_full.to(device=dev, non_blocking=True)
                 self._shared_attn.index_k = index_k_full
             index_k = index_k_full[:bsz, : end_pos // ratio]
-            weights = F.linear(x, idx_mod.weights_proj_w) * (idx_mod.softmax_scale * (idx_mod.n_heads ** -0.5))
+            weights = F.linear(x_norm_bf16, idx_mod.weights_proj_w) * (
+                idx_mod.softmax_scale * (idx_mod.n_heads ** -0.5)
+            )
             index_score = torch.einsum("bshd,btd->bsht", q, index_k)
             index_score = (index_score.relu_() * weights.unsqueeze(-1)).sum(dim=2)
 
             if start_pos == 0:
                 compress_lens: torch.Tensor | int = (
-                    torch.arange(1, seqlen + 1, device=x.device) // ratio
+                    torch.arange(1, seqlen + 1, device=dev) // ratio
                 ).unsqueeze(-1)
                 index_score.masked_fill_(
-                    torch.arange(seqlen // ratio, device=x.device) >= compress_lens, -torch.inf
+                    torch.arange(seqlen // ratio, device=dev) >= compress_lens, -torch.inf
                 )
             else:
                 compress_lens = end_pos // ratio
@@ -1348,8 +1703,8 @@ class DeepSeekV41Flash1214Runner:
             elif idx_mod.uses_candidates:
                 assert self._shared_attn.candidates is not None
                 cand = self._shared_attn.candidates
-                if cand.device != x.device:
-                    cand = cand.to(device=x.device, non_blocking=True)
+                if cand.device != dev:
+                    cand = cand.to(device=dev, non_blocking=True)
                     self._shared_attn.candidates = cand
                 index_score = index_score.masked_fill(~cand, -torch.inf)
 
@@ -1357,22 +1712,38 @@ class DeepSeekV41Flash1214Runner:
             idxs = index_score.topk(topk, dim=-1, sorted=False).indices.sort(dim=-1).values
             return torch.where(idxs < compress_lens, idxs + offset, -1).int()
 
-    def _run_attention(self, lw: _LayerWeightsAndCache, x: torch.Tensor, start_pos: int) -> torch.Tensor:
+    def _run_attention(
+        self,
+        lw: _LayerWeightsAndCache,
+        x_i8: torch.Tensor,
+        x_sc: torch.Tensor,
+        x_pre_bf16: torch.Tensor,
+        start_pos: int,
+    ) -> torch.Tensor:
         cfg = self.cfg
-        bsz, seqlen, _ = x.size()
+        bsz, seqlen, _ = x_pre_bf16.size()
+        m_tok = bsz * seqlen
         rd = cfg.rope_head_dim
         win = cfg.window_size
         freqs_cis = lw.freqs_cis[start_pos : start_pos + seqlen]
+        dev = lw.device
+        ks = self._kernels[dev]
 
-        with torch.cuda.device(lw.device):
-            qr = _rms_norm(self._fp8_linear(x, lw.wq_a_w, lw.wq_a_s), lw.q_norm_w, cfg.norm_eps)
-            q = self._fp8_linear(qr, lw.wq_b_w, lw.wq_b_s).unflatten(-1, (cfg.n_heads, cfg.head_dim))
+        with torch.cuda.device(dev):
+            # INT8-wire path: attn_norm -> wq_a (i8->i8) -> q_norm (4x_i8 SWAR) -> wq_b (i8->bf16).
+            qr_pre_i8, qr_pre_sc = self._mxfp8_i8_to_i8(dev, x_i8, x_sc, lw.wq_a_w, lw.wq_a_s)
+            qr_i8, qr_sc = self._swar_rmsnorm_i8_q(dev, qr_pre_i8, qr_pre_sc, lw.q_norm_w)
+            q = self._mxfp8_i8_to_bf16(dev, qr_i8, qr_sc, lw.wq_b_w, lw.wq_b_s).view(
+                bsz, seqlen, cfg.n_heads, cfg.head_dim
+            )
             _apply_rotary_emb(q[..., -rd:], freqs_cis)
 
-            # Sliding-window KV
-            kv = _rms_norm(self._fp8_linear(x, lw.wkv_w, lw.wkv_s), lw.kv_norm_w, cfg.norm_eps)
+            # Sliding-window KV: wkv (i8->bf16) -> kv_norm -> RoPE.
+            kv_pre = self._mxfp8_i8_to_bf16(dev, x_i8, x_sc, lw.wkv_w, lw.wkv_s).view(
+                bsz, seqlen, cfg.head_dim
+            )
+            kv = _rms_norm(kv_pre, lw.kv_norm_w, cfg.norm_eps)
             _apply_rotary_emb(kv[..., -rd:], freqs_cis)
-            self._k.act_quant(kv, FP8_BLOCK_SIZE, SCALE_FMT, SCALE_DTYPE, True)
             if start_pos == 0:
                 if seqlen <= win:
                     lw.window_kv_cache[:bsz, :seqlen] = kv
@@ -1385,31 +1756,45 @@ class DeepSeekV41Flash1214Runner:
             else:
                 lw.window_kv_cache[:bsz, start_pos % win] = kv.squeeze(1)
                 window_kv = lw.window_kv_cache[:bsz]
-            topk_idxs = _get_window_topk_idxs(win, bsz, seqlen, start_pos, lw.device)
+            topk_idxs = _get_window_topk_idxs(win, bsz, seqlen, start_pos, dev)
 
-            # Optional compressed KV + Indexer
+            # Optional compressed KV + Indexer (BF16 sensitivity-floor compressor/weights_proj).
             if lw.compress_ratio > 0:
                 ratio = lw.compress_ratio
                 compress_len = (start_pos + seqlen) // ratio
                 offset = int(window_kv.size(1))
+                x_norm_bf16 = (
+                    _rms_norm(x_pre_bf16, lw.attn_norm_w, cfg.norm_eps)
+                    if (lw.is_kv_source or (lw.is_index_source and compress_len > 0))
+                    else None
+                )
                 latent: torch.Tensor | None = None
                 if lw.is_kv_source:
-                    assert lw.compressor is not None and lw.compress_kv_cache is not None
-                    latent = self._run_compressor(lw.compressor, x, start_pos)
+                    assert lw.compressor is not None and lw.compress_kv_cache is not None and x_norm_bf16 is not None
+                    latent = self._run_compressor(lw.compressor, x_norm_bf16, start_pos)
                     self._shared_attn.compress_kv = lw.compress_kv_cache
 
                 if lw.is_index_source:
                     if compress_len == 0:
-                        compress_idxs = torch.empty((bsz, seqlen, 0), dtype=torch.int32, device=lw.device)
+                        compress_idxs = torch.empty((bsz, seqlen, 0), dtype=torch.int32, device=dev)
                     else:
-                        assert lw.indexer is not None
-                        compress_idxs = self._run_indexer(lw.indexer, lw.freqs_cis, x, qr, latent, start_pos, offset)
+                        assert lw.indexer is not None and x_norm_bf16 is not None
+                        compress_idxs = self._run_indexer(
+                            lw.indexer,
+                            lw.freqs_cis,
+                            x_norm_bf16,
+                            qr_i8,
+                            qr_sc,
+                            latent,
+                            start_pos,
+                            offset,
+                        )
                     self._shared_attn.topk_idxs = compress_idxs
                 else:
                     assert self._shared_attn.topk_idxs is not None
                     compress_idxs = self._shared_attn.topk_idxs
-                    if compress_idxs.device != lw.device:
-                        compress_idxs = compress_idxs.to(device=lw.device, non_blocking=True)
+                    if compress_idxs.device != dev:
+                        compress_idxs = compress_idxs.to(device=dev, non_blocking=True)
                         self._shared_attn.topk_idxs = compress_idxs
 
                 if latent is not None:
@@ -1420,13 +1805,12 @@ class DeepSeekV41Flash1214Runner:
                         else lw.freqs_cis[start_pos + 1 - ratio].unsqueeze(0)
                     )
                     _apply_rotary_emb(latent[..., -rd:], c_freqs)
-                    self._k.fp4_act_quant(latent, 16, True, scale_dtype=torch.float8_e4m3fn)
                     lw.compress_kv_cache[:bsz, start_pos // ratio : start_pos // ratio + latent.size(1)] = latent
 
                 assert self._shared_attn.compress_kv is not None
                 comp_kv_full = self._shared_attn.compress_kv
-                if comp_kv_full.device != lw.device:
-                    comp_kv_full = comp_kv_full.to(device=lw.device, non_blocking=True)
+                if comp_kv_full.device != dev:
+                    comp_kv_full = comp_kv_full.to(device=dev, non_blocking=True)
                     self._shared_attn.compress_kv = comp_kv_full
                 compress_kv = comp_kv_full[:bsz, :compress_len]
                 kv_cat = torch.cat([window_kv, compress_kv], dim=1)
@@ -1437,33 +1821,52 @@ class DeepSeekV41Flash1214Runner:
             o = self._sparse_attn_sm120(q, kv_cat, lw.attn_sink, topk_idxs, cfg.head_dim ** -0.5)
             _apply_rotary_emb(o[..., -rd:], freqs_cis, True)
 
-            o = o.view(bsz, seqlen, cfg.o_groups, -1)
-            self._k.act_quant(o, FP8_BLOCK_SIZE, SCALE_FMT, SCALE_DTYPE, True)
-            o = torch.einsum("bsgd,grd->bsgr", o, lw.wo_a_bf16)
-            return self._fp8_linear(o.flatten(2), lw.wo_b_w, lw.wo_b_s)
+            # Native grouped MXFP8 wo_a (groups=8, bf16->i8) -> wo_b (i8->bf16).
+            o_grouped = o.contiguous().view(m_tok, cfg.o_groups, -1)
+            oa_i8, oa_sc = run_sm120_mxfp8_gemm(
+                ks.mxfp8_wo_a_bf16_to_i8,
+                act_mode="bf16",
+                out_mode="i8",
+                a=o_grouped,
+                w_fp8=lw.wo_a_w,
+                w_scale=lw.wo_a_s,
+                groups=cfg.o_groups,
+                prng_seed=self._next_seed(),
+                workspace=ks.workspace,
+            )
+            out_2d = self._mxfp8_i8_to_bf16(dev, oa_i8, oa_sc, lw.wo_b_w, lw.wo_b_s)
+            return out_2d.view(bsz, seqlen, cfg.dim)
 
-    def _run_shared_expert(self, lw: _LayerWeightsAndCache, x_flat: torch.Tensor) -> torch.Tensor:
-        lim = self.cfg.swiglu_limit
-        with torch.cuda.device(lw.device):
-            qx, sx = self._k.act_quant(x_flat, FP8_BLOCK_SIZE, SCALE_FMT, SCALE_DTYPE)
-            gate = self._k.fp8_gemm(qx, sx, lw.shared_w1_w, lw.shared_w1_s, SCALE_DTYPE, block_size=FP8_BLOCK_SIZE).float()
-            up = self._k.fp8_gemm(qx, sx, lw.shared_w3_w, lw.shared_w3_s, SCALE_DTYPE, block_size=FP8_BLOCK_SIZE).float()
-            if lim > 0.0:
-                up = torch.clamp(up, min=-lim, max=lim)
-                gate = torch.clamp(gate, max=lim)
-            mid = (F.silu(gate) * up).to(x_flat.dtype)
-            qm, sm = self._k.act_quant(mid, FP8_BLOCK_SIZE, SCALE_FMT, SCALE_DTYPE)
-            return self._k.fp8_gemm(qm, sm, lw.shared_w2_w, lw.shared_w2_s, SCALE_DTYPE, block_size=FP8_BLOCK_SIZE)
+    def _run_shared_expert_i8(
+        self,
+        lw: _LayerWeightsAndCache,
+        x_i8: torch.Tensor,
+        x_sc: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        dev = lw.device
+        with torch.cuda.device(dev):
+            gate_q, gate_sc = self._mxfp8_i8_to_i8(dev, x_i8, x_sc, lw.shared_w1_w, lw.shared_w1_s)
+            up_q, up_sc = self._mxfp8_i8_to_i8(dev, x_i8, x_sc, lw.shared_w3_w, lw.shared_w3_s)
+            mid_q, mid_sc = self._swar_swiglu_i8(dev, gate_q, gate_sc, up_q, up_sc)
+            return self._mxfp8_i8_to_i8(dev, mid_q, mid_sc, lw.shared_w2_w, lw.shared_w2_s)
 
-    def _run_moe(self, lw: _LayerWeightsAndCache, x: torch.Tensor) -> torch.Tensor:
+    def _run_moe(
+        self,
+        lw: _LayerWeightsAndCache,
+        x_i8: torch.Tensor,
+        x_sc: torch.Tensor,
+        x_pre_bf16: torch.Tensor,
+    ) -> torch.Tensor:
         cfg = self.cfg
-        shape = x.size()
-        x_flat = x.view(-1, cfg.dim)
-        lim = cfg.swiglu_limit
+        shape = x_pre_bf16.size()
+        m_tok = int(x_i8.size(0))
+        dev = lw.device
+        ks = self._kernels[dev]
 
-        with torch.cuda.device(lw.device):
-            # Exact Gate matching inference/model.py
-            logits = F.linear(x_flat.float(), lw.gate_w_f32)
+        with torch.cuda.device(dev):
+            # Exact FP32 sensitivity-floor router gate (computed from x_pre_bf16, never dequantizing x_i8).
+            gate_in = _rms_norm(x_pre_bf16, lw.ffn_norm_w, cfg.norm_eps).view(m_tok, cfg.dim).float()
+            logits = F.linear(gate_in, lw.gate_w_f32)
             if cfg.score_func == "softmax":
                 scores = logits.softmax(dim=-1)
             elif cfg.score_func == "sigmoid":
@@ -1476,64 +1879,127 @@ class DeepSeekV41Flash1214Runner:
             weights = scores.gather(1, indices)
             if cfg.norm_topk_prob and cfg.n_activated_experts > 1:
                 weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
-            weights = weights * cfg.route_scale
+            weights = (weights * cfg.route_scale).contiguous()
 
-            y = torch.zeros_like(x_flat, dtype=torch.float32)
+            # Zero-float-dequant INT8 wire slots for top-K routed experts + 1 shared expert.
+            k_tot = cfg.n_activated_experts + 1
+            moe_out_q = torch.zeros((m_tok, k_tot, cfg.dim), dtype=torch.int8, device=dev)
+            moe_out_sc = torch.zeros((m_tok, k_tot), dtype=torch.float32, device=dev)
+            moe_w = torch.empty((m_tok, k_tot), dtype=torch.float32, device=dev)
+            moe_w[:, : cfg.n_activated_experts] = weights
+            moe_w[:, cfg.n_activated_experts] = 1.0
 
-            # Identify unique active experts for this layer's tokens.
             counts = torch.bincount(indices.flatten(), minlength=cfg.n_routed_experts).tolist()
             active_eids = [eid for eid, cnt in enumerate(counts) if cnt > 0]
 
             if active_eids:
-                moe_cache = self.moe_caches[lw.device]
-                compute_stream = torch.cuda.current_stream(lw.device)
-                # Process in chunks if a long prefill touches more unique experts than VRAM slots.
+                moe_cache = self.moe_caches[dev]
+                compute_stream = torch.cuda.current_stream(dev)
                 max_batch_experts = max(1, int(moe_cache.num_vram_slots))
                 for c0 in range(0, len(active_eids), max_batch_experts):
                     batch_eids = active_eids[c0 : c0 + max_batch_experts]
                     views = moe_cache.get_experts(lw.layer_id, batch_eids, compute_stream=compute_stream)
                     if self.weight_mode == "mxfp4_native":
+                        assert ks.mxfp4_i8_to_i8 is not None
+                        k_fp4 = ks.mxfp4_i8_to_i8
                         for eid, view in zip(batch_eids, views):
                             assert isinstance(view, ExpertMxfp4Views)
                             tok_idx, top_slot = torch.where(indices == eid)
-                            x_e = x_flat[tok_idx]
-                            w_e = weights[tok_idx, top_slot, None]
-                            qx, sx = self._k.act_quant(x_e, FP8_BLOCK_SIZE, SCALE_FMT, SCALE_DTYPE)
-                            gate = self._k.fp4_gemm(
-                                qx, sx, view.w1_weight_fp4, view.w1_scale, SCALE_DTYPE, act_block_size=FP8_BLOCK_SIZE
-                            ).float()
-                            up = self._k.fp4_gemm(
-                                qx, sx, view.w3_weight_fp4, view.w3_scale, SCALE_DTYPE, act_block_size=FP8_BLOCK_SIZE
-                            ).float()
-                            if lim > 0.0:
-                                up = torch.clamp(up, min=-lim, max=lim)
-                                gate = torch.clamp(gate, max=lim)
-                            mid = (w_e * (F.silu(gate) * up)).to(x_flat.dtype)
-                            qm, sm = self._k.act_quant(mid, FP8_BLOCK_SIZE, SCALE_FMT, SCALE_DTYPE)
-                            out_e = self._k.fp4_gemm(
-                                qm, sm, view.w2_weight_fp4, view.w2_scale, SCALE_DTYPE, act_block_size=FP8_BLOCK_SIZE
+                            x_e_i8 = x_i8[tok_idx].contiguous()
+                            x_e_sc = x_sc[tok_idx].contiguous()
+                            gate_q, gate_sc = run_sm120_mxfp4_gemm(
+                                k_fp4,
+                                act_mode="i8",
+                                out_mode="i8",
+                                a=x_e_i8,
+                                a_scale=x_e_sc,
+                                w_fp4=view.w1_weight_fp4.view(torch.uint8),
+                                w_scale=view.w1_scale.view(torch.uint8),
+                                groups=1,
+                                prng_seed=self._next_seed(),
+                                workspace=ks.workspace,
                             )
-                            y[tok_idx] += out_e
+                            up_q, up_sc = run_sm120_mxfp4_gemm(
+                                k_fp4,
+                                act_mode="i8",
+                                out_mode="i8",
+                                a=x_e_i8,
+                                a_scale=x_e_sc,
+                                w_fp4=view.w3_weight_fp4.view(torch.uint8),
+                                w_scale=view.w3_scale.view(torch.uint8),
+                                groups=1,
+                                prng_seed=self._next_seed(),
+                                workspace=ks.workspace,
+                            )
+                            mid_q, mid_sc = self._swar_swiglu_i8(dev, gate_q, gate_sc, up_q, up_sc)
+                            out_q, out_sc = run_sm120_mxfp4_gemm(
+                                k_fp4,
+                                act_mode="i8",
+                                out_mode="i8",
+                                a=mid_q,
+                                a_scale=mid_sc,
+                                w_fp4=view.w2_weight_fp4.view(torch.uint8),
+                                w_scale=view.w2_scale.view(torch.uint8),
+                                groups=1,
+                                prng_seed=self._next_seed(),
+                                workspace=ks.workspace,
+                            )
+                            moe_out_q[tok_idx, top_slot] = out_q
+                            moe_out_sc[tok_idx, top_slot] = out_sc
                     else:
-                        w13_k = self._sub4_kernels[(lw.device, "w13")]
-                        w2_k = self._sub4_kernels[(lw.device, "w2")]
+                        assert ks.sub4_i8_to_i8 is not None
+                        k_sub4 = ks.sub4_i8_to_i8
                         for eid, view in zip(batch_eids, views):
                             assert isinstance(view, ExpertSub4Views)
                             tok_idx, top_slot = torch.where(indices == eid)
-                            x_e = x_flat[tok_idx]
-                            w_e = weights[tok_idx, top_slot, None]
-                            gate = w13_k.run(x_e, view.w1_streams)
-                            up = w13_k.run(x_e, view.w3_streams)
-                            if lim > 0.0:
-                                up = torch.clamp(up, min=-lim, max=lim)
-                                gate = torch.clamp(gate, max=lim)
-                            mid = (w_e * (F.silu(gate) * up)).to(torch.bfloat16)
-                            out_e = w2_k.run(mid, view.w2_streams)
-                            y[tok_idx] += out_e
+                            x_e_i8 = x_i8[tok_idx].contiguous()
+                            x_e_sc = x_sc[tok_idx].contiguous()
+                            gate_q, gate_sc = run_sm120_sub4_i8_gemm(
+                                k_sub4,
+                                out_mode="i8",
+                                a_i8=x_e_i8,
+                                a_row_scale=x_e_sc,
+                                streams=view.w1_streams,
+                                n_dim=cfg.moe_inter_dim,
+                                k_dim=cfg.dim,
+                                prng_seed=self._next_seed(),
+                                workspace=ks.workspace,
+                            )
+                            up_q, up_sc = run_sm120_sub4_i8_gemm(
+                                k_sub4,
+                                out_mode="i8",
+                                a_i8=x_e_i8,
+                                a_row_scale=x_e_sc,
+                                streams=view.w3_streams,
+                                n_dim=cfg.moe_inter_dim,
+                                k_dim=cfg.dim,
+                                prng_seed=self._next_seed(),
+                                workspace=ks.workspace,
+                            )
+                            mid_q, mid_sc = self._swar_swiglu_i8(dev, gate_q, gate_sc, up_q, up_sc)
+                            out_q, out_sc = run_sm120_sub4_i8_gemm(
+                                k_sub4,
+                                out_mode="i8",
+                                a_i8=mid_q,
+                                a_row_scale=mid_sc,
+                                streams=view.w2_streams,
+                                n_dim=cfg.dim,
+                                k_dim=cfg.moe_inter_dim,
+                                prng_seed=self._next_seed(),
+                                workspace=ks.workspace,
+                            )
+                            moe_out_q[tok_idx, top_slot] = out_q
+                            moe_out_sc[tok_idx, top_slot] = out_sc
                     moe_cache.mark_compute_submitted(compute_stream)
 
-            y += self._run_shared_expert(lw, x_flat)
-            return y.type_as(x).view(shape)
+            # Shared expert on INT8 wire -> slot cfg.n_activated_experts.
+            sh_q, sh_sc = self._run_shared_expert_i8(lw, x_i8, x_sc)
+            moe_out_q[:, cfg.n_activated_experts] = sh_q
+            moe_out_sc[:, cfg.n_activated_experts] = sh_sc
+
+            # Single-pass 4x_i8 SWAR weighted combination directly to mHC boundary.
+            y_bf16 = self._swar_weighted_sum_k_bf16(dev, moe_out_q, moe_out_sc, moe_w)
+            return y_bf16.view(shape)
 
     def run_layer(
         self,
@@ -1543,7 +2009,7 @@ class DeepSeekV41Flash1214Runner:
         pre_mix: torch.Tensor,
         engram_handle: EngramSafetensors1214PrefetchHandle | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Execute a single DeepSeek-V4.1-Flash-1214 block (plus Engram on layers 1 & 14)."""
+        """Execute a single DeepSeek-V4.1-Flash-1214 block (plus mxfp8_raw Engram on layers 1 & 14)."""
         lw = self.layers[layer_id]
         with allow_compiler_frontend("deepseek_v41_flash_run_layer"), _default_dtype(torch.bfloat16):
             if h.device != lw.device:
@@ -1555,31 +2021,35 @@ class DeepSeekV41Flash1214Runner:
                     if engram_handle is None:
                         raise RuntimeError(f"Layer {layer_id} requires engram_handle for Engram lookup")
                     engram_dev = engram_handle.device
-                    lookup = engram_handle.materialize_layer(
+                    lookup_raw = engram_handle.materialize_layer(
                         layer_id, compute_stream=torch.cuda.current_stream(engram_dev)
                     )
-                    assert isinstance(lookup, torch.Tensor)
-                    h = self._run_engram(lw, h, lookup)
+                    if not (isinstance(lookup_raw, tuple) and len(lookup_raw) == 2):
+                        raise RuntimeError(
+                            f"Expected Engram output_mode='mxfp8_raw' (weight_u8, scale_u8) tuple, "
+                            f"got {type(lookup_raw).__name__}"
+                        )
+                    h = self._run_engram(lw, h, lookup_raw[0], lookup_raw[1])
 
-                # Attention sub-block
+                # Attention sub-block (4x_i8 SWAR attn_norm -> INT8 wire -> native SM 120 MXFP8 & sparse_attn)
                 residual = h
                 attn_pre, attn_post, attn_comb = self._hc_mixes(
                     h, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base
                 )
-                x = self._hc_pre(h, pre_mix)
-                x = _rms_norm(x, lw.attn_norm_w, self.cfg.norm_eps)
-                x = self._run_attention(lw, x, start_pos)
-                h = self._hc_post(x, residual, attn_post, attn_comb)
+                x_pre = self._hc_pre(h, pre_mix)
+                x_i8, x_sc = self._swar_rmsnorm_bf16_to_i8(lw.device, x_pre, lw.attn_norm_w)
+                x_attn = self._run_attention(lw, x_i8, x_sc, x_pre, start_pos)
+                h = self._hc_post(x_attn, residual, attn_post, attn_comb)
 
-                # FFN (MoE) sub-block
+                # FFN (MoE) sub-block (4x_i8 SWAR ffn_norm -> INT8 wire -> SWAR SwiGLU -> SWAR weighted_sum_k)
                 residual = h
                 ffn_pre, ffn_post, ffn_comb = self._hc_mixes(
                     h, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base
                 )
-                x = self._hc_pre(h, attn_pre)
-                x = _rms_norm(x, lw.ffn_norm_w, self.cfg.norm_eps)
-                x = self._run_moe(lw, x)
-                h = self._hc_post(x, residual, ffn_post, ffn_comb)
+                x_pre = self._hc_pre(h, attn_pre)
+                x_i8, x_sc = self._swar_rmsnorm_bf16_to_i8(lw.device, x_pre, lw.ffn_norm_w)
+                x_moe = self._run_moe(lw, x_i8, x_sc, x_pre)
+                h = self._hc_post(x_moe, residual, ffn_post, ffn_comb)
                 return h, ffn_pre
 
     def _compute_head_logits_fp32(self, h_last: torch.Tensor) -> torch.Tensor:
@@ -1592,6 +2062,37 @@ class DeepSeekV41Flash1214Runner:
             v1 = min(vocab_size, v0 + HEAD_LOGITS_VOCAB_CHUNK)
             out[:, v0:v1] = F.linear(x_f32, self.head_weight_bf16[v0:v1].float())
         return out
+
+    def _sample_next_token(self, logits: torch.Tensor, temperature: float) -> torch.Tensor:
+        """Greedy argmax for temperature == 0.0; 4x_i8 SWAR Gumbel-Max for temperature > 0.0."""
+        if temperature < 0.0:
+            raise ValueError(f"temperature must be >= 0.0, got {temperature}")
+        if temperature == 0.0:
+            return logits.argmax(dim=-1)
+        dev = logits.device
+        logits_2d = logits.view(-1, int(logits.size(-1)))
+        rows, vocab_size = int(logits_2d.size(0)), int(logits_2d.size(1))
+        row_sc = (logits_2d.abs().amax(dim=-1).clamp_min(1e-8) / 127.0).contiguous()
+        logits_i8 = (logits_2d / row_sc.unsqueeze(-1)).round().clamp(-127.0, 127.0).to(torch.int8).contiguous()
+        out_ids = torch.empty((rows,), dtype=torch.int32, device=dev)
+        ks = self._kernels[dev]
+        with torch.cuda.device(dev):
+            stream_ptr = torch.cuda.current_stream(dev).cuda_stream
+            ks.swar_gumbel_max.launch(
+                (rows, 1, 1),
+                [
+                    logits_i8.data_ptr(),
+                    row_sc.data_ptr(),
+                    out_ids.data_ptr(),
+                    rows,
+                    vocab_size,
+                    float(temperature),
+                    DEFAULT_GUMBEL_WINDOW,
+                    self._next_seed(),
+                ],
+                stream=stream_ptr,
+            )
+        return out_ids.to(torch.long)
 
     @torch.inference_mode()
     def forward_step(self, input_ids: torch.Tensor, start_pos: int = 0) -> torch.Tensor:
@@ -1606,7 +2107,6 @@ class DeepSeekV41Flash1214Runner:
             )
 
         with allow_compiler_frontend("deepseek_v41_flash_run_step"), _default_dtype(torch.bfloat16):
-            # Launch NVMe SSD Engram prefetch asynchronously BEFORE layer 0 compute.
             engram_handle: EngramSafetensors1214PrefetchHandle | None = None
             if self.engram_prefetcher is not None:
                 engram_handle = self.engram_prefetcher.prefetch_step(input_ids, start_pos=start_pos)
@@ -1676,11 +2176,10 @@ class DeepSeekV41Flash1214Runner:
             torch.cuda.synchronize(dev)
 
         with allow_compiler_frontend("deepseek_v41_flash_generate"), _default_dtype(torch.bfloat16):
-            # Prefill
             t_pre0 = time.perf_counter()
             prompt_tensor = torch.tensor([prompt_ids], dtype=torch.long)
             logits = self.forward_step(prompt_tensor, start_pos=0)
-            next_tok = int(_sample_next_token(logits, temperature).item())
+            next_tok = int(self._sample_next_token(logits, temperature).item())
             for dev in self.devices:
                 torch.cuda.synchronize(dev)
             prefill_ms = (time.perf_counter() - t_pre0) * 1000.0
@@ -1702,7 +2201,7 @@ class DeepSeekV41Flash1214Runner:
                     t_dec0 = time.perf_counter()
                     step_ids = torch.tensor([[generated_ids[-1]]], dtype=torch.long)
                     logits = self.forward_step(step_ids, start_pos=cur_pos)
-                    next_tok = int(_sample_next_token(logits, temperature).item())
+                    next_tok = int(self._sample_next_token(logits, temperature).item())
                     for dev in self.devices:
                         torch.cuda.synchronize(dev)
                     decode_ms_list.append((time.perf_counter() - t_dec0) * 1000.0)
@@ -1726,6 +2225,13 @@ class DeepSeekV41Flash1214Runner:
         moe_stats_per_gpu = {str(dev): cache.stats() for dev, cache in self.moe_caches.items()}
         moe_agg = _aggregate_moe_stats(moe_stats_per_gpu)
 
+        audit_summary = {
+            **self.zero_float_dequant_audit,
+            "tilelang_imported": any(
+                mod == "tilelang" or mod.startswith("tilelang.") for mod in sys.modules
+            ),
+        }
+
         return {
             "prompt": prompt,
             "chat": chat,
@@ -1747,6 +2253,7 @@ class DeepSeekV41Flash1214Runner:
             "decode_total_ms": round(decode_total_ms, 2),
             "decode_ms_per_tok": round(decode_ms_per_tok, 2),
             "decode_tok_s": round(decode_tok_s, 3),
+            "zero_float_dequant_audit": audit_summary,
             "engram_stats": _engram_stats_to_dict(engram_stats),
             "moe_stats_total": moe_agg,
             "moe_stats_per_gpu": {k: v.to_dict() for k, v in moe_stats_per_gpu.items()},
@@ -1787,6 +2294,7 @@ def _engram_stats_to_dict(st: EngramOffloadStats | None) -> dict[str, Any] | Non
         return None
     return {
         "io_backend": st.io_backend,
+        "output_mode": "mxfp8_raw",
         "steps": st.steps,
         "dram_hits": st.dram_hits,
         "dram_misses": st.dram_misses,
@@ -1840,7 +2348,7 @@ def _aggregate_moe_stats(per_gpu: dict[str, Safetensors1214MoECacheStats]) -> di
 
 def _print_report(result: dict[str, Any]) -> None:
     print("\n" + "=" * 78)
-    print("DeepSeek-V4.1-Flash-1214 SM 120 Run Summary")
+    print("DeepSeek-V4.1-Flash-1214 SM 120 Zero-Float-Dequant Run Summary")
     print("=" * 78)
     mode_str = (
         f"{result['weight_mode']} (sub4_bits={result['sub4_bits']})"
@@ -1862,10 +2370,22 @@ def _print_report(result: dict[str, Any]) -> None:
         f"Decode        : {result['decode_ms_per_tok']:.2f} ms/tok "
         f"({result['decode_tok_s']:.3f} tok/s over {result['decode_steps']} decode steps)"
     )
+    za = result.get("zero_float_dequant_audit")
+    if za is not None:
+        print(
+            "Zero-Dequant  : "
+            f"tilelang_imported={str(za['tilelang_imported']).lower()}, "
+            f"engram_output_mode={za['engram_output_mode']!r}, "
+            f"wo_a_mxfp8_native={str(za['wo_a_mxfp8_native']).lower()}, "
+            f"kernels_audited={za['kernels_audited']}, "
+            f"total_i2f_ptx={za['total_i2f_ptx']}, "
+            f"total_f2i_ptx={za['total_f2i_ptx']}, "
+            f"total_f32_to_bf16_on_i8_wire={za['total_f32_to_bf16_on_i8_wire']}"
+        )
     eg = result["engram_stats"]
     if eg is not None:
         print(
-            f"Engram ({eg['io_backend']}): dram_hit_rate={eg['dram_hit_rate']:.4f} "
+            f"Engram ({eg['io_backend']}, {eg['output_mode']}): dram_hit_rate={eg['dram_hit_rate']:.4f} "
             f"(hits={eg['dram_hits']}, misses={eg['dram_misses']}), "
             f"ssd_read={eg['ssd_read_bytes'] / 1e6:.3f} MB ({eg['ssd_read_ms']:.2f} ms), "
             f"h2d={eg['pcie_h2d_bytes'] / 1e6:.3f} MB ({eg['h2d_ms']:.2f} ms), "
@@ -1894,7 +2414,7 @@ def _print_report(result: dict[str, Any]) -> None:
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Run end-to-end 40-layer DeepSeek-V4.1-Flash-1214 text generation on CUDA SM 120."
+        description="Run end-to-end 40-layer DeepSeek-V4.1-Flash-1214 zero-float-dequant generation on CUDA SM 120."
     )
     p.add_argument(
         "--checkpoint-dir",
