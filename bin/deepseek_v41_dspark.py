@@ -31,6 +31,7 @@ This module lives outside ``compiler/mesh_compiler/`` per SPEC-05.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 import json
 import math
 from pathlib import Path
@@ -82,6 +83,7 @@ from mesh_compiler.sm120_jit_codegen import (
 from mesh_compiler.sm120_moe_offload import (
     AotFlatExpertArchive,
     GpuMoESlabInfo,
+    SEPARATE_STREAMS_LAYOUT_ID,
     _ALIGN_BYTES,
     _EXPERT_1214_PROJS,
     _FP4_E2M1_LUT_VALS,
@@ -801,6 +803,7 @@ def _build_slab_info_from_arena(
             w3_scale_offset=lay.tensor_offsets[3],
             w2_weight_offset=lay.tensor_offsets[4],
             w2_scale_offset=lay.tensor_offsets[5],
+            layout_id="mxfp4_native",
         )
     assert sub4_layout is not None
     slay = sub4_layout
@@ -836,7 +839,12 @@ def _build_slab_info_from_arena(
         codec_expr=slay.codec_expr,
         sub4_codec_name=slay.sub4_codec_name,
         uses_fwht64=slay.uses_fwht64,
+        layout_id=slay.layout_id,
     )
+
+
+def _grouped_moe_emitter_accepts_copacked(fn: Any) -> bool:
+    return "copacked" in inspect.signature(fn).parameters
 
 
 def _lookup_external_kernel(bundle: Any, *names: str) -> Sm120CompiledKernel | None:
@@ -897,6 +905,8 @@ class DSparkSpeculativeEngine:
         mtp_sub4_codec: str,
         mtp_sub4_sparse_k: int,
         mtp_fwht64: bool,
+        mtp_sub4_copacked: bool = False,
+        mtp_sub4_layout: str | None = None,
         zero_bf16_wire: bool,
         mtp_aot_hits: int,
         mtp_sub4_quant_s: float,
@@ -938,6 +948,8 @@ class DSparkSpeculativeEngine:
         self.mtp_sub4_codec: str = str(mtp_sub4_codec)
         self.mtp_sub4_sparse_k: int = int(mtp_sub4_sparse_k)
         self.mtp_fwht64: bool = bool(mtp_fwht64)
+        self.mtp_sub4_copacked: bool = bool(mtp_sub4_copacked)
+        self.mtp_sub4_layout: str | None = mtp_sub4_layout
         self.zero_bf16_wire: bool = bool(zero_bf16_wire and kv_cache_mode == "nvfp4")
         self.mtp_aot_hits: int = int(mtp_aot_hits)
         self.mtp_sub4_quant_s: float = float(mtp_sub4_quant_s)
@@ -1030,6 +1042,7 @@ class DSparkSpeculativeEngine:
         mtp_weight_mode: MtpWeightMode,
         mtp_sub4_codec_expr: Any,
         mtp_fwht64: bool,
+        mtp_sub4_copacked: bool = False,
         zero_bf16_wire: bool,
         mxfp8_runner: Any = None,
         mxfp4_runner: Any = None,
@@ -1079,26 +1092,32 @@ class DSparkSpeculativeEngine:
             )
             if mtp_weight_mode == "sm120_sub4":
                 assert mtp_sub4_codec_expr is not None
+                gw13_kw: dict[str, Any] = {
+                    "weight_kind": "sub4",
+                    "weight_codec": mtp_sub4_codec_expr,
+                    "swiglu_limit": cfg.swiglu_limit,
+                    "fwht64_act": mtp_fwht64,
+                }
+                if _grouped_moe_emitter_accepts_copacked(emit_sm120_moe_grouped_w13_swiglu_cuda):
+                    gw13_kw["copacked"] = bool(mtp_sub4_copacked)
+                gw2_kw: dict[str, Any] = {
+                    "weight_kind": "sub4",
+                    "weight_codec": mtp_sub4_codec_expr,
+                    "out_mode": "i8",
+                    "fwht64_act": mtp_fwht64,
+                }
+                if _grouped_moe_emitter_accepts_copacked(emit_sm120_moe_grouped_w2_reduce_cuda):
+                    gw2_kw["copacked"] = bool(mtp_sub4_copacked)
                 moe_grouped_w13 = _get_or_compile(
                     "dspark_moe_grouped_w13_sub4",
                     None,
-                    lambda: emit_sm120_moe_grouped_w13_swiglu_cuda(
-                        weight_kind="sub4",
-                        weight_codec=mtp_sub4_codec_expr,
-                        swiglu_limit=cfg.swiglu_limit,
-                        fwht64_act=mtp_fwht64,
-                    ),
+                    lambda: emit_sm120_moe_grouped_w13_swiglu_cuda(**gw13_kw),
                     is_i8_wire=True,
                 )
                 moe_grouped_w2 = _get_or_compile(
                     "dspark_moe_grouped_w2_sub4",
                     None,
-                    lambda: emit_sm120_moe_grouped_w2_reduce_cuda(
-                        weight_kind="sub4",
-                        weight_codec=mtp_sub4_codec_expr,
-                        out_mode="i8",
-                        fwht64_act=mtp_fwht64,
-                    ),
+                    lambda: emit_sm120_moe_grouped_w2_reduce_cuda(**gw2_kw),
                     is_i8_wire=True,
                 )
             else:
@@ -1472,10 +1491,18 @@ class DSparkSpeculativeEngine:
         if aot_archive is not None and aot_archive.has_mtp_layer(stage_id):
             lf = aot_archive._mtp_layers[stage_id]
             if lf.weight_mode == mtp_weight_mode:
+                if mtp_weight_mode == "sm120_sub4":
+                    assert sub4_layout is not None
+                    actual_lay = lf.layout_id or SEPARATE_STREAMS_LAYOUT_ID
+                    if actual_lay != sub4_layout.layout_id:
+                        raise ValueError(
+                            f"Flat AOT MTP stage {stage_id} layout mismatch in {aot_archive.root_dir}: "
+                            f"manifest has layout={actual_lay!r}, requested {sub4_layout.layout_id!r}"
+                        )
                 if lf.num_experts != n_exp or lf.slot_bytes != slot_bytes or lf.codec_digest != exp_digest:
                     raise ValueError(
                         f"Flat AOT MTP stage {stage_id} layout/codec mismatch in {aot_archive.root_dir}: "
-                        f"manifest=(codec={lf.codec_name!r}, fwht64={lf.uses_fwht64}, sparse_k={lf.sparse_k}, "
+                        f"manifest=(layout={lf.layout_id!r}, codec={lf.codec_name!r}, fwht64={lf.uses_fwht64}, sparse_k={lf.sparse_k}, "
                         f"slot_bytes={lf.slot_bytes}, digest={lf.codec_digest.hex()}), "
                         f"requested=(mode={mtp_weight_mode!r}, slot_bytes={slot_bytes}, digest={exp_digest.hex()})"
                     )
@@ -1569,6 +1596,7 @@ class DSparkSpeculativeEngine:
                                 slay.codec_expr,
                                 align_bytes=_ALIGN_BYTES,
                                 fwht64_mat=fwht64_mat_gpu,
+                                copacked=slay.copacked,
                             )
                             del w_f32
                             exp_nb = slay.proj_nbytes[proj_nm]
@@ -1634,6 +1662,7 @@ class DSparkSpeculativeEngine:
         mtp_sub4_codec: str = "trit5_sparse_outlier",
         mtp_sub4_sparse_k: int = 2,
         mtp_fwht64: bool = True,
+        mtp_copacked: bool | None = None,
         aot_cache_dir: str | Path | None = None,
         zero_bf16_wire: bool = True,
         max_seq_len: int = 2048,
@@ -1729,6 +1758,7 @@ class DSparkSpeculativeEngine:
                         uses_fwht64=bool(mtp_fwht64),
                         device=dev,
                         fwht64_mat=fwht64_mat_gpu,
+                        copacked=mtp_copacked,
                     )
 
             kernels = cls._build_kernel_suite(
@@ -1738,6 +1768,7 @@ class DSparkSpeculativeEngine:
                 mtp_weight_mode=mtp_weight_mode,
                 mtp_sub4_codec_expr=sub4_codec_expr,
                 mtp_fwht64=bool(mtp_fwht64),
+                mtp_sub4_copacked=bool(sub4_layout.copacked if sub4_layout is not None else False),
                 zero_bf16_wire=eff_zero_bf16,
                 mxfp8_runner=mxfp8_runner,
                 mxfp4_runner=mxfp4_runner,
@@ -1993,6 +2024,8 @@ class DSparkSpeculativeEngine:
             mtp_sub4_codec=norm_codec_name,
             mtp_sub4_sparse_k=mtp_sub4_sparse_k,
             mtp_fwht64=mtp_fwht64,
+            mtp_sub4_copacked=bool(sub4_layout.copacked if sub4_layout is not None else False),
+            mtp_sub4_layout=(sub4_layout.layout_id if sub4_layout is not None else None),
             zero_bf16_wire=eff_zero_bf16,
             mtp_aot_hits=mtp_aot_hits,
             mtp_sub4_quant_s=mtp_sub4_quant_s,
@@ -2038,6 +2071,8 @@ class DSparkSpeculativeEngine:
             "mtp_weight_mode": self.mtp_weight_mode,
             "mtp_sub4_codec": self.mtp_sub4_codec if self.mtp_weight_mode == "sm120_sub4" else None,
             "mtp_fwht64": self.mtp_fwht64 if self.mtp_weight_mode == "sm120_sub4" else False,
+            "mtp_sub4_copacked": self.mtp_sub4_copacked if self.mtp_weight_mode == "sm120_sub4" else False,
+            "mtp_sub4_layout": self.mtp_sub4_layout if self.mtp_weight_mode == "sm120_sub4" else None,
             "zero_bf16_wire": self.zero_bf16_wire,
             "ram_offload_mtp_experts": self.ram_offload_mtp_experts,
             "mtp_aot_hits": self.mtp_aot_hits,
