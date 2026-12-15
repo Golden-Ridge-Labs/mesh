@@ -2055,7 +2055,7 @@ class DeepSeekV41FlashEp4Coordinator:
                     )
 
                 # 4. Load non-expert weights & quantize embed -> blk64 INT8, hc_fn/gate/compressor/indexer/head -> per-channel INT8!
-                embed_bf16_tmp, head_bf16_tmp = self._load_non_expert_weights(keep_bf16_for_dspark=self.use_dspark)
+                embed_bf16_tmp, head_bf16_tmp = self._load_non_expert_weights(keep_bf16_for_dspark=False)
 
                 # 5. Open Engram NVMe SSD prefetcher in ZERO-FLOAT-DECODE output_mode="mxfp8_raw"!
                 engram_dev = self.layer_to_device[self.cfg.engram_layer_ids[0]]
@@ -2140,7 +2140,7 @@ class DeepSeekV41FlashEp4Coordinator:
         if "mtp_sub4_sparse_k" in fc_params:
             kwargs["mtp_sub4_sparse_k"] = self.sub4_sparse_k
         if "mtp_fwht64" in fc_params:
-            kwargs["mtp_fwht64"] = True
+            kwargs["mtp_fwht64"] = self.use_fwht64
         if "aot_cache_dir" in fc_params:
             kwargs["aot_cache_dir"] = self.aot_cache_dir
         if "zero_bf16_wire" in fc_params:
@@ -4166,7 +4166,9 @@ class DeepSeekV41FlashEp4Coordinator:
                 + int(ws1_stats.get("total_f32_to_bf16_on_i8_wire", 0))
                 + int(dspark_audit.get("total_f32_to_bf16_on_i8_wire", 0))
             ),
-            "pytorch_hot_path_bf16_ops": self._hot_path_bf16_ops,
+            "pytorch_hot_path_bf16_ops": (
+                self._hot_path_bf16_ops + int(dspark_audit.get("pytorch_hot_path_bf16_ops", 0))
+            ),
         }
 
         ws2_ranks = {
