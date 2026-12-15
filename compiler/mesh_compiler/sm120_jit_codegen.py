@@ -9234,11 +9234,63 @@ def run_sm120_q_rope_i8(
 
 _SM120_MQA_SPLITKV_LOCK = threading.Lock()
 _SM120_MQA_SPLITKV_SCRATCH: dict[int, tuple[Any, Any]] = {}
-_SM120_MQA_TC_KER_CACHE: dict[tuple[int, int, int, bool, int], Sm120CompiledKernel] = {}
-_SM120_MQA_COMB_KER_CACHE: dict[tuple[int, int, int, str, bool, int], Sm120CompiledKernel] = {}
+_SM120_MQA_TC_KERNEL_MEMO: dict[tuple[int, int, int, bool, int], Sm120CompiledKernel] = {}
+_SM120_MQA_COMBINE_KERNEL_MEMO: dict[tuple[int, int, int, str, bool, int], Sm120CompiledKernel] = {}
+_SM120_MQA_SPLITKV_PLAN_MEMO: dict[tuple[int, int, int, int, int, int, int, int], int] = {}
+
+
+def _get_sm120_mqa_tc_kernel(dev_idx: int, head_dim: int, q_sc_per_head: bool, tile_bn: int = 32) -> Sm120CompiledKernel:
+    cache = get_default_sm120_jit_cache()
+    key = (id(cache), dev_idx, head_dim, q_sc_per_head, tile_bn)
+    if cache._mem_cache:
+        hit = _SM120_MQA_TC_KERNEL_MEMO.get(key)
+        if hit is not None:
+            return hit
+    with _SM120_MQA_SPLITKV_LOCK:
+        if not cache._mem_cache:
+            _SM120_MQA_TC_KERNEL_MEMO.clear()
+            _SM120_MQA_COMBINE_KERNEL_MEMO.clear()
+        hit = _SM120_MQA_TC_KERNEL_MEMO.get(key)
+        if hit is not None:
+            return hit
+        ker = cache.get_or_compile(
+            emit_sm120_nvfp4_mqa_tc_sparse_attn_cuda(head_dim=head_dim, q_sc_per_head=q_sc_per_head, tile_bn=tile_bn),
+            device=dev_idx,
+        )
+        _SM120_MQA_TC_KERNEL_MEMO[key] = ker
+        return ker
+
+
+def _get_sm120_mqa_combine_kernel(
+    dev_idx: int, head_dim: int, out_mode: Literal["i8", "bf16"] = "i8", rope_is_q14: bool = True, max_splits: int = 64
+) -> Sm120CompiledKernel:
+    cache = get_default_sm120_jit_cache()
+    key = (id(cache), dev_idx, head_dim, out_mode, rope_is_q14, max_splits)
+    if cache._mem_cache:
+        hit = _SM120_MQA_COMBINE_KERNEL_MEMO.get(key)
+        if hit is not None:
+            return hit
+    with _SM120_MQA_SPLITKV_LOCK:
+        if not cache._mem_cache:
+            _SM120_MQA_TC_KERNEL_MEMO.clear()
+            _SM120_MQA_COMBINE_KERNEL_MEMO.clear()
+        hit = _SM120_MQA_COMBINE_KERNEL_MEMO.get(key)
+        if hit is not None:
+            return hit
+        ker = cache.get_or_compile(
+            emit_sm120_nvfp4_mqa_splitkv_combine_cuda(
+                head_dim=head_dim, out_mode=out_mode, rope_is_q14=rope_is_q14, max_splits=max_splits
+            ),
+            device=dev_idx,
+        )
+        _SM120_MQA_COMBINE_KERNEL_MEMO[key] = ker
+        return ker
 
 
 def _get_sm120_mqa_splitkv_scratch(device: Any, dev_idx: int, o_need: int, lse_need: int) -> tuple[Any, Any]:
+    cur = _SM120_MQA_SPLITKV_SCRATCH.get(dev_idx)
+    if cur is not None and int(cur[0].numel()) >= o_need and int(cur[1].numel()) >= lse_need:
+        return cur
     import torch
 
     with _SM120_MQA_SPLITKV_LOCK:
@@ -9298,7 +9350,7 @@ def run_sm120_nvfp4_sparse_attn_i8(
     q_sc_per_head = int(sc_c.numel()) == rows * heads
     if (not q_sc_per_head) and int(sc_c.numel()) != rows:
         raise ValueError(f"q_sc numel {sc_c.numel()} matches neither B*M={rows} nor B*M*H={rows * heads}")
-    idx_c = topk_idxs.to(torch.int32).contiguous()
+    idx_c = topk_idxs if (topk_idxs.dtype == torch.int32 and topk_idxs.is_contiguous()) else topk_idxs.to(torch.int32).contiguous()
     topk = int(idx_c.size(-1))
     if out_i8 is None:
         out_i8 = torch.empty((rows, heads * d), dtype=torch.int8, device=qc.device)
@@ -9340,37 +9392,22 @@ def run_sm120_nvfp4_sparse_attn_i8(
     dispatch_tc = tc_eligible if use_mqa_tc is None else bool(use_mqa_tc)
 
     if dispatch_tc:
-        eff_split = (
-            select_sm120_mqa_split_kv(
-                bsz=bsz, seqlen=m, n_heads=heads, n_kv_heads=eff_kv_heads,
-                topk_len=topk, sm_count=int(sm_count), tile_bn=32, max_splits=64,
-            )
-            if split_kv is None
-            else max(1, min(64, int(split_kv)))
-        )
-        cache = get_default_sm120_jit_cache()
+        if split_kv is None:
+            sp_key = (bsz, m, heads, eff_kv_heads, topk, int(sm_count), 32, 64)
+            eff_split = _SM120_MQA_SPLITKV_PLAN_MEMO.get(sp_key)
+            if eff_split is None:
+                eff_split = select_sm120_mqa_split_kv(
+                    bsz=bsz, seqlen=m, n_heads=heads, n_kv_heads=eff_kv_heads,
+                    topk_len=topk, sm_count=int(sm_count), tile_bn=32, max_splits=64,
+                )
+                _SM120_MQA_SPLITKV_PLAN_MEMO[sp_key] = eff_split
+        else:
+            eff_split = max(1, min(64, int(split_kv)))
         if compiled is not None and compiled.source.program_kind == "sm120_nvfp4_mqa_tc_sparse_attn":
             tc_ker = compiled
         else:
-            tc_key = (id(cache), dev_idx, d, bool(q_sc_per_head), 32)
-            tc_ker = _SM120_MQA_TC_KER_CACHE.get(tc_key)
-            if tc_ker is None:
-                tc_ker = cache.get_or_compile(
-                    emit_sm120_nvfp4_mqa_tc_sparse_attn_cuda(head_dim=d, q_sc_per_head=q_sc_per_head, tile_bn=32),
-                    device=dev_idx,
-                )
-                _SM120_MQA_TC_KER_CACHE[tc_key] = tc_ker
-        if combine_compiled is not None:
-            comb_ker = combine_compiled
-        else:
-            cb_key = (id(cache), dev_idx, d, "i8", True, 64)
-            comb_ker = _SM120_MQA_COMB_KER_CACHE.get(cb_key)
-            if comb_ker is None:
-                comb_ker = cache.get_or_compile(
-                    emit_sm120_nvfp4_mqa_splitkv_combine_cuda(head_dim=d, out_mode="i8", rope_is_q14=True, max_splits=64),
-                    device=dev_idx,
-                )
-                _SM120_MQA_COMB_KER_CACHE[cb_key] = comb_ker
+            tc_ker = _get_sm120_mqa_tc_kernel(dev_idx, d, q_sc_per_head, 32)
+        comb_ker = combine_compiled if combine_compiled is not None else _get_sm120_mqa_combine_kernel(dev_idx, d, "i8", True, 64)
         o_need = rows * eff_split * heads * d
         lse_need = rows * eff_split * heads
         if o_partial is None or lse_partial is None:
