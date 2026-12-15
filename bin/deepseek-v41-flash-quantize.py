@@ -891,16 +891,21 @@ def _prefetch_real_engram_inputs(
         ) from exc
 
     store = EngramSafetensors1214Store.open(engram_ssd_dir, layers=active_engram_layers)
-    prefetcher = EngramSafetensors1214Prefetcher(
-        store,
-        io_backend=io_backend,
-        output_mode="bf16",
-        dram_cache_bytes=max(0, int(dram_cache_mb)) * 1024 * 1024,
-        max_tokens=max(64, int(token_ids_2d.numel())),
-        max_batch_size=max(1, int(token_ids_2d.shape[0])),
-        device=device,
-        owns_store=True,
-    )
+    try:
+        prefetcher = EngramSafetensors1214Prefetcher(
+            store,
+            io_backend=io_backend,
+            output_mode="bf16",
+            dram_cache_bytes=max(0, int(dram_cache_mb)) * 1024 * 1024,
+            max_tokens=max(64, int(token_ids_2d.numel())),
+            max_batch_size=max(1, int(token_ids_2d.shape[0])),
+            max_seq_len=max(8192, int(token_ids_2d.shape[1])),
+            device=device,
+            owns_store=True,
+        )
+    except Exception:
+        store.close()
+        raise
     handle = prefetcher.prefetch_step(token_ids_2d, start_pos=0)
     gpu_lookups = handle.materialize_inputs()
     return prefetcher, gpu_lookups
@@ -1126,9 +1131,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if engram_prefetcher is not None:
                     es = engram_prefetcher.stats(sync_h2d=True)
                     report["engram_offload_stats"] = {
+                        "active_layers": list(engram_prefetcher.store.active_layers),
                         "io_backend": es.io_backend,
+                        "ssd_bytes": es.ssd_bytes,
                         "ssd_read_bytes": es.ssd_read_bytes,
                         "pcie_h2d_bytes": es.pcie_h2d_bytes,
+                        "vram_bytes": es.vram_bytes,
+                        "dram_hits": es.dram_hits,
+                        "dram_misses": es.dram_misses,
                         "dram_hit_rate": round(es.dram_hit_rate, 4),
                         "ssd_read_ms": round(es.ssd_read_ms, 3),
                         "h2d_ms": round(es.h2d_ms, 3),
