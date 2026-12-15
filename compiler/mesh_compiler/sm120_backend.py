@@ -582,7 +582,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     out_sp_b.append((pub_slot, pi))
                 else:
                     raise UnsupportedMeshIROpError(f"Op {sop.op_id!r} unsupported ptr_binding role={role!r}")
-            return in_sp_b[:8], out_sp_b[:4]
+            return in_sp_b, out_sp_b
         ptr_idx = [i for i, ct in enumerate(pctypes) if ct == "ptr"] or list(range(len(s_in) + len(s_out)))
         out_p, weight_p = frozenset(getattr(k_src, "output_param_names", ()) or ()), frozenset(getattr(k_src, "weight_param_names", ()) or ())
         w_edge, smap = resolve_weight_stream_map(sop, self.packed_weights)
@@ -607,15 +607,15 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 elif oc < len(s_out):
                     out_sp_l.append((s_out[oc], pi))
                     oc += 1
-            return in_sp_l[:8], out_sp_l[:4]
+            return in_sp_l, out_sp_l
         if out_p and pnames:
             in_ptrs = [pi for pi in ptr_idx if pi < len(pnames) and pnames[pi] not in out_p]
             out_ptrs = [pi for pi in ptr_idx if pi < len(pnames) and pnames[pi] in out_p]
-            return [(s, in_ptrs[i]) for i, s in enumerate(s_in[: min(8, len(in_ptrs))])], [(s, out_ptrs[i]) for i, s in enumerate(s_out[: min(4, len(out_ptrs))])]
-        in_sp = [(s, ptr_idx[i]) for i, s in enumerate(s_in[: min(8, len(ptr_idx))])]
+            return [(s, in_ptrs[i]) for i, s in enumerate(s_in[: len(in_ptrs)])], [(s, out_ptrs[i]) for i, s in enumerate(s_out[: len(out_ptrs)])]
+        in_sp = [(s, ptr_idx[i]) for i, s in enumerate(s_in[: len(ptr_idx)])]
         rem = ptr_idx[len(in_sp):]
-        out_sp = [(s, rem[i]) for i, s in enumerate(s_out[: min(4, len(rem))])]
-        return in_sp[:8], out_sp
+        out_sp = [(s, rem[i]) for i, s in enumerate(s_out[: len(rem)])]
+        return in_sp, out_sp
 
     def _emit_transfer_op(self, sop: Any, op_idx: int, tx: Any, solved: Any, receipt: Any, ensure_slot: Callable[..., int], alloc_staging_slot: Callable[..., int], alloc_peer_ipc_slot: Callable[..., tuple[dict[int, tuple[int, int]], int, int]], active_lanes: dict[int, int], op_lane: dict[str, int], join_mask: int, emit_join: Callable[[int], None], descs: list[Any], colls: list[SM120CollectiveBinding], *, op_plan: Any = None, epilogue_fusion: CrossingEpilogueFusion | None = None) -> None:
         attrs = sop.attrs
