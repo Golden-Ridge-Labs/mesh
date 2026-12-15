@@ -106,7 +106,7 @@ from mesh_compiler.sm120_tc_jit import (
 )
 
 HEAD_LOGITS_VOCAB_CHUNK = 16384
-DEFAULT_WS1_SSH_HOST = "user@ws-1.tailnet.dashcrystal.com"
+DEFAULT_WS1_SSH_HOST = "user@10.77.12.1"
 DEFAULT_WS1_PYTHON = "/home/user/vllm/.venv/bin/python3"
 
 _PTX_I2F_TOKENS: tuple[bytes, ...] = (b"cvt.rn.f32.s", b"cvt.rn.f32.u")
@@ -3133,9 +3133,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--dspark-confidence-threshold", type=float, default=None)
     p.add_argument("--devices", type=str, default="0,1")
     p.add_argument("--vram-expert-gb", type=float, default=20.0, help="Per-GPU VRAM budget on ws-2 (GiB).")
-    p.add_argument("--ram-expert-gb", type=float, default=18.0, help="Per-GPU pinned DDR5 budget on ws-2 (GiB).")
+    p.add_argument("--ram-expert-gb", type=float, default=14.0, help="Per-GPU pinned DDR5 budget on ws-2 (GiB).")
     p.add_argument("--ws1-vram-expert-gb", type=float, default=24.0, help="Per-GPU VRAM budget on ws-1 (GiB).")
-    p.add_argument("--ws1-ram-expert-gb", type=float, default=22.0, help="Per-GPU pinned DDR5 budget on ws-1 (GiB).")
+    p.add_argument("--ws1-ram-expert-gb", type=float, default=16.0, help="Per-GPU pinned DDR5 budget on ws-1 (GiB).")
     p.add_argument("--engram-io-backend", choices=("io_uring", "pread", "mmap"), default="io_uring")
     p.add_argument("--moe-io-backend", choices=("io_uring", "pread"), default="io_uring")
     p.add_argument("--engram-dram-cache-mb", type=int, default=256)

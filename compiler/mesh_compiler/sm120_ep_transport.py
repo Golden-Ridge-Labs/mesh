@@ -2267,10 +2267,20 @@ class RemoteSafetensorsMoECache:
         off_w3 = _align_up(off_w1 + nb1)
         off_w2 = _align_up(off_w3 + nb3)
         slot_bytes = _align_up(off_w2 + nb2)
+        payload_unaligned = (
+            sum(int(sl) for _, _, sl in so1)
+            + sum(int(sl) for _, _, sl in so3)
+            + sum(int(sl) for _, _, sl in so2)
+        )
+        total_elems = (w1_sh[0] * w1_sh[1]) + (w3_sh[0] * w3_sh[1]) + (w2_sh[0] * w2_sh[1])
+        realized_bpe = (8.0 * float(payload_unaligned)) / float(max(1, total_elems))
+        codec_name = self._sub4_codec_name or ""
 
         fp_payload = json.dumps(
             {
-                "fmt": "sub4_v1",
+                "fmt": "sub4_v2",
+                "sub4_codec_name": codec_name,
+                "uses_fwht64": bool(self._uses_fwht64),
                 "codec": repr(expr),
                 "stream_i8_levels": {str(k): list(v) for k, v in sorted(STREAM_I8_LEVELS.items())},
                 "shapes": [list(w1_sh), list(w3_sh), list(w2_sh)],
@@ -2282,12 +2292,16 @@ class RemoteSafetensorsMoECache:
         digest_full = hashlib.sha256(fp_payload).digest()
         return _Sub4SlotLayout(
             codec_expr=expr,
+            sub4_codec_name=codec_name,
+            uses_fwht64=bool(self._uses_fwht64),
             proj_offsets={"w1": off_w1, "w3": off_w3, "w2": off_w2},
             proj_nbytes={"w1": nb1, "w3": nb3, "w2": nb2},
             proj_stream_offsets={"w1": tuple(so1), "w3": tuple(so3), "w2": tuple(so2)},
             w1_shape=w1_sh,
             w3_shape=w3_sh,
             w2_shape=w2_sh,
+            payload_bytes_unaligned=payload_unaligned,
+            realized_bpe=realized_bpe,
             slot_bytes=slot_bytes,
             codec_digest=digest_full[:16],
             codec_digest_hex=digest_full.hex(),
