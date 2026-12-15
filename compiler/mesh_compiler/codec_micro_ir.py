@@ -5356,7 +5356,7 @@ def describe_transducer_footprint(
     lm, ln = (bm * mr.row_pack, bn * mr.col_pack) if mr is not None else (bm, bn)
     vec_pub = False
     decode_vregs = (spec.peak_live_vregs if uses_tg else 4)
-    if not cu.explicit_smem_staging:
+    if (not cu.explicit_smem_staging) or exec_mode == ExecutionMode.VECTOR:
         if is_apple_nax:
             lay = compute_apple_nax_sram_layout(
                 is_i8=(ec == ExecCodomain.I8), has_tg_micro=uses_tg, lm=lm, ln=ln, bn=bn, eff_bk=bk,
