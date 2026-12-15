@@ -1194,15 +1194,24 @@ class VramExpertCache:
             return range(len(self._slots))
         return self._grouped_layer_slots[int(layer)]
 
-    def _select_victim_slot(self, layer: int) -> int:
+    def _select_victim_slot(
+        self,
+        layer: int,
+        *,
+        exclude_slots: set[int] | frozenset[int] = frozenset(),
+    ) -> int:
         scope = self._scope_slot_ids(layer)
         for sid in scope:
+            if sid in exclude_slots:
+                continue
             st = self._slots[sid]
             if st.resident_key is None and not st.pinned:
                 return sid
         best_sid = -1
         best_rank: tuple[int, int, int, int] | None = None
         for sid in scope:
+            if sid in exclude_slots:
+                continue
             st = self._slots[sid]
             if st.pinned:
                 continue
@@ -1217,9 +1226,14 @@ class VramExpertCache:
             )
         return best_sid
 
-    def _try_select_victim_slot(self, layer: int) -> int | None:
+    def _try_select_victim_slot(
+        self,
+        layer: int,
+        *,
+        exclude_slots: set[int] | frozenset[int] = frozenset(),
+    ) -> int | None:
         try:
-            return self._select_victim_slot(layer)
+            return self._select_victim_slot(layer, exclude_slots=exclude_slots)
         except RuntimeError:
             return None
 
@@ -1319,8 +1333,10 @@ class VramExpertCache:
         self,
         layer: int,
         expert_ids: Sequence[int],
+        *,
+        exclude_slots: set[int] | None = None,
     ) -> list[tuple[int, int, int, bool, bool]]:
-        """Opportunistically stage unpinned lookahead experts without ever evicting pinned active experts."""
+        """Opportunistically stage unpinned lookahead experts without ever evicting pinned or batch-prefetched slots."""
         if self._closed:
             raise RuntimeError("VramExpertCache has been closed")
         li = int(layer)
@@ -1336,13 +1352,18 @@ class VramExpertCache:
                 seen.add(ei)
                 unique_eids.append(ei)
 
+        protected = exclude_slots if exclude_slots is not None else set()
+        for ei in unique_eids:
+            if (g_sid := self._key_to_slot.get((li, ei))) is not None:
+                protected.add(g_sid)
+
         ops: list[tuple[int, int, int, bool, bool]] = []
         for ei in unique_eids:
             key = (li, ei)
             if (g_sid := self._key_to_slot.get(key)) is not None:
                 ops.append((g_sid, li, ei, False, False))
                 continue
-            g_sid = self._try_select_victim_slot(li)
+            g_sid = self._try_select_victim_slot(li, exclude_slots=protected)
             if g_sid is None:
                 break
             st = self._slots[g_sid]
@@ -1355,6 +1376,7 @@ class VramExpertCache:
             st.is_protected = False
             st.last_step = self._tick
             self._key_to_slot[key] = g_sid
+            protected.add(g_sid)
             ops.append((g_sid, li, ei, True, did_evict))
         return ops
 
@@ -1525,15 +1547,22 @@ class SM120MoEOffloader:
         self.wait_on_stream(target_stream)
 
         if prefetch_experts_by_layer is not None:
+            prefetch_protected: set[int] = set()
             for li, eids in sorted(prefetch_experts_by_layer.items()):
-                self.prefetch_experts(int(li), eids)
+                self.prefetch_experts(int(li), eids, _exclude_slots=prefetch_protected)
 
         return slots_by_layer
 
-    def prefetch_experts(self, layer: int, expert_ids: Sequence[int]) -> tuple[int, ...]:
+    def prefetch_experts(
+        self,
+        layer: int,
+        expert_ids: Sequence[int],
+        *,
+        _exclude_slots: set[int] | None = None,
+    ) -> tuple[int, ...]:
         """Issue non-blocking lookahead PCIe H2D copies onto ``self.h2d_stream`` for upcoming experts."""
         self._check_open()
-        ops = self.cache.stage_prefetch_experts(layer, expert_ids)
+        ops = self.cache.stage_prefetch_experts(layer, expert_ids, exclude_slots=_exclude_slots)
         landed: list[int] = []
         with torch.cuda.device(self.device):
             for g_sid, li, ei, is_miss, did_evict in ops:
