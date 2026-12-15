@@ -60,6 +60,11 @@ Sub4CodecKind = Literal[
     "lut2b_sparse_outlier",
 ]
 Layer0ProtectMode = Literal["mxfp4_native", "lut3b", "same"]
+Sub4LayoutId = Literal["copacked_64x64_v1", "separate_streams_v1"]
+
+COPACKED_64X64_LAYOUT_ID: str = "copacked_64x64_v1"
+SEPARATE_STREAMS_LAYOUT_ID: str = "separate_streams_v1"
+_VALID_SUB4_LAYOUT_IDS: tuple[str, ...] = (COPACKED_64X64_LAYOUT_ID, SEPARATE_STREAMS_LAYOUT_ID)
 
 _VALID_SUB4_CODECS: tuple[str, ...] = (
     "lut3b",
@@ -2322,6 +2327,350 @@ def _unpack_3b_indices_gpu(data_u8: torch.Tensor, n: int, nb: int) -> torch.Tens
     return torch.stack([(w24 >> (3 * j)) & 7 for j in range(8)], dim=-1).reshape(n, nb, 64)
 
 
+@dataclass(frozen=True)
+class Copacked64x64TileLayout:
+    """Pinned K-tile-major ``copacked_64x64_v1`` byte layout for a ``(N, K)`` Sub-4 weight matrix.
+
+    Tile index ``t = n_tile * num_k_blks + k_blk`` (contiguous across K-blocks for sequential GDDR7
+    prefetch, zero intra-tile padding, every section 64B-aligned and exact multiple of 16B):
+      1. ``bulk``: ``64 * bulk_bytes_per_row`` bytes (``trit5``=832B, ``lut2b``=1024B, ``lut3b``=1536B), row-major.
+      2. ``sp_idx`` (if ``sparse_k > 0``): ``64 * sparse_k`` bytes (``uint8[64][sparse_k]``).
+      3. ``sp_val`` (if ``sparse_k > 0``): ``64 * sparse_k`` bytes (``int8[64][sparse_k]``).
+      4. ``blk_scale``: ``64 * scale_bytes_per_row`` bytes (``uint16[64]`` FP16=128B, ``uint8[64]`` UE8M0=64B, or FP32=256B).
+    """
+
+    layout_id: str
+    n_dim: int
+    k_dim: int
+    num_n_tiles: int
+    num_k_blks: int
+    num_tiles: int
+    bulk_kind: str
+    bulk_bytes_per_row: int
+    bulk_off: int
+    bulk_nbytes: int
+    sparse_k: int
+    sp_idx_off: int
+    sp_idx_nbytes: int
+    sp_val_off: int
+    sp_val_nbytes: int
+    scale_fmt: ScaleFmt
+    scale_bytes_per_row: int
+    scale_off: int
+    scale_nbytes: int
+    tile_bytes: int
+    total_bytes: int
+    lut_stream_name: str | None = None
+
+    def to_manifest_dict(self) -> dict[str, Any]:
+        return {
+            "layout": self.layout_id,
+            "n_dim": int(self.n_dim),
+            "k_dim": int(self.k_dim),
+            "num_n_tiles": int(self.num_n_tiles),
+            "num_k_blks": int(self.num_k_blks),
+            "num_tiles": int(self.num_tiles),
+            "bulk_kind": self.bulk_kind,
+            "bulk_bytes_per_row": int(self.bulk_bytes_per_row),
+            "bulk_off": int(self.bulk_off),
+            "bulk_nbytes": int(self.bulk_nbytes),
+            "sparse_k": int(self.sparse_k),
+            "sp_idx_off": int(self.sp_idx_off),
+            "sp_idx_nbytes": int(self.sp_idx_nbytes),
+            "sp_val_off": int(self.sp_val_off),
+            "sp_val_nbytes": int(self.sp_val_nbytes),
+            "scale_fmt": str(self.scale_fmt.name if hasattr(self.scale_fmt, "name") else self.scale_fmt),
+            "scale_bytes_per_row": int(self.scale_bytes_per_row),
+            "scale_off": int(self.scale_off),
+            "scale_nbytes": int(self.scale_nbytes),
+            "tile_bytes": int(self.tile_bytes),
+            "total_bytes": int(self.total_bytes),
+            "lut_stream_name": self.lut_stream_name,
+        }
+
+
+def _copack_scale_bytes_per_row(scale_fmt: ScaleFmt) -> int:
+    if scale_fmt == ScaleFmt.BLK64_FP16:
+        return 2
+    if scale_fmt == ScaleFmt.BLK64_FP32:
+        return 4
+    ue8m0_fmts = tuple(
+        v
+        for v in (
+            getattr(ScaleFmt, "BLK64_UE8M0", None),
+            getattr(ScaleFmt, "BLK64_E8M0", None),
+        )
+        if v is not None
+    )
+    if scale_fmt in ue8m0_fmts:
+        return 1
+    raise NotImplementedError(
+        f"TODO: {COPACKED_64X64_LAYOUT_ID} supports BLK64_FP16 / BLK64_UE8M0 / BLK64_FP32 scales, got {scale_fmt!r}"
+    )
+
+
+def describe_copacked_64x64_layout(
+    codec_expr: CodecExpr,
+    n_dim: int,
+    k_dim: int,
+) -> Copacked64x64TileLayout:
+    """Compute exact byte offsets and sizes for ``copacked_64x64_v1`` (fail-closed on invalid shape/codec)."""
+    n, k = int(n_dim), int(k_dim)
+    if n <= 0 or k <= 0 or (n % 64) != 0 or (k % 64) != 0:
+        raise ValueError(
+            f"{COPACKED_64X64_LAYOUT_ID} requires N and K positive multiples of 64, got {(n, k)}"
+        )
+    core, _ = _unwrap_ortho_chain(codec_expr)
+    if isinstance(core, MixedRadixPack) and core.storage_packing == "trit5":
+        bulk_kind = "trit5"
+        bulk_bpr = 13
+        sparse_k = 0
+        scale_fmt = core.scale_fmt
+        lut_stream_name: str | None = None
+    elif (
+        isinstance(core, StreamLutCode)
+        and int(core.stages) == 1
+        and int(core.group_dim) == 1
+        and int(core.bits_per_index) in (2, 3)
+    ):
+        b = int(core.bits_per_index)
+        bulk_kind = f"lut{b}b"
+        bulk_bpr = 16 if b == 2 else 24
+        sparse_k = 0
+        scale_fmt = core.scale_fmt
+        lut_stream_name = "lut"
+    elif (
+        isinstance(core, SparseOutlierSplit)
+        and int(core.k_outliers) > 0
+        and int(core.block_size) == 64
+        and isinstance(core.outlier, CodecAtom)
+        and core.outlier.kind == ATOM_INT8.kind
+    ):
+        sparse_k = int(core.k_outliers)
+        if isinstance(core.bulk, MixedRadixPack) and core.bulk.storage_packing == "trit5":
+            bulk_kind = "trit5"
+            bulk_bpr = 13
+            scale_fmt = core.bulk.scale_fmt
+            lut_stream_name = None
+        elif (
+            isinstance(core.bulk, StreamLutCode)
+            and int(core.bulk.stages) == 1
+            and int(core.bulk.group_dim) == 1
+            and int(core.bulk.bits_per_index) in (2, 3)
+        ):
+            b = int(core.bulk.bits_per_index)
+            bulk_kind = f"lut{b}b"
+            bulk_bpr = 16 if b == 2 else 24
+            scale_fmt = core.bulk.scale_fmt
+            lut_stream_name = "bulk_lut"
+        else:
+            raise NotImplementedError(
+                f"TODO: {COPACKED_64X64_LAYOUT_ID} unsupported sparse bulk codec {core.bulk!r}"
+            )
+    else:
+        raise NotImplementedError(
+            f"TODO: {COPACKED_64X64_LAYOUT_ID} unsupported codec {codec_expr!r}"
+        )
+
+    sc_bpr = _copack_scale_bytes_per_row(scale_fmt)
+    bulk_off = 0
+    bulk_nbytes = 64 * bulk_bpr
+    sp_idx_off = bulk_nbytes
+    sp_idx_nbytes = 64 * sparse_k
+    sp_val_off = sp_idx_off + sp_idx_nbytes
+    sp_val_nbytes = 64 * sparse_k
+    scale_off = sp_val_off + sp_val_nbytes
+    scale_nbytes = 64 * sc_bpr
+    tile_bytes = scale_off + scale_nbytes
+    if (tile_bytes % 16) != 0:
+        raise RuntimeError(f"Internal error: {COPACKED_64X64_LAYOUT_ID} tile_bytes={tile_bytes} is not 16B-aligned")
+    num_n_tiles = n // 64
+    num_k_blks = k // 64
+    num_tiles = num_n_tiles * num_k_blks
+    return Copacked64x64TileLayout(
+        layout_id=COPACKED_64X64_LAYOUT_ID,
+        n_dim=n,
+        k_dim=k,
+        num_n_tiles=num_n_tiles,
+        num_k_blks=num_k_blks,
+        num_tiles=num_tiles,
+        bulk_kind=bulk_kind,
+        bulk_bytes_per_row=bulk_bpr,
+        bulk_off=bulk_off,
+        bulk_nbytes=bulk_nbytes,
+        sparse_k=sparse_k,
+        sp_idx_off=sp_idx_off,
+        sp_idx_nbytes=sp_idx_nbytes,
+        sp_val_off=sp_val_off,
+        sp_val_nbytes=sp_val_nbytes,
+        scale_fmt=scale_fmt,
+        scale_bytes_per_row=sc_bpr,
+        scale_off=scale_off,
+        scale_nbytes=scale_nbytes,
+        tile_bytes=tile_bytes,
+        total_bytes=num_tiles * tile_bytes,
+        lut_stream_name=lut_stream_name,
+    )
+
+
+def can_copack_phase3_codec(
+    codec_expr: CodecExpr,
+    shapes: tuple[int, int] | Sequence[tuple[int, int]],
+) -> bool:
+    """Return ``True`` iff ``codec_expr`` and all ``(N, K)`` shapes satisfy ``copacked_64x64_v1``."""
+    if (
+        isinstance(shapes, tuple)
+        and len(shapes) == 2
+        and isinstance(shapes[0], int)
+        and isinstance(shapes[1], int)
+    ):
+        shape_list: Sequence[tuple[int, int]] = (shapes,)
+    else:
+        shape_list = shapes  # type: ignore[assignment]
+    if not shape_list:
+        return False
+    try:
+        for n_d, k_d in shape_list:
+            describe_copacked_64x64_layout(codec_expr, n_d, k_d)
+        return True
+    except (ValueError, NotImplementedError):
+        return False
+
+
+def copack_phase3_streams_64x64(
+    streams: Mapping[str, torch.Tensor],
+    codec_expr: CodecExpr,
+    shape: tuple[int, int],
+) -> tuple[dict[str, torch.Tensor], tuple[str, ...]]:
+    """Fast GPU co-packer converting separate Phase-3 streams into pinned ``copacked_64x64_v1`` layout."""
+    spec = describe_copacked_64x64_layout(codec_expr, shape[0], shape[1])
+    bulk_key = "bulk_data" if spec.sparse_k > 0 else "data"
+    scale_key = "bulk_scale" if spec.sparse_k > 0 else "scale"
+    n_tiles, nb = spec.num_n_tiles, spec.num_k_blks
+    bulk_src = streams[bulk_key]
+    dev = bulk_src.device
+
+    with allow_compiler_frontend("sm120_moe_offload.copack_64x64"):
+        tiles = torch.empty((n_tiles, nb, spec.tile_bytes), dtype=torch.uint8, device=dev)
+        tiles[:, :, spec.bulk_off : spec.bulk_off + spec.bulk_nbytes].unflatten(
+            -1, (64, spec.bulk_bytes_per_row)
+        ).copy_(
+            bulk_src.contiguous()
+            .view(torch.uint8)
+            .reshape(n_tiles, 64, nb, spec.bulk_bytes_per_row)
+            .permute(0, 2, 1, 3)
+        )
+        if spec.sparse_k > 0:
+            tiles[:, :, spec.sp_idx_off : spec.sp_idx_off + spec.sp_idx_nbytes].unflatten(
+                -1, (64, spec.sparse_k)
+            ).copy_(
+                streams["sp_idx"]
+                .contiguous()
+                .view(torch.uint8)
+                .reshape(n_tiles, 64, nb, spec.sparse_k)
+                .permute(0, 2, 1, 3)
+            )
+            tiles[:, :, spec.sp_val_off : spec.sp_val_off + spec.sp_val_nbytes].unflatten(
+                -1, (64, spec.sparse_k)
+            ).copy_(
+                streams["sp_val"]
+                .contiguous()
+                .view(torch.uint8)
+                .reshape(n_tiles, 64, nb, spec.sparse_k)
+                .permute(0, 2, 1, 3)
+            )
+        tiles[:, :, spec.scale_off : spec.scale_off + spec.scale_nbytes].unflatten(
+            -1, (64, spec.scale_bytes_per_row)
+        ).copy_(
+            streams[scale_key]
+            .contiguous()
+            .view(torch.uint8)
+            .reshape(n_tiles, 64, nb, spec.scale_bytes_per_row)
+            .permute(0, 2, 1, 3)
+        )
+        copack_u8 = tiles.reshape(-1)
+        out: dict[str, torch.Tensor] = {"copack": copack_u8}
+        ordered: list[str] = ["copack"]
+        if spec.lut_stream_name is not None:
+            if spec.lut_stream_name not in streams:
+                raise KeyError(
+                    f"Missing LUT stream {spec.lut_stream_name!r} required for {COPACKED_64X64_LAYOUT_ID}"
+                )
+            out[spec.lut_stream_name] = streams[spec.lut_stream_name].contiguous()
+            ordered.append(spec.lut_stream_name)
+        return out, tuple(ordered)
+
+
+def uncopack_phase3_streams_64x64(
+    streams: Mapping[str, torch.Tensor],
+    codec_expr: CodecExpr,
+    shape: tuple[int, int],
+) -> dict[str, torch.Tensor]:
+    """Bit-exact inverse of ``copack_phase3_streams_64x64`` restoring separate Phase-3 streams."""
+    if "copack" not in streams:
+        raise KeyError(f"Expected 'copack' stream for {COPACKED_64X64_LAYOUT_ID}, got {sorted(streams.keys())}")
+    spec = describe_copacked_64x64_layout(codec_expr, shape[0], shape[1])
+    copack_u8 = streams["copack"].contiguous().view(torch.uint8).reshape(-1)
+    if int(copack_u8.numel()) != spec.total_bytes:
+        raise ValueError(
+            f"{COPACKED_64X64_LAYOUT_ID} byte size mismatch for shape {shape}: "
+            f"got {int(copack_u8.numel())} B, expected {spec.total_bytes} B"
+        )
+    bulk_key = "bulk_data" if spec.sparse_k > 0 else "data"
+    scale_key = "bulk_scale" if spec.sparse_k > 0 else "scale"
+    n_tiles, nb = spec.num_n_tiles, spec.num_k_blks
+
+    with allow_compiler_frontend("sm120_moe_offload.uncopack_64x64"):
+        tiles = copack_u8.reshape(n_tiles, nb, spec.tile_bytes)
+        bulk_u8 = (
+            tiles[:, :, spec.bulk_off : spec.bulk_off + spec.bulk_nbytes]
+            .unflatten(-1, (64, spec.bulk_bytes_per_row))
+            .permute(0, 2, 1, 3)
+            .contiguous()
+            .reshape(spec.n_dim, nb, spec.bulk_bytes_per_row)
+        )
+        scale_u8 = (
+            tiles[:, :, spec.scale_off : spec.scale_off + spec.scale_nbytes]
+            .unflatten(-1, (64, spec.scale_bytes_per_row))
+            .permute(0, 2, 1, 3)
+            .contiguous()
+            .reshape(spec.n_dim, nb, spec.scale_bytes_per_row)
+        )
+        if spec.scale_fmt == ScaleFmt.BLK64_FP16:
+            scale_t = scale_u8.view(torch.float16).reshape(spec.n_dim, nb)
+        elif spec.scale_fmt == ScaleFmt.BLK64_FP32:
+            scale_t = scale_u8.view(torch.float32).reshape(spec.n_dim, nb)
+        else:
+            scale_t = scale_u8.reshape(spec.n_dim, nb)
+        out: dict[str, torch.Tensor] = {
+            bulk_key: bulk_u8,
+            scale_key: scale_t,
+        }
+        if spec.sparse_k > 0:
+            out["sp_idx"] = (
+                tiles[:, :, spec.sp_idx_off : spec.sp_idx_off + spec.sp_idx_nbytes]
+                .unflatten(-1, (64, spec.sparse_k))
+                .permute(0, 2, 1, 3)
+                .contiguous()
+                .reshape(spec.n_dim, nb, spec.sparse_k)
+            )
+            out["sp_val"] = (
+                tiles[:, :, spec.sp_val_off : spec.sp_val_off + spec.sp_val_nbytes]
+                .unflatten(-1, (64, spec.sparse_k))
+                .permute(0, 2, 1, 3)
+                .contiguous()
+                .view(torch.int8)
+                .reshape(spec.n_dim, nb, spec.sparse_k)
+            )
+        if spec.lut_stream_name is not None:
+            if spec.lut_stream_name not in streams:
+                raise KeyError(
+                    f"Missing LUT stream {spec.lut_stream_name!r} required for {COPACKED_64X64_LAYOUT_ID}"
+                )
+            out[spec.lut_stream_name] = streams[spec.lut_stream_name].contiguous()
+        return out
+
+
 def _assemble_aligned_streams_u8(
     streams: Mapping[str, torch.Tensor],
     ordered_names: Sequence[str],
@@ -2329,6 +2678,12 @@ def _assemble_aligned_streams_u8(
     align_bytes: int,
     device: torch.device,
 ) -> tuple[torch.Tensor, tuple[tuple[str, int, int], ...]]:
+    if len(ordered_names) == 1:
+        nm = ordered_names[0]
+        raw_u8 = streams[nm].contiguous().view(torch.uint8).reshape(-1)
+        sz = int(raw_u8.numel())
+        if sz > 0 and (sz % align_bytes) == 0 and raw_u8.device == device:
+            return raw_u8, ((nm, 0, sz),)
     cursor = 0
     offsets: list[tuple[str, int, int]] = []
     chunks: list[tuple[int, torch.Tensor]] = []
@@ -2351,10 +2706,11 @@ def pack_phase3_sub4_streams(
     codec_expr: CodecExpr,
     *,
     fwht64_mat: torch.Tensor | None = None,
+    copacked: bool = False,
 ) -> tuple[dict[str, torch.Tensor], tuple[str, ...]]:
     """Fast GPU packer for all SM 120 Phase-3 sub-4-bit codecs returning ``(stream_dict, ordered_names)``.
 
-    Stream layouts match ``emit_sm120_sub4_i8_gemm_cuda`` bit-for-bit:
+    When ``copacked=False``, emits separate streams matching legacy ``emit_sm120_sub4_i8_gemm_cuda``:
       - ``lut3b`` / ``lut2b``: ``data [N, nb, 24|16] u8``, ``lut [8|4] i8``, ``scale [N, nb] f16``.
       - ``trit5_mr2x2``: ``data [N, nb, 13] u8``, ``scale [N, nb] f16``.
       - ``swar_tans_mr2x2``: ``data [N, nb, 4] u32``, ``tans_states [N, nb] u32``, ``tans_lut [32] u32``, ``scale [N, nb] f16``.
@@ -2362,12 +2718,18 @@ def pack_phase3_sub4_streams(
         ``sp_idx [N, nb, k] u8``, ``sp_val [N, nb, k] i8`` (overwrite).
       - ``lut2b_sparse_outlier``: ``bulk_data [N, nb, 16] u8``, ``bulk_lut [4] i8`` (``[-24,-8,8,24]``),
         ``bulk_scale [N, nb] f16``, ``sp_idx [N, nb, k] u8``, ``sp_val [N, nb, k] i8`` (overwrite).
+
+    When ``copacked=True``, emits pinned K-tile-major ``copacked_64x64_v1`` (``("copack",)`` for
+    ``trit5*``, ``("copack", "bulk_lut")`` for ``lut2b_sparse_outlier``, ``("copack", "lut")`` for
+    ``lut3b``/``lut2b``) with zero intra-tile padding and exact ``2.375 bpw`` for ``trit5_sparse_outlier(k=2)``.
     """
     if w_f32.ndim != 2:
         raise ValueError(f"pack_phase3_sub4_streams expects 2D weight [N, K], got {tuple(w_f32.shape)}")
     n, k = int(w_f32.shape[0]), int(w_f32.shape[1])
     if k <= 0 or (k % 64) != 0:
         raise ValueError(f"Phase-3 sub4 packing requires K divisible by 64, got {(n, k)}")
+    if copacked:
+        describe_copacked_64x64_layout(codec_expr, n, k)
     nb = k // 64
     core, ortho_steps = _unwrap_ortho_chain(codec_expr)
 
@@ -2379,6 +2741,8 @@ def pack_phase3_sub4_streams(
 
         f16_max = float(torch.finfo(torch.float16).max)
         wb = w_work.reshape(n, nb, 64)
+        out_streams: dict[str, torch.Tensor] | None = None
+        out_ordered: tuple[str, ...] = ()
 
         if isinstance(core, MixedRadixPack) and core.storage_packing in ("trit5", "swar_tans"):
             if core.scale_fmt != ScaleFmt.BLK64_FP16:
@@ -2395,17 +2759,14 @@ def pack_phase3_sub4_streams(
                 torch.zeros_like(wb, dtype=torch.int32),
             )
             if core.storage_packing == "trit5":
-                return (
-                    {"data": _pack_trit5_gpu(trits), "scale": scale_f16},
-                    ("data", "scale"),
-                )
-            words_u32, states_u32, lut_u32 = _pack_swar_tans_gpu(trits)
-            return (
-                {"data": words_u32, "tans_states": states_u32, "tans_lut": lut_u32, "scale": scale_f16},
-                ("data", "tans_states", "tans_lut", "scale"),
-            )
+                out_streams = {"data": _pack_trit5_gpu(trits), "scale": scale_f16}
+                out_ordered = ("data", "scale")
+            else:
+                words_u32, states_u32, lut_u32 = _pack_swar_tans_gpu(trits)
+                out_streams = {"data": words_u32, "tans_states": states_u32, "tans_lut": lut_u32, "scale": scale_f16}
+                out_ordered = ("data", "tans_states", "tans_lut", "scale")
 
-        if (
+        elif (
             isinstance(core, SparseOutlierSplit)
             and int(core.k_outliers) > 0
             and int(core.block_size) == 64
@@ -2444,17 +2805,15 @@ def pack_phase3_sub4_streams(
                     torch.round(top_val / torch.where(bs_eff > 0.0, bs_eff, torch.ones_like(bs_eff))).clamp(-127.0, 127.0),
                     torch.zeros_like(top_val),
                 ).to(torch.int8).contiguous()
-                return (
-                    {
-                        "bulk_data": _pack_trit5_gpu(trits),
-                        "bulk_scale": bulk_scale_f16,
-                        "sp_idx": sp_idx,
-                        "sp_val": sp_val,
-                    },
-                    ("bulk_data", "bulk_scale", "sp_idx", "sp_val"),
-                )
+                out_streams = {
+                    "bulk_data": _pack_trit5_gpu(trits),
+                    "bulk_scale": bulk_scale_f16,
+                    "sp_idx": sp_idx,
+                    "sp_val": sp_val,
+                }
+                out_ordered = ("bulk_data", "bulk_scale", "sp_idx", "sp_val")
 
-            if isinstance(core.bulk, StreamLutCode) and int(core.bulk.bits_per_index) == 2 and core.bulk.scale_fmt == ScaleFmt.BLK64_FP16:
+            elif isinstance(core.bulk, StreamLutCode) and int(core.bulk.bits_per_index) == 2 and core.bulk.scale_fmt == ScaleFmt.BLK64_FP16:
                 lut_i8, lut_f32, mids_f32 = _get_lut2b_sparse_gpu(wb.device)
                 bulk_cnt = float(max(1, 64 - k_out))
                 bulk_rms = (torch.where(is_bulk, wb.pow(2), torch.zeros_like(wb)).sum(dim=-1) / bulk_cnt).sqrt()
@@ -2480,30 +2839,34 @@ def pack_phase3_sub4_streams(
                     torch.round(top_val / safe_bs).clamp(-127.0, 127.0),
                     torch.zeros_like(top_val),
                 ).to(torch.int8).contiguous()
-                return (
-                    {
-                        "bulk_data": _pack_2b_indices_gpu(idxs),
-                        "bulk_lut": lut_i8.contiguous(),
-                        "bulk_scale": bulk_scale_f16,
-                        "sp_idx": sp_idx,
-                        "sp_val": sp_val,
-                    },
-                    ("bulk_data", "bulk_lut", "bulk_scale", "sp_idx", "sp_val"),
-                )
+                out_streams = {
+                    "bulk_data": _pack_2b_indices_gpu(idxs),
+                    "bulk_lut": lut_i8.contiguous(),
+                    "bulk_scale": bulk_scale_f16,
+                    "sp_idx": sp_idx,
+                    "sp_val": sp_val,
+                }
+                out_ordered = ("bulk_data", "bulk_lut", "bulk_scale", "sp_idx", "sp_val")
 
-        from .codec_optimizer import _pack_streams_recursive
+        if out_streams is None:
+            from .codec_optimizer import _pack_streams_recursive
 
-        streams: dict[str, torch.Tensor] = {}
-        _pack_streams_recursive(w_work, core, "", streams, absorb_fwht64=False)
-        from .codec_micro_ir import lower_codec_expr
+            streams: dict[str, torch.Tensor] = {}
+            _pack_streams_recursive(w_work, core, "", streams, absorb_fwht64=False)
+            from .codec_micro_ir import lower_codec_expr
 
-        ordered = [
-            sp.name
-            for sp in lower_codec_expr(core, direction=Direction.DECODE, skip_fwht=True).inputs
-            if not sp.is_scalar and sp.name in streams
-        ]
-        ordered.extend(k_nm for k_nm in streams if k_nm not in ordered)
-        return streams, tuple(ordered)
+            ordered = [
+                sp.name
+                for sp in lower_codec_expr(core, direction=Direction.DECODE, skip_fwht=True).inputs
+                if not sp.is_scalar and sp.name in streams
+            ]
+            ordered.extend(k_nm for k_nm in streams if k_nm not in ordered)
+            out_streams = streams
+            out_ordered = tuple(ordered)
+
+        if copacked:
+            return copack_phase3_streams_64x64(out_streams, codec_expr, (n, k))
+        return out_streams, out_ordered
 
 
 def pack_phase3_sub4_tensor(
@@ -2512,10 +2875,22 @@ def pack_phase3_sub4_tensor(
     *,
     align_bytes: int = _ALIGN_BYTES,
     fwht64_mat: torch.Tensor | None = None,
+    copacked: bool | None = None,
 ) -> tuple[torch.Tensor, tuple[tuple[str, int, int], ...]]:
-    """Pack a 2D weight matrix into a 256B-aligned SM 120 Phase-3 sub-4-bit blob + stream offsets."""
+    """Pack a 2D weight matrix into a 256B-aligned SM 120 Phase-3 sub-4-bit blob + stream offsets.
+
+    When ``copacked=None`` (default), automatically uses ``copacked_64x64_v1`` whenever the codec
+    and ``(N, K)`` shape satisfy ``N % 64 == 0 and K % 64 == 0``.
+    """
     with allow_compiler_frontend("sm120_moe_offload.pack_phase3_tensor"):
-        streams, ordered = pack_phase3_sub4_streams(w_f32, codec_expr, fwht64_mat=fwht64_mat)
+        eff_copacked = (
+            can_copack_phase3_codec(codec_expr, (int(w_f32.shape[0]), int(w_f32.shape[1])))
+            if copacked is None
+            else bool(copacked)
+        )
+        streams, ordered = pack_phase3_sub4_streams(
+            w_f32, codec_expr, fwht64_mat=fwht64_mat, copacked=eff_copacked
+        )
         return _assemble_aligned_streams_u8(streams, ordered, align_bytes=align_bytes, device=w_f32.device)
 
 
@@ -2526,10 +2901,12 @@ def dequant_phase3_sub4_streams(
     *,
     fwht64_mat: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Bit-exact GPU dequantizer matching ``pack_phase3_sub4_streams`` and ``emit_sm120_sub4_i8_gemm_cuda``."""
+    """Bit-exact GPU dequantizer matching ``pack_phase3_sub4_streams`` (both separate & ``copacked_64x64_v1``)."""
     n, k = int(shape[0]), int(shape[1])
     if k <= 0 or (k % 64) != 0:
         raise ValueError(f"dequant_phase3_sub4_streams requires K divisible by 64, got {shape}")
+    if "copack" in streams:
+        streams = uncopack_phase3_streams_64x64(streams, codec_expr, (n, k))
     nb = k // 64
     core, ortho_steps = _unwrap_ortho_chain(codec_expr)
 
@@ -2585,6 +2962,7 @@ def measure_phase3_sub4_snr(
     codec_expr: CodecExpr,
     *,
     align_bytes: int = _ALIGN_BYTES,
+    copacked: bool | None = None,
 ) -> dict[str, float]:
     """Pack and bit-exact-dequantize ``w_f32`` with ``codec_expr``, returning realized_bpe, snr_db, rel_rmse, and pack_ms."""
     with allow_compiler_frontend("sm120_moe_offload.measure_phase3_snr"):
@@ -2593,7 +2971,7 @@ def measure_phase3_sub4_snr(
         if wf.device.type == "cuda":
             torch.cuda.synchronize(wf.device)
         t0 = time.perf_counter()
-        blob, s_offs = pack_phase3_sub4_tensor(wf, codec_expr, align_bytes=align_bytes)
+        blob, s_offs = pack_phase3_sub4_tensor(wf, codec_expr, align_bytes=align_bytes, copacked=copacked)
         if wf.device.type == "cuda":
             torch.cuda.synchronize(wf.device)
         pack_ms = (time.perf_counter() - t0) * 1000.0
@@ -2806,6 +3184,9 @@ class _Sub4SlotLayout:
     slot_bytes: int
     codec_digest: bytes
     codec_digest_hex: str
+    layout_id: str = SEPARATE_STREAMS_LAYOUT_ID
+    copacked: bool = False
+    proj_copack_specs: dict[str, Copacked64x64TileLayout] | None = None
 
 
 def _mxfp4_layout_digest(lay: _Mxfp4SlotLayout) -> tuple[bytes, str]:
@@ -2835,11 +3216,26 @@ def _probe_sub4_slot_layout(
     uses_fwht64: bool,
     device: torch.device,
     fwht64_mat: torch.Tensor | None = None,
+    copacked: bool | None = None,
 ) -> _Sub4SlotLayout:
     w1_sh = mxfp4_layout.w1_shape
     w3_sh = mxfp4_layout.w3_shape
     w2_sh = mxfp4_layout.w2_shape
     dev = require_sm120_cuda(device)
+    eff_copacked = (
+        can_copack_phase3_codec(expr, (w1_sh, w3_sh, w2_sh))
+        if copacked is None
+        else bool(copacked)
+    )
+    proj_copack_specs: dict[str, Copacked64x64TileLayout] | None = None
+    if eff_copacked:
+        proj_copack_specs = {
+            "w1": describe_copacked_64x64_layout(expr, w1_sh[0], w1_sh[1]),
+            "w3": describe_copacked_64x64_layout(expr, w3_sh[0], w3_sh[1]),
+            "w2": describe_copacked_64x64_layout(expr, w2_sh[0], w2_sh[1]),
+        }
+    layout_id = COPACKED_64X64_LAYOUT_ID if eff_copacked else SEPARATE_STREAMS_LAYOUT_ID
+
     eff_mat = (
         fwht64_mat
         if fwht64_mat is not None
@@ -2851,7 +3247,9 @@ def _probe_sub4_slot_layout(
     )
     with torch.cuda.device(dev), allow_compiler_frontend("sm120_moe_offload.probe_sub4"):
         d1 = torch.full(w1_sh, 0.01, dtype=torch.float32, device=dev)
-        b1, so1 = pack_phase3_sub4_tensor(d1, expr, align_bytes=_ALIGN_BYTES, fwht64_mat=eff_mat)
+        b1, so1 = pack_phase3_sub4_tensor(
+            d1, expr, align_bytes=_ALIGN_BYTES, fwht64_mat=eff_mat, copacked=eff_copacked
+        )
         nb1 = int(b1.numel())
         del d1, b1
 
@@ -2859,12 +3257,16 @@ def _probe_sub4_slot_layout(
             nb3, so3 = nb1, so1
         else:
             d3 = torch.full(w3_sh, 0.01, dtype=torch.float32, device=dev)
-            b3, so3 = pack_phase3_sub4_tensor(d3, expr, align_bytes=_ALIGN_BYTES, fwht64_mat=eff_mat)
+            b3, so3 = pack_phase3_sub4_tensor(
+                d3, expr, align_bytes=_ALIGN_BYTES, fwht64_mat=eff_mat, copacked=eff_copacked
+            )
             nb3 = int(b3.numel())
             del d3, b3
 
         d2 = torch.full(w2_sh, 0.01, dtype=torch.float32, device=dev)
-        b2, so2 = pack_phase3_sub4_tensor(d2, expr, align_bytes=_ALIGN_BYTES, fwht64_mat=eff_mat)
+        b2, so2 = pack_phase3_sub4_tensor(
+            d2, expr, align_bytes=_ALIGN_BYTES, fwht64_mat=eff_mat, copacked=eff_copacked
+        )
         nb2 = int(b2.numel())
         del d2, b2
 
@@ -2881,27 +3283,28 @@ def _probe_sub4_slot_layout(
     realized_bpe = (8.0 * float(payload_unaligned)) / float(max(1, total_elems))
 
     _, ortho_steps = _unwrap_ortho_chain(expr)
-    fp_payload = json.dumps(
-        {
-            "fmt": "sub4_v2",
-            "sub4_codec_name": codec_name,
-            "uses_fwht64": bool(uses_fwht64),
-            "ortho_steps": [[int(m), bool(inv)] for m, inv in ortho_steps],
-            "codec": repr(expr),
-            "trit5_sparse_scale_mul": _TRIT5_SPARSE_SCALE_MUL,
-            "lut2b_sparse_levels": list(_LUT2B_SPARSE_LEVELS),
-            "swar_tans_freqs": list(_SWAR_TANS_FREQS),
-            "stream_i8_levels": {str(k): list(v) for k, v in sorted(STREAM_I8_LEVELS.items())},
-            "shapes": [list(w1_sh), list(w3_sh), list(w2_sh)],
-            "offsets": {
-                "w1": [list(t) for t in so1],
-                "w3": [list(t) for t in so3],
-                "w2": [list(t) for t in so2],
-            },
-            "slot_bytes": slot_bytes,
+    fp_obj: dict[str, Any] = {
+        "fmt": "sub4_v2",
+        "sub4_codec_name": codec_name,
+        "uses_fwht64": bool(uses_fwht64),
+        "ortho_steps": [[int(m), bool(inv)] for m, inv in ortho_steps],
+        "codec": repr(expr),
+        "trit5_sparse_scale_mul": _TRIT5_SPARSE_SCALE_MUL,
+        "lut2b_sparse_levels": list(_LUT2B_SPARSE_LEVELS),
+        "swar_tans_freqs": list(_SWAR_TANS_FREQS),
+        "stream_i8_levels": {str(k): list(v) for k, v in sorted(STREAM_I8_LEVELS.items())},
+        "shapes": [list(w1_sh), list(w3_sh), list(w2_sh)],
+        "offsets": {
+            "w1": [list(t) for t in so1],
+            "w3": [list(t) for t in so3],
+            "w2": [list(t) for t in so2],
         },
-        sort_keys=True,
-    ).encode("utf-8")
+        "slot_bytes": slot_bytes,
+    }
+    if eff_copacked and proj_copack_specs is not None:
+        fp_obj["layout"] = layout_id
+        fp_obj["tile_specs"] = {p: sp.to_manifest_dict() for p, sp in proj_copack_specs.items()}
+    fp_payload = json.dumps(fp_obj, sort_keys=True).encode("utf-8")
     digest_full = hashlib.sha256(fp_payload).digest()
     return _Sub4SlotLayout(
         codec_expr=expr,
@@ -2918,6 +3321,9 @@ def _probe_sub4_slot_layout(
         slot_bytes=slot_bytes,
         codec_digest=digest_full[:16],
         codec_digest_hex=digest_full.hex(),
+        layout_id=layout_id,
+        copacked=eff_copacked,
+        proj_copack_specs=proj_copack_specs,
     )
 
 
@@ -3331,6 +3737,7 @@ class _AotLayerFile:
     codec_digest_hex: str
     realized_bpe: float
     expert_spans: tuple[tuple[int, int], ...]  # eid -> (file_offset, size)
+    layout_id: str = ""
 
 
 def load_aot_manifest(aot_cache_dir: str | Path) -> dict[str, Any]:
@@ -3463,6 +3870,16 @@ class AotFlatExpertArchive:
                 else:
                     spans = tuple((doff + e * rstride, slot_b) for e in range(nexp))
 
+                raw_layout = entry.get("layout")
+                if not raw_layout:
+                    if wm == "mxfp4_native":
+                        raw_layout = "mxfp4_native"
+                    else:
+                        top_lay = manifest.get("layout")
+                        if not top_lay and isinstance(manifest.get("sub4_layout"), dict):
+                            top_lay = manifest["sub4_layout"].get("layout")
+                        raw_layout = str(top_lay) if top_lay else SEPARATE_STREAMS_LAYOUT_ID
+
                 dst[lid] = _AotLayerFile(
                     layer_id=lid,
                     kind=kind,
@@ -3481,6 +3898,7 @@ class AotFlatExpertArchive:
                     codec_digest_hex=dig_hex,
                     realized_bpe=float(entry.get("realized_bpe", 0.0)),
                     expert_spans=spans,
+                    layout_id=str(raw_layout),
                 )
 
         try:
@@ -3514,6 +3932,16 @@ class AotFlatExpertArchive:
     @property
     def codec(self) -> str:
         return str(self._manifest.get("codec", self._manifest.get("sub4_codec", "")))
+
+    @property
+    def layout(self) -> str:
+        top = self._manifest.get("layout")
+        if top:
+            return str(top)
+        sub4_l = self._manifest.get("sub4_layout")
+        if isinstance(sub4_l, dict) and sub4_l.get("layout"):
+            return str(sub4_l["layout"])
+        return SEPARATE_STREAMS_LAYOUT_ID
 
     @property
     def sub4_sparse_k(self) -> int:
@@ -3568,6 +3996,7 @@ class AotFlatExpertArchive:
             "layer": lf.layer_id,
             "file": lf.path.name,
             "weight_mode": lf.weight_mode,
+            "layout": lf.layout_id,
             "codec": lf.codec_name,
             "fwht64": lf.uses_fwht64,
             "sparse_k": lf.sparse_k,
@@ -3682,6 +4111,7 @@ class AotFlatExpertArchive:
         return {
             "format": _AOT_FLAT_FORMAT,
             "version": _AOT_FLAT_VERSION,
+            "layout": self.layout,
             "codec": self.codec,
             "sub4_sparse_k": self.sub4_sparse_k,
             "fwht64": self.fwht64,
@@ -3696,6 +4126,7 @@ class AotFlatExpertArchive:
                     "stage": lf.layer_id,
                     "file": lf.path.name,
                     "weight_mode": lf.weight_mode,
+                    "layout": lf.layout_id,
                     "codec": lf.codec_name,
                     "fwht64": lf.uses_fwht64,
                     "sparse_k": lf.sparse_k,
@@ -3793,6 +4224,14 @@ class GpuMoESlabInfo:
     sub4_codec_name: str | None = None
     uses_fwht64: bool = False
     is_protected: bool = False
+    layout_id: str = ""
+
+    @property
+    def is_copacked(self) -> bool:
+        return (
+            self.layout_id == COPACKED_64X64_LAYOUT_ID
+            or (self.w1_stream_ptrs is not None and "copack" in self.w1_stream_ptrs)
+        )
 
 
 @dataclass(frozen=True)
@@ -3957,6 +4396,7 @@ class ExpertSub4Views:
     sub4_codec_name: str = ""
     uses_fwht64: bool = False
     is_protected: bool = False
+    layout_id: str = SEPARATE_STREAMS_LAYOUT_ID
 
     def proj_blob(self, proj: str) -> torch.Tensor:
         if proj == "w1":
@@ -4028,6 +4468,7 @@ class Safetensors1214MoECacheStats:
     layer0_mode: str = "same"
     protected_layers: tuple[int, ...] = ()
     realized_bpe: float = 0.0
+    sub4_layout: str | None = None
 
     @property
     def total_requests(self) -> int:
@@ -4091,6 +4532,7 @@ class Safetensors1214MoECacheStats:
             "layer0_mode": self.layer0_mode,
             "protected_layers": list(self.protected_layers),
             "realized_bpe": self.realized_bpe,
+            "sub4_layout": self.sub4_layout,
         }
 
 
@@ -4144,6 +4586,7 @@ class Safetensors1214MoECache:
         layer0_protect_bits: int | None = None,
         protected_layers: Sequence[int] = (0,),
         sub4_sparse_k: int = 2,
+        copacked: bool | None = None,
         io_backend: MoEIoBackendKind = "io_uring",
         aot_cache_dir: str | Path | None = None,
         min_vram_slots: int = 1,
@@ -4187,6 +4630,9 @@ class Safetensors1214MoECache:
             self._sub4_layout: _Sub4SlotLayout | None = None
             self._sub4_codec_name: str | None = None
             self._uses_fwht64: bool = False
+            self._copacked_req: bool | None = copacked
+            self._sub4_copacked: bool = False
+            self._sub4_layout_id: str | None = None
             self._fp4_lut_gpu: torch.Tensor | None = None
             self._fwht64_mat_gpu: torch.Tensor | None = None
             self._mxfp4_host_stage: torch.Tensor | None = None
@@ -4221,7 +4667,11 @@ class Safetensors1214MoECache:
                     self._fwht64_mat_gpu = _get_fwht64_matrix(
                         self.device, int(RAD_FWHT64_BASIS.rad_sign_mask), inverse=False
                     )
-                self._sub4_layout = self._probe_sub4_layout(expr, codec_name=codec_name, uses_fwht64=eff_fwht64)
+                self._sub4_layout = self._probe_sub4_layout(
+                    expr, codec_name=codec_name, uses_fwht64=eff_fwht64, copacked=copacked
+                )
+                self._sub4_copacked = self._sub4_layout.copacked
+                self._sub4_layout_id = self._sub4_layout.layout_id
                 self._slot_bytes: int = self._sub4_layout.slot_bytes
                 with torch.cuda.device(self.device), allow_compiler_frontend("sm120_moe_offload.fp4_lut"):
                     self._fp4_lut_gpu = torch.tensor(_FP4_E2M1_LUT_VALS, dtype=torch.float32, device=self.device)
@@ -4258,7 +4708,10 @@ class Safetensors1214MoECache:
                 else:
                     assert self._protected_codec_expr is not None
                     prot_lay = self._probe_sub4_layout(
-                        self._protected_codec_expr, codec_name="lut3b", uses_fwht64=self._uses_fwht64
+                        self._protected_codec_expr,
+                        codec_name="lut3b",
+                        uses_fwht64=self._uses_fwht64,
+                        copacked=copacked,
                     )
                     prot_slot_bytes = prot_lay.slot_bytes
                     child_wm = "sm120_sub4"
@@ -4317,6 +4770,7 @@ class Safetensors1214MoECache:
                     layer0_mode="same",
                     protected_layers=(),
                     sub4_sparse_k=int(sub4_sparse_k),
+                    copacked=copacked,
                     io_backend=io_backend,
                     aot_cache_dir=aot_cache_dir,
                     min_vram_slots=min(min_slots_i, prot_exps),
@@ -4396,18 +4850,32 @@ class Safetensors1214MoECache:
                                     f"Flat AOT manifest mismatch at {aot_root} layer {lid}: "
                                     f"num_experts={lf.num_experts}, expected {self._index.num_experts}"
                                 )
+                            if self.weight_mode == "sm120_sub4":
+                                assert self._sub4_layout is not None
+                                actual_lay = lf.layout_id or SEPARATE_STREAMS_LAYOUT_ID
+                                if actual_lay != self._sub4_layout.layout_id:
+                                    raise ValueError(
+                                        f"Flat AOT layout mismatch at {aot_root} layer {lid}: "
+                                        f"manifest has layout={actual_lay!r}, requested {self._sub4_layout.layout_id!r}"
+                                    )
                             if lf.slot_bytes != self._slot_bytes or lf.codec_digest != exp_digest:
                                 raise ValueError(
                                     f"Flat AOT manifest codec/layout mismatch at {aot_root} layer {lid}: "
-                                    f"manifest=(codec={lf.codec_name!r}, fwht64={lf.uses_fwht64}, "
+                                    f"manifest=(layout={lf.layout_id!r}, codec={lf.codec_name!r}, fwht64={lf.uses_fwht64}, "
                                     f"sparse_k={lf.sparse_k}, slot_bytes={lf.slot_bytes}, "
                                     f"digest={lf.codec_digest.hex()}), requested=(weight_mode={self.weight_mode!r}, "
-                                    f"codec={self._sub4_codec_name!r}, fwht64={self._uses_fwht64}, "
+                                    f"layout={self._sub4_layout_id!r}, codec={self._sub4_codec_name!r}, fwht64={self._uses_fwht64}, "
                                     f"slot_bytes={self._slot_bytes}, digest={exp_digest.hex()})"
                                 )
                         if not flat_arch.layers and self.weight_mode == "sm120_sub4":
                             assert self._sub4_layout is not None
                             m_sub4 = flat_arch.manifest.get("sub4_layout")
+                            m_lay = flat_arch.layout
+                            if m_lay != self._sub4_layout.layout_id:
+                                raise ValueError(
+                                    f"Flat AOT manifest layout mismatch at {aot_root}: "
+                                    f"manifest has layout={m_lay!r}, requested {self._sub4_layout.layout_id!r}"
+                                )
                             if isinstance(m_sub4, dict):
                                 m_dig = str(m_sub4.get("codec_digest_hex", ""))[:32]
                                 if m_dig and m_dig != self._sub4_layout.codec_digest.hex():
@@ -4425,8 +4893,9 @@ class Safetensors1214MoECache:
                     assert self._sub4_layout is not None
                     codec_tag = re.sub(r"[^a-zA-Z0-9_.-]+", "_", self._sub4_layout.sub4_codec_name or "custom")
                     fwht_tag = "fwht64" if self._sub4_layout.uses_fwht64 else "nofwht"
+                    lay_tag = "copack64" if self._sub4_layout.copacked else "sep"
                     self._aot_dir = (
-                        aot_root / f"sub4_{codec_tag}_{fwht_tag}_{self._sub4_layout.codec_digest_hex[:16]}"
+                        aot_root / f"sub4_{codec_tag}_{fwht_tag}_{lay_tag}_{self._sub4_layout.codec_digest_hex[:16]}"
                     )
                     self._aot_dir.mkdir(parents=True, exist_ok=True)
 
@@ -4500,6 +4969,7 @@ class Safetensors1214MoECache:
                                 w2_weight_offset=lay.tensor_offsets[4],
                                 w2_scale_offset=lay.tensor_offsets[5],
                                 is_protected=bool(self._is_protected_child),
+                                layout_id="mxfp4_native",
                             )
                     else:
                         assert self._sub4_layout is not None
@@ -4563,6 +5033,7 @@ class Safetensors1214MoECache:
                                 sub4_codec_name=slay.sub4_codec_name,
                                 uses_fwht64=slay.uses_fwht64,
                                 is_protected=bool(self._is_protected_child),
+                                layout_id=slay.layout_id,
                             )
             else:
                 self._vram_base_ptr = 0
@@ -4668,6 +5139,7 @@ class Safetensors1214MoECache:
         layer0_protect_bits: int | None = None,
         protected_layers: Sequence[int] = (0,),
         sub4_sparse_k: int = 2,
+        copacked: bool | None = None,
         io_backend: MoEIoBackendKind = "io_uring",
         aot_cache_dir: str | Path | None = None,
         min_vram_slots: int = 1,
@@ -4692,6 +5164,7 @@ class Safetensors1214MoECache:
             layer0_protect_bits=layer0_protect_bits,
             protected_layers=protected_layers,
             sub4_sparse_k=sub4_sparse_k,
+            copacked=copacked,
             io_backend=io_backend,
             aot_cache_dir=aot_cache_dir,
             min_vram_slots=min_vram_slots,
@@ -4708,6 +5181,7 @@ class Safetensors1214MoECache:
         *,
         codec_name: str,
         uses_fwht64: bool,
+        copacked: bool | None = None,
     ) -> _Sub4SlotLayout:
         return _probe_sub4_slot_layout(
             self._mxfp4_layout,
@@ -4716,6 +5190,7 @@ class Safetensors1214MoECache:
             uses_fwht64=uses_fwht64,
             device=self.device,
             fwht64_mat=self._fwht64_mat_gpu,
+            copacked=copacked,
         )
 
     def _check_open(self) -> None:
@@ -4777,6 +5252,14 @@ class Safetensors1214MoECache:
     @property
     def uses_fwht64(self) -> bool:
         return self._uses_fwht64
+
+    @property
+    def sub4_copacked(self) -> bool:
+        return self._sub4_copacked
+
+    @property
+    def sub4_layout_id(self) -> str | None:
+        return self._sub4_layout_id
 
     @property
     def layer0_mode(self) -> Layer0ProtectMode:
@@ -5400,6 +5883,7 @@ class Safetensors1214MoECache:
                             slay.codec_expr,
                             align_bytes=_ALIGN_BYTES,
                             fwht64_mat=self._fwht64_mat_gpu,
+                            copacked=slay.copacked,
                         )
                         del w_f32
                         exp_nb = slay.proj_nbytes[proj_nm]
@@ -5484,6 +5968,7 @@ class Safetensors1214MoECache:
             sub4_codec_name=slay.sub4_codec_name,
             uses_fwht64=slay.uses_fwht64,
             is_protected=bool(self._is_protected_child or (layer in self._protected_layer_set)),
+            layout_id=slay.layout_id,
         )
 
     def _validate_request(self, layer: int, expert_ids: Sequence[int]) -> tuple[int, list[int], list[int]]:
@@ -5860,6 +6345,7 @@ class Safetensors1214MoECache:
                     slay.codec_expr,
                     align_bytes=_ALIGN_BYTES,
                     fwht64_mat=self._fwht64_mat_gpu,
+                    copacked=slay.copacked,
                 )
                 del w_f32
                 exp_nb = slay.proj_nbytes[proj_nm]
@@ -6364,6 +6850,7 @@ class Safetensors1214MoECache:
             layer0_mode=self._layer0_mode,
             protected_layers=self._protected_layers,
             realized_bpe=self.realized_bpe,
+            sub4_layout=self._sub4_layout_id,
         )
 
     def reset_stats(self) -> None:
@@ -6461,6 +6948,8 @@ class Safetensors1214MoECache:
 
 __all__ = [
     "AotFlatExpertArchive",
+    "COPACKED_64X64_LAYOUT_ID",
+    "Copacked64x64TileLayout",
     "DEFAULT_AOT_CACHE_DIR",
     "ExpertByteSpan",
     "ExpertMxfp4Views",
@@ -6475,13 +6964,18 @@ __all__ = [
     "MoEOffloadStats",
     "MoEWeightMode",
     "Mxfp4WeightDtypeKind",
+    "SEPARATE_STREAMS_LAYOUT_ID",
     "SM120MoEOffloader",
     "Safetensors1214MoECache",
     "Safetensors1214MoECacheStats",
     "Sub4CodecKind",
+    "Sub4LayoutId",
     "VramExpertCache",
+    "can_copack_phase3_codec",
+    "copack_phase3_streams_64x64",
     "decode_mxfp4_tensor",
     "dequant_phase3_sub4_streams",
+    "describe_copacked_64x64_layout",
     "fwht64_rademacher_gpu",
     "load_aot_manifest",
     "measure_phase3_sub4_snr",
@@ -6494,4 +6988,5 @@ __all__ = [
     "remap_tile_tasks",
     "require_sm120_cuda",
     "resolve_phase3_sub4_codec_expr",
+    "uncopack_phase3_streams_64x64",
 ]

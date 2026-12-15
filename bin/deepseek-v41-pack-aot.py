@@ -40,10 +40,12 @@ import torch
 from mesh_compiler.basis_gauge_types import RAD_FWHT64_BASIS
 from mesh_compiler.eager_guard import allow_compiler_frontend
 from mesh_compiler.sm120_moe_offload import (
+    COPACKED_64X64_LAYOUT_ID,
     DEFAULT_AOT_CACHE_DIR,
     Layer0ProtectMode,
     MoEIoBackendKind,
     MoEWeightMode,
+    SEPARATE_STREAMS_LAYOUT_ID,
     Sub4CodecKind,
     _ALIGN_BYTES,
     _AOT_FLAT_FORMAT,
@@ -143,6 +145,8 @@ def _mxfp4_layout_to_dict(lay: _Mxfp4SlotLayout, dig_hex: str) -> dict[str, Any]
 
 def _sub4_layout_to_dict(slay: _Sub4SlotLayout, sparse_k: int) -> dict[str, Any]:
     return {
+        "layout": slay.layout_id,
+        "copacked": bool(slay.copacked),
         "sub4_codec_name": slay.sub4_codec_name,
         "uses_fwht64": bool(slay.uses_fwht64),
         "sparse_k": int(sparse_k) if "sparse" in slay.sub4_codec_name else 0,
@@ -152,6 +156,11 @@ def _sub4_layout_to_dict(slay: _Sub4SlotLayout, sparse_k: int) -> dict[str, Any]
             k: [[str(sn), int(so), int(sl)] for sn, so, sl in offs]
             for k, offs in slay.proj_stream_offsets.items()
         },
+        "tile_offsets": (
+            {k: sp.to_manifest_dict() for k, sp in slay.proj_copack_specs.items()}
+            if slay.proj_copack_specs is not None
+            else None
+        ),
         "w1_shape": list(slay.w1_shape),
         "w3_shape": list(slay.w3_shape),
         "w2_shape": list(slay.w2_shape),
@@ -226,6 +235,7 @@ def _build_layer_manifest_entry(
     *,
     rel_file: str,
     weight_mode: MoEWeightMode,
+    layout: str,
     codec_name: str,
     fwht64: bool,
     sparse_k: int,
@@ -240,6 +250,7 @@ def _build_layer_manifest_entry(
     return {
         "file": rel_file,
         "weight_mode": weight_mode,
+        "layout": layout,
         "codec": codec_name,
         "fwht64": bool(fwht64),
         "sparse_k": int(sparse_k),
@@ -289,6 +300,7 @@ def _pack_single_layer_on_device(
         codec_digest = mxfp4_digest
         codec_digest_hex = mxfp4_digest_hex
         codec_name = "mxfp4_native"
+        layer_layout = "mxfp4_native"
         uses_fwht64 = False
         eff_sparse_k = 0
         realized_bpe = _mxfp4_realized_bpe(mlay)
@@ -299,6 +311,7 @@ def _pack_single_layer_on_device(
         codec_digest = sub4_layout.codec_digest
         codec_digest_hex = sub4_layout.codec_digest_hex
         codec_name = sub4_layout.sub4_codec_name
+        layer_layout = sub4_layout.layout_id
         uses_fwht64 = bool(sub4_layout.uses_fwht64)
         eff_sparse_k = int(sparse_k) if "sparse" in codec_name else 0
         realized_bpe = float(sub4_layout.realized_bpe)
@@ -476,6 +489,7 @@ def _pack_single_layer_on_device(
                                     slay.codec_expr,
                                     align_bytes=_ALIGN_BYTES,
                                     fwht64_mat=fwht_mat_gpu,
+                                    copacked=slay.copacked,
                                 )
                                 del w_f32
                                 exp_nb = slay.proj_nbytes[proj_nm]
@@ -540,6 +554,7 @@ def _pack_single_layer_on_device(
     entry = _build_layer_manifest_entry(
         rel_file=out_path.name,
         weight_mode=weight_mode,
+        layout=layer_layout,
         codec_name=codec_name,
         fwht64=uses_fwht64,
         sparse_k=eff_sparse_k,
@@ -609,7 +624,11 @@ def _verify_packed_samples(
                         ].view(mlay.tensor_shapes[s_idx])
                         w_f32 = decode_mxfp4_tensor(w_gpu, s_gpu, out_dtype=torch.float32, lut_f32=fp4_lut)
                         blob, _ = pack_phase3_sub4_tensor(
-                            w_f32, sub4_layout.codec_expr, align_bytes=_ALIGN_BYTES, fwht64_mat=fwht_mat
+                            w_f32,
+                            sub4_layout.codec_expr,
+                            align_bytes=_ALIGN_BYTES,
+                            fwht64_mat=fwht_mat,
+                            copacked=sub4_layout.copacked,
                         )
                         poff = sub4_layout.proj_offsets[proj_nm]
                         pnb = sub4_layout.proj_nbytes[proj_nm]
@@ -665,6 +684,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="fwht64",
         action="store_false",
         help="Disable FWHT64 orthogonal rotation.",
+    )
+    p.add_argument(
+        "--copacked",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            f"Store Sub-4 experts in K-tile-major {COPACKED_64X64_LAYOUT_ID} layout "
+            "(default: enabled whenever N,K divisible by 64 and codec supports copacking; "
+            "pass --no-copacked for legacy separate streams)."
+        ),
     )
     p.add_argument(
         "--layer0-mode",
@@ -780,6 +809,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         mlay = main_index.mxfp4_layout
         mxfp4_dig, mxfp4_dig_hex = _mxfp4_layout_digest(mlay)
 
+        req_copacked: bool | None = args.copacked
         sub4_expr = resolve_phase3_sub4_codec_expr(
             codec_name,
             use_fwht64=use_fwht64,
@@ -791,6 +821,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             codec_name=codec_name,
             uses_fwht64=use_fwht64,
             device=devices[0],
+            copacked=req_copacked,
         )
 
         prot_sub4_layout: _Sub4SlotLayout | None = None
@@ -807,6 +838,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 codec_name="lut3b",
                 uses_fwht64=use_fwht64,
                 device=devices[0],
+                copacked=req_copacked,
             )
 
         manifest_path = aot_dir / "manifest.json"
@@ -816,8 +848,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             old_m = load_aot_manifest(aot_dir)
             old_sub4 = old_m.get("sub4_layout") or {}
             old_dig = str(old_sub4.get("codec_digest_hex", ""))
+            old_lay = str(old_m.get("layout") or old_sub4.get("layout") or SEPARATE_STREAMS_LAYOUT_ID)
             if (
-                old_m.get("codec") != codec_name
+                old_lay != sub4_layout.layout_id
+                or old_m.get("codec") != codec_name
                 or int(old_m.get("sub4_sparse_k", -1)) != (sparse_k if "sparse" in codec_name else 0)
                 or bool(old_m.get("fwht64")) != use_fwht64
                 or str(old_m.get("layer0_mode")) != layer0_mode
@@ -825,7 +859,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ):
                 raise ValueError(
                     f"Existing manifest at {manifest_path} has incompatible config "
-                    f"(codec={old_m.get('codec')!r}, sparse_k={old_m.get('sub4_sparse_k')}, "
+                    f"(layout={old_lay!r}, codec={old_m.get('codec')!r}, sparse_k={old_m.get('sub4_sparse_k')}, "
                     f"fwht64={old_m.get('fwht64')}, layer0_mode={old_m.get('layer0_mode')!r}); "
                     "pass --overwrite or choose a fresh --aot-cache-dir."
                 )
@@ -848,6 +882,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dig = mxfp4_dig
                 dig_hex = mxfp4_dig_hex
                 c_name = "mxfp4_native"
+                c_lay = "mxfp4_native"
                 c_fwht = False
                 c_spk = 0
                 c_bpe = _mxfp4_realized_bpe(mlay)
@@ -859,6 +894,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dig = prot_sub4_layout.codec_digest
                 dig_hex = prot_sub4_layout.codec_digest_hex
                 c_name = "lut3b"
+                c_lay = prot_sub4_layout.layout_id
                 c_fwht = use_fwht64
                 c_spk = 0
                 c_bpe = prot_sub4_layout.realized_bpe
@@ -869,6 +905,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dig = sub4_layout.codec_digest
                 dig_hex = sub4_layout.codec_digest_hex
                 c_name = codec_name
+                c_lay = sub4_layout.layout_id
                 c_fwht = use_fwht64
                 c_spk = sparse_k if "sparse" in codec_name else 0
                 c_bpe = sub4_layout.realized_bpe
@@ -895,6 +932,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 existing_layers[str(lid)] = _build_layer_manifest_entry(
                     rel_file=out_path.name,
                     weight_mode=wm,
+                    layout=c_lay,
                     codec_name=c_name,
                     fwht64=c_fwht,
                     sparse_k=c_spk,
@@ -918,6 +956,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     slot_b_m = mtp_index.mxfp4_layout.slot_bytes
                     dig_m, dig_hex_m = _mxfp4_layout_digest(mtp_index.mxfp4_layout)
                     c_name_m = "mxfp4_native"
+                    c_lay_m = "mxfp4_native"
                     c_fwht_m = False
                     c_spk_m = 0
                     c_bpe_m = _mxfp4_realized_bpe(mtp_index.mxfp4_layout)
@@ -929,6 +968,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             codec_name=codec_name,
                             uses_fwht64=use_fwht64,
                             device=devices[0],
+                            copacked=req_copacked,
                         )
                     else:
                         slay_m = sub4_layout
@@ -937,6 +977,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     dig_m = slay_m.codec_digest
                     dig_hex_m = slay_m.codec_digest_hex
                     c_name_m = codec_name
+                    c_lay_m = slay_m.layout_id
                     c_fwht_m = use_fwht64
                     c_spk_m = sparse_k if "sparse" in codec_name else 0
                     c_bpe_m = slay_m.realized_bpe
@@ -963,6 +1004,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     existing_mtp[str(sid)] = _build_layer_manifest_entry(
                         rel_file=out_path_m.name,
                         weight_mode=wm_m,
+                        layout=c_lay_m,
                         codec_name=c_name_m,
                         fwht64=c_fwht_m,
                         sparse_k=c_spk_m,
@@ -988,6 +1030,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         manifest_obj: dict[str, Any] = {
             "format": _AOT_FLAT_FORMAT,
             "version": _AOT_FLAT_VERSION,
+            "layout": sub4_layout.layout_id,
+            "copacked": bool(sub4_layout.copacked),
             "page_align_bytes": _AOT_PAGE_ALIGN,
             "slot_align_bytes": _ALIGN_BYTES,
             "checkpoint_dir": str(ckpt_dir),
@@ -1004,6 +1048,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             "mtp_mode": str(args.mtp_mode),
             "mtp_num_layers": int(len(mtp_index.layers)) if mtp_index is not None else len(existing_mtp),
             "mtp_num_experts": int(mtp_index.num_experts) if mtp_index is not None else 128,
+            "tile_offsets": (
+                {k: sp.to_manifest_dict() for k, sp in sub4_layout.proj_copack_specs.items()}
+                if sub4_layout.proj_copack_specs is not None
+                else None
+            ),
             "mxfp4_layout": _mxfp4_layout_to_dict(mlay, mxfp4_dig_hex),
             "sub4_layout": _sub4_layout_to_dict(sub4_layout, sparse_k),
             "protected_sub4_layout": (
@@ -1099,6 +1148,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         summary = {
             "aot_cache_dir": str(aot_dir),
             "manifest_path": str(manifest_path),
+            "layout": sub4_layout.layout_id,
+            "copacked": bool(sub4_layout.copacked),
             "codec": codec_name,
             "sub4_sparse_k": manifest_obj["sub4_sparse_k"],
             "fwht64": use_fwht64,

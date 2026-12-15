@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
+import inspect
 import json
 import math
 from pathlib import Path
@@ -956,6 +957,10 @@ def format_chat_prompt(prompt: str, *, thinking_mode: Literal["chat", "thinking"
     raise ValueError(f"Unsupported thinking_mode={thinking_mode!r}; expected 'chat' or 'thinking'")
 
 
+def _grouped_moe_emitter_accepts_copacked(fn: Any) -> bool:
+    return "copacked" in inspect.signature(fn).parameters
+
+
 class DeepSeekV41Flash1214Runner:
     """Full 40-layer DeepSeek-V4.1-Flash-1214 100% compiler-emitted zero-float-dequant SM 120 engine."""
 
@@ -970,12 +975,14 @@ class DeepSeekV41Flash1214Runner:
         use_fwht64: bool | None = None,
         layer0_mode: Layer0Mode = "mxfp4_native",
         sub4_sparse_k: int = 2,
+        sub4_copacked: bool | None = None,
         kv_cache_mode: KvCacheMode = "nvfp4",
         use_dspark: bool = False,
         dspark_weight_mode: WeightMode = "sm120_sub4",
         dspark_sub4_codec: str = "trit5_sparse_outlier",
         dspark_sub4_sparse_k: int = 2,
         dspark_fwht64: bool = True,
+        dspark_copacked: bool | None = None,
         dspark_confidence_threshold: float | None = None,
         dspark_ram_offload: bool = False,
         vram_expert_gb: float = 18.0,
@@ -1037,12 +1044,16 @@ class DeepSeekV41Flash1214Runner:
             self.use_fwht64 = False
             self.layer0_mode = "mxfp4_native"
         self.sub4_sparse_k = int(sub4_sparse_k)
+        self._sub4_copacked_req: bool | None = sub4_copacked
+        self.sub4_copacked: bool = False
+        self.sub4_layout_id: str | None = None
         self.kv_cache_mode: KvCacheMode = kv_cache_mode
         self.use_dspark = bool(use_dspark)
         self.dspark_weight_mode: WeightMode = dspark_weight_mode
         self.dspark_sub4_codec = str(dspark_sub4_codec)
         self.dspark_sub4_sparse_k = int(dspark_sub4_sparse_k)
         self.dspark_fwht64 = bool(dspark_fwht64)
+        self._dspark_copacked_req: bool | None = dspark_copacked if dspark_copacked is not None else sub4_copacked
         self.dspark_confidence_threshold = dspark_confidence_threshold
         self.dspark_ram_offload = bool(dspark_ram_offload)
         self.aot_cache_dir = None if aot_cache_dir is None else Path(aot_cache_dir)
@@ -1152,8 +1163,12 @@ class DeepSeekV41Flash1214Runner:
                         open_kwargs["layer0_mode"] = self.layer0_mode if dev_protected else "same"
                         open_kwargs["protected_layers"] = dev_protected
                         open_kwargs["sub4_sparse_k"] = self.sub4_sparse_k
+                        open_kwargs["copacked"] = self._sub4_copacked_req
                     cache = Safetensors1214MoECache.open(self.checkpoint_dir, **open_kwargs)
                     self.moe_caches[dev] = cache
+                    if self.weight_mode == "sm120_sub4" and self.sub4_layout_id is None:
+                        self.sub4_copacked = bool(getattr(cache, "sub4_copacked", False))
+                        self.sub4_layout_id = getattr(cache, "sub4_layout_id", None)
 
                 # 3. JIT-compile & strictly PTX-audit ALL SM 120 zero-float-dequant kernels per GPU.
                 self._compile_and_audit_kernels()
@@ -1191,6 +1206,7 @@ class DeepSeekV41Flash1214Runner:
                         mtp_sub4_codec=self.dspark_sub4_codec,
                         mtp_sub4_sparse_k=self.dspark_sub4_sparse_k,
                         mtp_fwht64=self.dspark_fwht64,
+                        mtp_copacked=self._dspark_copacked_req,
                         aot_cache_dir=aot_cache_dir,
                         zero_bf16_wire=True,
                         max_seq_len=self.max_seq_len,
@@ -1293,38 +1309,63 @@ class DeepSeekV41Flash1214Runner:
 
         codec_tag = self.resolved_sub4_codec or f"{self.sub4_bits}b"
         fwht_tag = "_fwht64" if self.use_fwht64 else ""
-        src_gw13_sub4: Sm120JitKernelSource | None = (
-            emit_sm120_moe_grouped_w13_swiglu_cuda(
-                weight_kind="sub4", weight_codec=sub4_codec_expr, swiglu_limit=cfg.swiglu_limit,
-                fwht64_act=self.use_fwht64, kernel_name=f"ds1214_moe_grouped_w13_{codec_tag}{fwht_tag}",
-            )
-            if self.weight_mode == "sm120_sub4"
-            else None
+        bulk_copacked = any(bool(getattr(c, "sub4_copacked", False)) for c in self.moe_caches.values())
+        prot_copacked = any(
+            bool(getattr(getattr(c, "_protected_cache", None), "sub4_copacked", False))
+            for c in self.moe_caches.values()
         )
-        src_gw2_sub4: Sm120JitKernelSource | None = (
-            emit_sm120_moe_grouped_w2_reduce_cuda(
-                weight_kind="sub4", weight_codec=sub4_codec_expr, out_mode="i8",
-                fwht64_act=self.use_fwht64, kernel_name=f"ds1214_moe_grouped_w2_{codec_tag}{fwht_tag}_i8",
-            )
-            if self.weight_mode == "sm120_sub4"
-            else None
-        )
-        src_gw13_prot: Sm120JitKernelSource | None = (
-            emit_sm120_moe_grouped_w13_swiglu_cuda(
-                weight_kind="sub4", weight_codec=protected_codec_expr, swiglu_limit=cfg.swiglu_limit,
-                fwht64_act=self.use_fwht64, kernel_name=f"ds1214_moe_grouped_w13_prot_{self.layer0_mode}{fwht_tag}",
-            )
-            if (self.weight_mode == "sm120_sub4" and protected_codec_expr is not None)
-            else None
-        )
-        src_gw2_prot: Sm120JitKernelSource | None = (
-            emit_sm120_moe_grouped_w2_reduce_cuda(
-                weight_kind="sub4", weight_codec=protected_codec_expr, out_mode="i8",
-                fwht64_act=self.use_fwht64, kernel_name=f"ds1214_moe_grouped_w2_prot_{self.layer0_mode}{fwht_tag}_i8",
-            )
-            if (self.weight_mode == "sm120_sub4" and protected_codec_expr is not None)
-            else None
-        )
+        accepts_copacked_w13 = _grouped_moe_emitter_accepts_copacked(emit_sm120_moe_grouped_w13_swiglu_cuda)
+        accepts_copacked_w2 = _grouped_moe_emitter_accepts_copacked(emit_sm120_moe_grouped_w2_reduce_cuda)
+        copack_tag = "_copack" if (bulk_copacked and accepts_copacked_w13 and accepts_copacked_w2) else ""
+        prot_copack_tag = "_copack" if (prot_copacked and accepts_copacked_w13 and accepts_copacked_w2) else ""
+
+        src_gw13_sub4: Sm120JitKernelSource | None = None
+        src_gw2_sub4: Sm120JitKernelSource | None = None
+        if self.weight_mode == "sm120_sub4":
+            gw13_sub4_kw: dict[str, Any] = {
+                "weight_kind": "sub4",
+                "weight_codec": sub4_codec_expr,
+                "swiglu_limit": cfg.swiglu_limit,
+                "fwht64_act": self.use_fwht64,
+                "kernel_name": f"ds1214_moe_grouped_w13_{codec_tag}{fwht_tag}{copack_tag}",
+            }
+            if accepts_copacked_w13:
+                gw13_sub4_kw["copacked"] = bulk_copacked
+            gw2_sub4_kw: dict[str, Any] = {
+                "weight_kind": "sub4",
+                "weight_codec": sub4_codec_expr,
+                "out_mode": "i8",
+                "fwht64_act": self.use_fwht64,
+                "kernel_name": f"ds1214_moe_grouped_w2_{codec_tag}{fwht_tag}{copack_tag}_i8",
+            }
+            if accepts_copacked_w2:
+                gw2_sub4_kw["copacked"] = bulk_copacked
+            src_gw13_sub4 = emit_sm120_moe_grouped_w13_swiglu_cuda(**gw13_sub4_kw)
+            src_gw2_sub4 = emit_sm120_moe_grouped_w2_reduce_cuda(**gw2_sub4_kw)
+
+        src_gw13_prot: Sm120JitKernelSource | None = None
+        src_gw2_prot: Sm120JitKernelSource | None = None
+        if self.weight_mode == "sm120_sub4" and protected_codec_expr is not None:
+            gw13_prot_kw: dict[str, Any] = {
+                "weight_kind": "sub4",
+                "weight_codec": protected_codec_expr,
+                "swiglu_limit": cfg.swiglu_limit,
+                "fwht64_act": self.use_fwht64,
+                "kernel_name": f"ds1214_moe_grouped_w13_prot_{self.layer0_mode}{fwht_tag}{prot_copack_tag}",
+            }
+            if accepts_copacked_w13:
+                gw13_prot_kw["copacked"] = prot_copacked
+            gw2_prot_kw: dict[str, Any] = {
+                "weight_kind": "sub4",
+                "weight_codec": protected_codec_expr,
+                "out_mode": "i8",
+                "fwht64_act": self.use_fwht64,
+                "kernel_name": f"ds1214_moe_grouped_w2_prot_{self.layer0_mode}{fwht_tag}{prot_copack_tag}_i8",
+            }
+            if accepts_copacked_w2:
+                gw2_prot_kw["copacked"] = prot_copacked
+            src_gw13_prot = emit_sm120_moe_grouped_w13_swiglu_cuda(**gw13_prot_kw)
+            src_gw2_prot = emit_sm120_moe_grouped_w2_reduce_cuda(**gw2_prot_kw)
 
         src_i8_pc_i32 = emit_sm120_i8_perchannel_gemm_cuda(
             out_mode="i32", bm=16, i32_frac_bits=16, kernel_name="ds1214_i8_pc_i32"
@@ -1507,6 +1548,8 @@ class DeepSeekV41Flash1214Runner:
             "zero_bf16_hot_path": True,
             "phase3_codec": self.resolved_sub4_codec,
             "use_fwht64": self.use_fwht64,
+            "sub4_copacked": self.sub4_copacked,
+            "sub4_layout": self.sub4_layout_id,
             "layer0_mode": self.layer0_mode,
             "dspark_enabled": self.use_dspark,
             "kernels_audited": len(audited_entries),
@@ -3636,6 +3679,8 @@ class DeepSeekV41Flash1214Runner:
             "sub4_bits": self.sub4_bits if self.weight_mode == "sm120_sub4" else None,
             "sub4_codec": self.resolved_sub4_codec,
             "use_fwht64": self.use_fwht64,
+            "sub4_copacked": self.sub4_copacked if self.weight_mode == "sm120_sub4" else False,
+            "sub4_layout": self.sub4_layout_id if self.weight_mode == "sm120_sub4" else None,
             "layer0_mode": self.layer0_mode,
             "kv_cache_mode": self.kv_cache_mode,
             "dspark_enabled": self.use_dspark,
@@ -3765,8 +3810,8 @@ def _print_report(result: dict[str, Any], *, label: str = "") -> None:
     print(f"DeepSeek-V4.1-Flash-1214 SM 120 Zero-Float-Dequant Run Summary{hdr}")
     print("=" * 78)
     mode_str = (
-        f"{result['weight_mode']} (codec={result['sub4_codec']}, fwht64={result['use_fwht64']}, "
-        f"layer0={result['layer0_mode']})"
+        f"{result['weight_mode']} (codec={result['sub4_codec']}, layout={result.get('sub4_layout')}, "
+        f"fwht64={result['use_fwht64']}, layer0={result['layer0_mode']})"
         if result["weight_mode"] == "sm120_sub4"
         else result["weight_mode"]
     )
@@ -3873,12 +3918,24 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--fwht64", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--layer0-mode", type=str, choices=("mxfp4_native", "lut3b", "same"), default="mxfp4_native")
     p.add_argument("--sub4-sparse-k", type=int, default=2)
+    p.add_argument(
+        "--sub4-copacked",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use copacked_64x64_v1 layout for Sub-4 experts (default: auto-enabled when N,K % 64 == 0).",
+    )
     p.add_argument("--kv-cache-mode", type=str, choices=("nvfp4", "bf16"), default="nvfp4")
     p.add_argument("--dspark", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--dspark-weight-mode", type=str, choices=("mxfp4_native", "sm120_sub4"), default="sm120_sub4")
     p.add_argument("--dspark-sub4-codec", type=str, choices=_ALL_SUB4_CODECS, default="trit5_sparse_outlier")
     p.add_argument("--dspark-sub4-sparse-k", type=int, default=2)
     p.add_argument("--dspark-fwht64", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--dspark-copacked",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use copacked_64x64_v1 layout for DSpark MTP Sub-4 experts (default: inherits --sub4-copacked / auto).",
+    )
     p.add_argument("--dspark-confidence-threshold", type=float, default=None)
     p.add_argument("--dspark-ram-offload", action="store_true")
     p.add_argument("--devices", type=str, default="0,1")
@@ -3911,12 +3968,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         use_fwht64=args.fwht64,
         layer0_mode=args.layer0_mode,
         sub4_sparse_k=args.sub4_sparse_k,
+        sub4_copacked=args.sub4_copacked,
         kv_cache_mode=args.kv_cache_mode,
         use_dspark=bool(args.dspark),
         dspark_weight_mode=args.dspark_weight_mode,
         dspark_sub4_codec=args.dspark_sub4_codec,
         dspark_sub4_sparse_k=args.dspark_sub4_sparse_k,
         dspark_fwht64=bool(args.dspark_fwht64),
+        dspark_copacked=args.dspark_copacked,
         dspark_confidence_threshold=args.dspark_confidence_threshold,
         dspark_ram_offload=bool(args.dspark_ram_offload),
         vram_expert_gb=args.vram_expert_gb,

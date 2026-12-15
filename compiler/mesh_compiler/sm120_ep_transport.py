@@ -30,12 +30,15 @@ import ctypes
 from dataclasses import dataclass
 import errno
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
 import queue
 import socket
 import struct
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Literal
@@ -152,6 +155,265 @@ assert _W_SLICE_REQ_STRUCT.size == 16
 
 _CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED: int = 704
 _SO_BUSY_POLL: int = int(getattr(socket, "SO_BUSY_POLL", 46))
+
+_EP4_C_SRC_PATH: Path = Path(__file__).resolve().parent / "csrc" / "sm120_ep4_transport.c"
+_EP4_C_LIB_LOCK = threading.Lock()
+_EP4_C_LIB_CACHE: dict[Path, tuple[ctypes.CDLL, Path]] = {}
+
+_EP4_C_ROLE_COORDINATOR: int = 0
+_EP4_C_ROLE_WORKER: int = 1
+
+_EP4_C_OK: int = 0
+_EP4_C_ERR_EOF: int = 1
+_EP4_C_ERR_SYS: int = 2
+_EP4_C_ERR_PROTO: int = 3
+_EP4_C_ERR_NEED_GROW: int = 4
+_EP4_C_ERR_CUDA: int = 5
+_EP4_C_ERR_CLOSED: int = 6
+_EP4_C_ERR_MISMATCH: int = 7
+
+DEFAULT_EP4_C_BUSY_SPIN_US: int = 5000
+
+
+class _Ep4DispatchAsyncReq(ctypes.Structure):
+    _fields_ = [
+        ("seq_id", ctypes.c_uint32),
+        ("layer", ctypes.c_int32),
+        ("m_tokens", ctypes.c_uint32),
+        ("dim", ctypes.c_uint32),
+        ("topk", ctypes.c_uint16),
+        ("force_roundtrip", ctypes.c_uint16),
+        ("rem_lo", ctypes.c_int32),
+        ("rem_hi", ctypes.c_int32),
+        ("target_dev_idx", ctypes.c_int32),
+        ("_pad0", ctypes.c_int32),
+        ("d2h_done_ev", ctypes.c_uint64),
+        ("x_i8_ptr", ctypes.c_uint64),
+        ("x_sc_ptr", ctypes.c_uint64),
+        ("idx_ptr", ctypes.c_uint64),
+        ("w_ptr", ctypes.c_uint64),
+        ("y_i8_ptr", ctypes.c_uint64),
+        ("y_sc_ptr", ctypes.c_uint64),
+        ("dst_gpu_y_i8_ptr", ctypes.c_uint64),
+        ("dst_gpu_y_sc_ptr", ctypes.c_uint64),
+        ("h2d_stream", ctypes.c_uint64),
+        ("h2d_done_ev", ctypes.c_uint64),
+    ]
+
+
+class _Ep4CombineResult(ctypes.Structure):
+    _fields_ = [
+        ("status", ctypes.c_int32),
+        ("err_code", ctypes.c_int32),
+        ("seq_id", ctypes.c_uint32),
+        ("layer", ctypes.c_int32),
+        ("m_tokens", ctypes.c_uint32),
+        ("has_output", ctypes.c_uint32),
+        ("skipped_empty", ctypes.c_uint32),
+        ("_pad0", ctypes.c_uint32),
+        ("worker_compute_ms", ctypes.c_float),
+        ("_pad1", ctypes.c_float),
+        ("tx_bytes", ctypes.c_uint64),
+        ("rx_bytes", ctypes.c_uint64),
+        ("rail0_bytes", ctypes.c_uint64),
+        ("rail1_bytes", ctypes.c_uint64),
+        ("io_done_ns", ctypes.c_uint64),
+    ]
+
+
+class _Ep4WorkerRecvResult(ctypes.Structure):
+    _fields_ = [
+        ("status", ctypes.c_int32),
+        ("err_code", ctypes.c_int32),
+        ("msg_type", ctypes.c_uint8),
+        ("_pad0", ctypes.c_uint8),
+        ("flags", ctypes.c_uint16),
+        ("seq_id", ctypes.c_uint32),
+        ("layer", ctypes.c_int32),
+        ("m_tokens", ctypes.c_uint32),
+        ("dim", ctypes.c_uint32),
+        ("topk", ctypes.c_uint16),
+        ("_pad1", ctypes.c_uint16),
+        ("rank2_count", ctypes.c_uint32),
+        ("rank3_count", ctypes.c_uint32),
+        ("rx_bytes", ctypes.c_uint64),
+        ("rail0_bytes", ctypes.c_uint64),
+        ("rail1_bytes", ctypes.c_uint64),
+    ]
+
+
+class _Ep4SendStats(ctypes.Structure):
+    _fields_ = [
+        ("status", ctypes.c_int32),
+        ("err_code", ctypes.c_int32),
+        ("tx_bytes", ctypes.c_uint64),
+        ("rail0_bytes", ctypes.c_uint64),
+        ("rail1_bytes", ctypes.c_uint64),
+    ]
+
+
+def _bind_ep4_c_lib(lib: ctypes.CDLL) -> None:
+    vp = ctypes.c_void_p
+    ci = ctypes.c_int
+    c32 = ctypes.c_int32
+    u8 = ctypes.c_uint8
+    u16 = ctypes.c_uint16
+    u32 = ctypes.c_uint32
+    u64 = ctypes.c_uint64
+    cf = ctypes.c_float
+
+    lib.ep4_c_configure_socket.argtypes = [ci, ci, ci, ci]
+    lib.ep4_c_configure_socket.restype = ci
+
+    lib.ep4_c_now_ns.argtypes = []
+    lib.ep4_c_now_ns.restype = u64
+
+    lib.ep4_c_create.argtypes = [ci, ci, ci, u32, u32, u64, u64, u64, u64, u64]
+    lib.ep4_c_create.restype = vp
+
+    lib.ep4_c_destroy.argtypes = [vp]
+    lib.ep4_c_destroy.restype = None
+
+    lib.ep4_c_wait_tx_free.argtypes = [vp]
+    lib.ep4_c_wait_tx_free.restype = None
+
+    lib.ep4_c_submit_dispatch_async.argtypes = [vp, ctypes.POINTER(_Ep4DispatchAsyncReq)]
+    lib.ep4_c_submit_dispatch_async.restype = ci
+
+    lib.ep4_c_wait_combine_async.argtypes = [vp, ctypes.POINTER(_Ep4CombineResult)]
+    lib.ep4_c_wait_combine_async.restype = ci
+
+    lib.ep4_c_send_dispatch.argtypes = [
+        vp, u32, c32, u32, u32, u16, u64, u64, u64, u64, ctypes.POINTER(_Ep4SendStats),
+    ]
+    lib.ep4_c_send_dispatch.restype = ci
+
+    lib.ep4_c_wait_combine.argtypes = [
+        vp, u32, c32, u32, u32, u64, u64, ctypes.POINTER(_Ep4CombineResult),
+    ]
+    lib.ep4_c_wait_combine.restype = ci
+
+    lib.ep4_c_recv_dispatch.argtypes = [
+        vp, u32, u32, u16, u64, u64, u64, u64,
+        c32, c32, c32, c32,
+        ctypes.POINTER(c32), ctypes.POINTER(c32), u32,
+        ctypes.POINTER(_Ep4WorkerRecvResult),
+    ]
+    lib.ep4_c_recv_dispatch.restype = ci
+
+    lib.ep4_c_recv_dispatch_body.argtypes = [
+        vp, u8, u16, u32, u32, u32, u16, u64, u64, u64, u64,
+        c32, c32, c32, c32,
+        ctypes.POINTER(c32), ctypes.POINTER(c32), u32,
+        ctypes.POINTER(_Ep4WorkerRecvResult),
+    ]
+    lib.ep4_c_recv_dispatch_body.restype = ci
+
+    lib.ep4_c_send_combine.argtypes = [
+        vp, u32, c32, u32, u32, u16, u32, cf, u64, u64, u64, ctypes.POINTER(_Ep4SendStats),
+    ]
+    lib.ep4_c_send_combine.restype = ci
+
+    lib.ep4_c_ping_roundtrip.argtypes = [
+        vp, u32, u32, u32, u16, u64, u64, u64, u64, ctypes.POINTER(ci),
+    ]
+    lib.ep4_c_ping_roundtrip.restype = ci
+
+    lib.ep4_c_send_pong.argtypes = [
+        vp, u32, u32, u32, u16, u64, u64, ctypes.POINTER(ci),
+    ]
+    lib.ep4_c_send_pong.restype = ci
+
+
+def get_sm120_ep4_c_lib() -> tuple[ctypes.CDLL, Path]:
+    """Auto-compile ``csrc/sm120_ep4_transport.c`` via ``gcc`` and load its shared library.
+
+    Fails loudly if ``gcc`` or Linux is unavailable — zero silent fallback to Python sockets.
+    """
+    if not sys.platform.startswith("linux"):
+        raise NotImplementedError(
+            f"TODO: SM 120 EP4 C busy-poll transport requires Linux; got platform {sys.platform!r}."
+        )
+    if not _EP4_C_SRC_PATH.is_file():
+        raise FileNotFoundError(f"Missing EP4 C transport source: {_EP4_C_SRC_PATH}")
+
+    src_bytes = _EP4_C_SRC_PATH.read_bytes()
+    digest = hashlib.sha256(src_bytes).hexdigest()[:16]
+    so_path = Path(f"/tmp/mesh_ep4_c_{digest}.so")
+
+    with _EP4_C_LIB_LOCK:
+        cached = _EP4_C_LIB_CACHE.get(so_path)
+        if cached is not None and so_path.is_file():
+            return cached
+
+        if not so_path.is_file():
+            tmp_so = Path(f"/tmp/.mesh_ep4_c_{digest}.{os.getpid()}.{threading.get_ident()}.so.tmp")
+            cmd = [
+                "gcc",
+                "-O3",
+                "-march=native",
+                "-shared",
+                "-fPIC",
+                str(_EP4_C_SRC_PATH),
+                "-o",
+                str(tmp_so),
+                "-lpthread",
+            ]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            except FileNotFoundError as exc:
+                raise RuntimeError(
+                    "gcc is required to compile sm120_ep4_transport.c; refusing silent fallback to Python sockets."
+                ) from exc
+            if proc.returncode != 0:
+                tmp_so.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"Failed to compile {_EP4_C_SRC_PATH} (rc={proc.returncode}):\n"
+                    f"cmd={' '.join(cmd)}\nstderr={proc.stderr.strip()}"
+                )
+            os.replace(tmp_so, so_path)
+
+        lib = ctypes.CDLL(str(so_path))
+        _bind_ep4_c_lib(lib)
+        _EP4_C_LIB_CACHE[so_path] = (lib, so_path)
+        return lib, so_path
+
+
+def _resolve_libcudart_fn_ptrs() -> tuple[int, int, int, int, int]:
+    lib = get_libcudart()
+    names = (
+        "cudaSetDevice",
+        "cudaEventQuery",
+        "cudaEventSynchronize",
+        "cudaEventRecord",
+        "cudaMemcpyAsync",
+    )
+    ptrs: list[int] = []
+    for nm in names:
+        fn = getattr(lib, nm, None)
+        if fn is None:
+            raise RuntimeError(f"libcudart missing required symbol {nm!r} for C EP4 transport")
+        addr = ctypes.cast(fn, ctypes.c_void_p).value
+        if not addr:
+            raise RuntimeError(f"libcudart symbol {nm!r} resolved to NULL")
+        ptrs.append(int(addr))
+    return (ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4])
+
+
+def _raise_ep4_c_error(op_name: str, rc: int, err_code: int) -> None:
+    if rc == _EP4_C_ERR_EOF:
+        raise ConnectionError(f"{op_name}: peer closed EP4 socket (EOF)")
+    if rc == _EP4_C_ERR_CLOSED:
+        raise ConnectionError(f"{op_name}: EP4 transport closed")
+    if rc == _EP4_C_ERR_SYS:
+        msg = os.strerror(err_code) if err_code > 0 else f"errno={err_code}"
+        raise ConnectionError(f"{op_name}: socket I/O error: {msg} (errno={err_code})")
+    if rc == _EP4_C_ERR_CUDA:
+        check_cuda_rc(err_code, f"{op_name} (C transport CUDA)", lib=get_libcudart())
+        raise RuntimeError(f"{op_name}: CUDA error in C transport (rc={err_code})")
+    if rc == _EP4_C_ERR_MISMATCH:
+        raise RuntimeError(f"{op_name}: EP4 packet header mismatch (err={err_code})")
+    raise RuntimeError(f"{op_name}: EP4 C transport error rc={rc}, err_code={err_code}")
 
 
 def _tensor_u8_memoryview(tensor: torch.Tensor) -> memoryview:
@@ -372,6 +634,7 @@ class Ep4TransportStats:
     ep_rtt_min_ms: float
     ep_rtt_avg_ms: float
     dual_rail_enabled: bool
+    c_transport_enabled: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -389,11 +652,12 @@ class Ep4TransportStats:
             "ep_rtt_min_ms": round(self.ep_rtt_min_ms, 4),
             "ep_rtt_avg_ms": round(self.ep_rtt_avg_ms, 4),
             "dual_rail_enabled": self.dual_rail_enabled,
+            "c_transport_enabled": self.c_transport_enabled,
         }
 
 
 class Ep4RemoteDispatchRequest:
-    """Async handle returned by ``SM120Ep4NodeTransport.dispatch_remote_async``."""
+    """Async handle returned by ``SM120Ep4NodeTransport.dispatch_remote_async`` (backed by C pthread engine)."""
 
     def __init__(
         self,
@@ -403,7 +667,10 @@ class Ep4RemoteDispatchRequest:
         layer: int,
         m_tokens: int,
         dim: int,
-        dispatch_t0: float,
+        dispatch_t0_ns: int,
+        out_i8: torch.Tensor,
+        out_sc: torch.Tensor,
+        h2d_event: torch.cuda.Event,
         skipped_empty: bool = False,
     ) -> None:
         self._transport = transport
@@ -411,48 +678,29 @@ class Ep4RemoteDispatchRequest:
         self.layer = int(layer)
         self.m_tokens = int(m_tokens)
         self.dim = int(dim)
-        self._dispatch_t0 = float(dispatch_t0)
+        self._dispatch_t0_ns = int(dispatch_t0_ns)
         self._skipped_empty = bool(skipped_empty)
-        self._done_ev = threading.Event()
         self._error: BaseException | None = None
         self._has_output: bool = False
-        self._h2d_event: torch.cuda.Event | None = None
-        self._out_i8: torch.Tensor | None = None
-        self._out_sc: torch.Tensor | None = None
+        self._h2d_event: torch.cuda.Event | None = h2d_event
+        self._out_i8: torch.Tensor | None = out_i8
+        self._out_sc: torch.Tensor | None = out_sc
         self._worker_compute_ms: float = 0.0
-        self._io_done_t: float = dispatch_t0
-        self._waited: bool = False
-        if skipped_empty:
-            self._done_ev.set()
+        self._waited: bool = bool(skipped_empty)
+
+    def _ensure_waited(self) -> None:
+        if self._waited:
+            if self._error is not None:
+                raise self._error
+            return
+        self._transport._complete_c_dispatch_request(self)
+        if self._error is not None:
+            raise self._error
 
     @property
     def has_output(self) -> bool:
-        self._done_ev.wait()
-        if self._error is not None:
-            raise self._error
+        self._ensure_waited()
         return self._has_output
-
-    def _complete_ok(
-        self,
-        *,
-        has_output: bool,
-        out_i8: torch.Tensor | None,
-        out_sc: torch.Tensor | None,
-        h2d_event: torch.cuda.Event | None,
-        worker_compute_ms: float,
-        io_done_t: float,
-    ) -> None:
-        self._has_output = bool(has_output)
-        self._out_i8 = out_i8
-        self._out_sc = out_sc
-        self._h2d_event = h2d_event
-        self._worker_compute_ms = float(worker_compute_ms)
-        self._io_done_t = float(io_done_t)
-        self._done_ev.set()
-
-    def _complete_error(self, exc: BaseException) -> None:
-        self._error = exc
-        self._done_ev.set()
 
     def wait(
         self,
@@ -460,32 +708,14 @@ class Ep4RemoteDispatchRequest:
         target_device: torch.device | int | str | None = None,
         compute_stream: torch.cuda.Stream | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Wait for remote EP combine result and synchronize H2D onto ``compute_stream``.
+        """Wait for C busy-poll remote EP combine and synchronize H2D onto ``compute_stream``.
 
         Returns ``(y_remote_i8: [M, dim] int8, y_remote_sc: [M] float32)`` on ``target_device``
         (defaults to the transport's primary CUDA device). If no remote experts were active
         (``self.has_output == False``), returns zero-scale tensors so downstream ``4xi8`` SWAR
         residual add is a no-op (or caller may inspect ``req.has_output`` to skip the add).
         """
-        if not self._waited:
-            wait_t0 = time.perf_counter()
-            self._done_ev.wait()
-            wait_ms = (time.perf_counter() - wait_t0) * 1000.0
-            self._waited = True
-            if self._error is not None:
-                raise self._error
-            if not self._skipped_empty:
-                rt_ms = max(0.0, (self._io_done_t - self._dispatch_t0) * 1000.0)
-                overlap_ms = max(0.0, rt_ms - wait_ms)
-                self._transport._record_wait_timing(
-                    wait_ms=wait_ms,
-                    roundtrip_ms=rt_ms,
-                    overlap_saved_ms=overlap_ms,
-                    worker_compute_ms=self._worker_compute_ms,
-                )
-        elif self._error is not None:
-            raise self._error
-
+        self._ensure_waited()
         dev = self._transport.device if target_device is None else require_sm120_cuda(target_device)
         with allow_compiler_frontend("sm120_ep_transport.req_wait"), torch.cuda.device(dev):
             target_stream = compute_stream if compute_stream is not None else torch.cuda.current_stream(dev)
@@ -515,15 +745,17 @@ class Ep4WorkerDispatchPacket:
     x_sc_pin: torch.Tensor
     topk_indices_pin: torch.Tensor
     topk_weights_pin: torch.Tensor
+    rank2_eids: tuple[int, ...] | None = None
+    rank3_eids: tuple[int, ...] | None = None
 
 
 class SM120Ep4NodeTransport:
-    """Quantized ``INT8``-wire persistent TCP transport for 2-node 4x RTX 5090 EP=4.
+    """Quantized ``INT8``-wire persistent C busy-poll TCP transport for 2-node 4x RTX 5090 EP=4.
 
-    Coordinator (``ws-2``) sends compact ``(x_i8, x_sc, topk_indices, topk_weights)`` (~5 KB/tok)
-    asynchronously BEFORE computing local experts 0..191 + shared expert, overlapping the
-    ``10.77.12.0/30`` 10GbE round-trip + ``ws-1`` GPU 0+1 expert compute behind local compute.
-    Optional secondary rail (``10.77.20.0/30``) stripes large prefill payloads in parallel.
+    Auto-compiles ``csrc/sm120_ep4_transport.c`` and executes the framed ``INT8``-wire
+    dispatch/combine hot path in pure C pthreads directly over ``cudaHostAlloc`` pinned
+    host pointers with ZERO Python GIL acquisition, ``TCP_NODELAY``, per-recv ``TCP_QUICKACK``,
+    best-effort ``SO_BUSY_POLL``, and adaptive ``MSG_DONTWAIT`` spin-polling before ``poll()``.
     """
 
     def __init__(
@@ -538,6 +770,7 @@ class SM120Ep4NodeTransport:
         topk: int = 6,
         max_tokens: int = 512,
         dual_rail_threshold_bytes: int = 65536,
+        busy_spin_us: int = DEFAULT_EP4_C_BUSY_SPIN_US,
     ) -> None:
         if role not in ("coordinator", "worker"):
             raise ValueError(f"role must be 'coordinator' or 'worker', got {role!r}")
@@ -547,6 +780,10 @@ class SM120Ep4NodeTransport:
         self.hidden_dim: int = int(hidden_dim)
         self.topk: int = int(topk)
         self.dual_rail_threshold_bytes: int = int(dual_rail_threshold_bytes)
+        self.busy_spin_us: int = max(0, int(busy_spin_us))
+
+        self._c_lib, self.c_transport_so_path = get_sm120_ep4_c_lib()
+        self._c_ctx: ctypes.c_void_p | None = None
 
         self._sock0: socket.socket = primary_sock
         self._sock1: socket.socket | None = secondary_sock
@@ -558,6 +795,7 @@ class SM120Ep4NodeTransport:
         self._seq_counter: int = 0
         self._io_lock = threading.Lock()
         self._stats_lock = threading.Lock()
+        self._inflight_req: Ep4RemoteDispatchRequest | None = None
 
         # Telemetry
         self._ep_dispatches: int = 0
@@ -579,12 +817,6 @@ class SM120Ep4NodeTransport:
             torch.device,
             tuple[torch.cuda.Stream, torch.cuda.Event, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         ] = {}
-        self._tx_coalesce_buf = bytearray(65536)
-        self._tx_coalesce_mv = memoryview(self._tx_coalesce_buf)
-        self._rx_coalesce_buf = bytearray(65536)
-        self._rx_coalesce_mv = memoryview(self._rx_coalesce_buf)
-        self._hdr_recv_buf = bytearray(_EP_HDR_STRUCT.size)
-        self._hdr_recv_mv = memoryview(self._hdr_recv_buf)
 
         with torch.cuda.device(self.device):
             self.d2h_stream: torch.cuda.Stream = torch.cuda.Stream(device=self.device)
@@ -592,47 +824,42 @@ class SM120Ep4NodeTransport:
             self._d2h_ready_ev: torch.cuda.Event = torch.cuda.Event(enable_timing=False)
             self._d2h_done_ev: torch.cuda.Event = torch.cuda.Event(enable_timing=False)
             self._h2d_done_ev: torch.cuda.Event = torch.cuda.Event(enable_timing=False)
+            # Materialize underlying cudaEvent_t handle immediately (PyTorch creates events lazily).
+            self._h2d_done_ev.record(self.h2d_stream)
+            self._d2h_done_ev.record(self.d2h_stream)
         self._alloc_staging(max(1, int(max_tokens)))
 
-        # Persistent secondary-rail helper thread (zero per-layer thread creation when dual-rail is active).
-        self._rail1_queue: queue.Queue[Any] | None = None
-        self._rail1_thread: threading.Thread | None = None
-        if self._sock1 is not None:
-            self._rail1_queue = queue.Queue(maxsize=2)
-            self._rail1_thread = threading.Thread(
-                target=self._rail1_worker_loop,
-                name="sm120-ep4-rail1-io",
-                daemon=True,
-            )
-            self._rail1_thread.start()
+        # Reusable ctypes structs (zero per-layer ctypes allocation on hot decode path).
+        self._c_async_req = _Ep4DispatchAsyncReq()
+        self._c_comb_res = _Ep4CombineResult()
+        self._c_recv_res = _Ep4WorkerRecvResult()
+        self._c_send_stats = _Ep4SendStats()
+        self._c_max_rank_ids = 128
+        self._c_r2_ids = (ctypes.c_int32 * self._c_max_rank_ids)()
+        self._c_r3_ids = (ctypes.c_int32 * self._c_max_rank_ids)()
 
-        # Persistent coordinator background transport worker (single-flight overlapped RPC).
-        self._tx_free_ev = threading.Event()
-        self._tx_free_ev.set()
-        self._coord_queue: queue.Queue[Any] | None = None
-        self._coord_thread: threading.Thread | None = None
-        if self.role == "coordinator":
-            self._coord_queue = queue.Queue()
-            self._coord_thread = threading.Thread(
-                target=self._coordinator_io_loop,
-                name="sm120-ep4-coord-io",
-                daemon=True,
+        fn_set_dev, fn_ev_query, fn_ev_sync, fn_ev_rec, fn_memcpy_async = _resolve_libcudart_fn_ptrs()
+        c_role = _EP4_C_ROLE_COORDINATOR if self.role == "coordinator" else _EP4_C_ROLE_WORKER
+        fd0 = int(self._sock0.fileno())
+        fd1 = int(self._sock1.fileno()) if self._sock1 is not None else -1
+        ctx = self._c_lib.ep4_c_create(
+            c_role,
+            fd0,
+            fd1,
+            int(self.dual_rail_threshold_bytes),
+            int(self.busy_spin_us),
+            fn_set_dev,
+            fn_ev_query,
+            fn_ev_sync,
+            fn_ev_rec,
+            fn_memcpy_async,
+        )
+        if not ctx:
+            raise RuntimeError(
+                f"ep4_c_create failed for role={self.role!r} (fd0={fd0}, fd1={fd1}); "
+                "refusing silent fallback to Python sockets."
             )
-            self._coord_thread.start()
-
-    def _rail1_worker_loop(self) -> None:
-        assert self._rail1_queue is not None
-        while True:
-            task = self._rail1_queue.get()
-            if task is None:
-                return
-            fn, args, done_ev, err_box = task
-            try:
-                fn(*args)
-            except BaseException as exc:
-                err_box.append(exc)
-            finally:
-                done_ev.set()
+        self._c_ctx = ctypes.c_void_p(ctx)
 
     @classmethod
     def listen_coordinator(
@@ -844,6 +1071,8 @@ class SM120Ep4NodeTransport:
             with allow_compiler_frontend("sm120_ep_transport.extra_h2d"), torch.cuda.device(dev):
                 st = ctx[0] if ctx is not None else torch.cuda.Stream(device=dev)
                 ev = ctx[1] if ctx is not None else torch.cuda.Event(enable_timing=False)
+                if ctx is None:
+                    ev.record(st)
                 rx_i8 = torch.empty((m, d), dtype=torch.int8, device=dev)
                 rx_sc = torch.empty((m,), dtype=torch.float32, device=dev)
                 z_i8 = torch.zeros((m, d), dtype=torch.int8, device=dev)
@@ -891,242 +1120,65 @@ class SM120Ep4NodeTransport:
             if self._ep_rtt_min_ms == 0.0 or roundtrip_ms < self._ep_rtt_min_ms:
                 self._ep_rtt_min_ms = float(roundtrip_ms)
 
-    def _send_bytes_maybe_dual_rail(self, seq_id: int, payload_mv: memoryview, use_dual: bool) -> tuple[int, int]:
-        nbytes = len(payload_mv)
-        if not use_dual or self._sock1 is None or self._rail1_queue is None or nbytes < self.dual_rail_threshold_bytes:
-            _send_all_mv(self._sock0, payload_mv)
-            return nbytes, 0
+    def _drain_inflight_req(self) -> None:
+        req = self._inflight_req
+        if req is not None and not req._waited:
+            self._complete_c_dispatch_request(req)
 
-        # Split ~64% on 10GbE primary rail0, ~36% on Thunderbolt rail1 (256B-aligned).
-        split = _align_up((nbytes * 64) // 100, 256)
-        if split <= 0 or split >= nbytes:
-            _send_all_mv(self._sock0, payload_mv)
-            return nbytes, 0
+    def _complete_c_dispatch_request(self, req: Ep4RemoteDispatchRequest) -> None:
+        if req._waited:
+            return
+        if self._c_ctx is None:
+            req._error = RuntimeError("SM120Ep4NodeTransport C context is closed")
+            req._waited = True
+            return
+        res = self._c_comb_res
+        wait_t0_ns = int(self._c_lib.ep4_c_now_ns())
+        rc = int(self._c_lib.ep4_c_wait_combine_async(self._c_ctx, ctypes.byref(res)))
+        wait_end_ns = int(self._c_lib.ep4_c_now_ns())
+        wait_ms = max(0.0, (wait_end_ns - wait_t0_ns) * 1e-6)
+        req._waited = True
+        if self._inflight_req is req:
+            self._inflight_req = None
 
-        p0 = payload_mv[:split]
-        p1 = payload_mv[split:]
-        r2_hdr = _EP_RAIL2_HDR_STRUCT.pack(_EP_MAGIC, int(seq_id), int(split), len(p1), 0)
-        done_ev = threading.Event()
-        err_box: list[BaseException] = []
-
-        def _send_rail1(sock1: socket.socket, hdr_b: bytes, part1: memoryview) -> None:
-            _send_all_mv(sock1, hdr_b)
-            _send_all_mv(sock1, part1)
-
-        self._rail1_queue.put((_send_rail1, (self._sock1, r2_hdr, p1), done_ev, err_box))
-        try:
-            _send_all_mv(self._sock0, p0)
-        finally:
-            done_ev.wait()
-        if err_box:
-            raise err_box[0]
-        return len(p0), len(p1) + len(r2_hdr)
-
-    def _recv_bytes_maybe_dual_rail(self, expected_seq: int, dst_mv: memoryview, use_dual: bool) -> tuple[int, int]:
-        nbytes = len(dst_mv)
-        if not use_dual or self._sock1 is None or self._rail1_queue is None or nbytes < self.dual_rail_threshold_bytes:
-            _recv_exact_into(self._sock0, dst_mv)
-            return nbytes, 0
-
-        split = _align_up((nbytes * 64) // 100, 256)
-        if split <= 0 or split >= nbytes:
-            _recv_exact_into(self._sock0, dst_mv)
-            return nbytes, 0
-
-        p0 = dst_mv[:split]
-        p1 = dst_mv[split:]
-        done_ev = threading.Event()
-        err_box: list[BaseException] = []
-
-        def _recv_rail1(sock1: socket.socket, exp_s: int, exp_off: int, part1: memoryview) -> None:
-            hdr_raw = _recv_exact_bytes(sock1, _EP_RAIL2_HDR_STRUCT.size)
-            magic, r_seq, r_off, r_len, _rflags = _EP_RAIL2_HDR_STRUCT.unpack(hdr_raw)
-            if magic != _EP_MAGIC or r_seq != exp_s or r_off != exp_off or r_len != len(part1):
-                raise RuntimeError(
-                    f"EP4 rail-2 header mismatch: got {(magic, r_seq, r_off, r_len)}, "
-                    f"expected {(_EP_MAGIC, exp_s, exp_off, len(part1))}"
-                )
-            _recv_exact_into(sock1, part1)
-
-        self._rail1_queue.put((_recv_rail1, (self._sock1, expected_seq, split, p1), done_ev, err_box))
-        try:
-            _recv_exact_into(self._sock0, p0)
-        finally:
-            done_ev.wait()
-        if err_box:
-            raise err_box[0]
-        return len(p0), len(p1) + _EP_RAIL2_HDR_STRUCT.size
-
-    def _coordinator_io_loop(self) -> None:
-        assert self._coord_queue is not None
-        rem_lo, rem_hi = self.topology.remote_expert_range()
-        hdr_sz = _EP_HDR_STRUCT.size
-        while True:
-            item = self._coord_queue.get()
-            if item is None:
-                return
-            req, d2h_ev, m_tokens, force_roundtrip, target_dev = item
+        if rc != _EP4_C_OK:
             try:
-                with allow_compiler_frontend("sm120_ep_transport.coord_io_loop"), self._io_lock:
-                    d2h_ev.synchronize()
-
-                    # Check if any active routed expert falls in remote range [rem_lo, rem_hi).
-                    idx_view = self._tx_idx_pin[:m_tokens]
-                    if not force_roundtrip:
-                        n_idx = m_tokens * self.topk
-                        if n_idx <= 64:
-                            raw_idx = struct.unpack(f"<{n_idx}i", _tensor_u8_memoryview(idx_view))
-                            has_remote = any(rem_lo <= e < rem_hi for e in raw_idx)
-                        else:
-                            has_remote = bool(((idx_view >= rem_lo) & (idx_view < rem_hi)).any().item())
-                        if not has_remote:
-                            self._tx_free_ev.set()
-                            with self._stats_lock:
-                                self._ep_empty_skips += 1
-                            req._skipped_empty = True
-                            req._complete_ok(
-                                has_output=False,
-                                out_i8=None,
-                                out_sc=None,
-                                h2d_event=None,
-                                worker_compute_ms=0.0,
-                                io_done_t=time.perf_counter(),
-                            )
-                            continue
-
-                    x_i8_mv = _tensor_u8_memoryview(self._tx_x_i8_pin[:m_tokens])
-                    x_sc_mv = _tensor_u8_memoryview(self._tx_x_sc_pin[:m_tokens])
-                    idx_mv = _tensor_u8_memoryview(idx_view)
-                    w_mv = _tensor_u8_memoryview(self._tx_w_pin[:m_tokens])
-
-                    n_x = len(x_i8_mv)
-                    n_sc = len(x_sc_mv)
-                    n_i = len(idx_mv)
-                    n_w = len(w_mv)
-                    use_dual = self._sock1 is not None and n_x >= self.dual_rail_threshold_bytes
-                    flags = _EP_FLAG_HAS_PAYLOAD | (_EP_FLAG_DUAL_RAIL if use_dual else 0)
-                    total_pkt = hdr_sz + n_x + n_sc + n_i + n_w
-
-                    if not use_dual and total_pkt <= len(self._tx_coalesce_buf):
-                        # Single coalesced send() syscall for low-latency decode (~5 KB/tok).
-                        _EP_HDR_STRUCT.pack_into(
-                            self._tx_coalesce_buf,
-                            0,
-                            _EP_MAGIC,
-                            _EP_VERSION,
-                            _EP_MSG_DISPATCH,
-                            flags,
-                            req.seq_id,
-                            req.layer,
-                            m_tokens,
-                            self.hidden_dim,
-                            self.topk,
-                            0,
-                            0.0,
-                        )
-                        o = hdr_sz
-                        self._tx_coalesce_mv[o : o + n_x] = x_i8_mv
-                        o += n_x
-                        self._tx_coalesce_mv[o : o + n_sc] = x_sc_mv
-                        o += n_sc
-                        self._tx_coalesce_mv[o : o + n_i] = idx_mv
-                        o += n_i
-                        self._tx_coalesce_mv[o : o + n_w] = w_mv
-                        self._tx_free_ev.set()
-                        _send_all_mv(self._sock0, self._tx_coalesce_mv[:total_pkt])
-                        r0_tx, r1_tx = n_x, 0
-                        meta_tx = hdr_sz + n_sc + n_i + n_w
-                    else:
-                        hdr = _EP_HDR_STRUCT.pack(
-                            _EP_MAGIC,
-                            _EP_VERSION,
-                            _EP_MSG_DISPATCH,
-                            flags,
-                            req.seq_id,
-                            req.layer,
-                            m_tokens,
-                            self.hidden_dim,
-                            self.topk,
-                            0,
-                            0.0,
-                        )
-                        _send_all_mv(self._sock0, hdr)
-                        r0_tx, r1_tx = self._send_bytes_maybe_dual_rail(req.seq_id, x_i8_mv, use_dual)
-                        _send_all_mv(self._sock0, x_sc_mv)
-                        _send_all_mv(self._sock0, idx_mv)
-                        _send_all_mv(self._sock0, w_mv)
-                        self._tx_free_ev.set()
-                        meta_tx = hdr_sz + n_sc + n_i + n_w
-                    tx_total = meta_tx + r0_tx + r1_tx
-
-                    # Block on worker combine response directly into pinned RX host buffers.
-                    _recv_exact_into(self._sock0, self._hdr_recv_mv)
-                    magic, ver, mtype, rflags, rseq, rlayer, rm, rdim, _rtk, _raux, worker_ms = _EP_HDR_STRUCT.unpack(
-                        self._hdr_recv_buf
-                    )
-                    if magic != _EP_MAGIC or ver != _EP_VERSION or mtype != _EP_MSG_COMBINE:
-                        raise RuntimeError(
-                            f"Unexpected EP4 response header: magic={magic!r}, ver={ver}, type={mtype}"
-                        )
-                    if rseq != req.seq_id or rlayer != req.layer or rm != m_tokens or rdim != self.hidden_dim:
-                        raise RuntimeError(
-                            f"EP4 combine header mismatch: got (seq={rseq}, layer={rlayer}, M={rm}, dim={rdim}), "
-                            f"expected (seq={req.seq_id}, layer={req.layer}, M={m_tokens}, dim={self.hidden_dim})"
-                        )
-
-                    rx_has_out = bool(rflags & _EP_FLAG_HAS_PAYLOAD)
-                    rx_dual = bool(rflags & _EP_FLAG_DUAL_RAIL)
-                    r0_rx = hdr_sz
-                    r1_rx = 0
-                    h2d_ev: torch.cuda.Event | None = None
-                    if rx_has_out:
-                        y_i8_pin_v = self._rx_y_i8_pin[:m_tokens]
-                        y_sc_pin_v = self._rx_y_sc_pin[:m_tokens]
-                        y_i8_mv = _tensor_u8_memoryview(y_i8_pin_v)
-                        y_sc_mv = _tensor_u8_memoryview(y_sc_pin_v)
-                        n_yi8 = len(y_i8_mv)
-                        n_ysc = len(y_sc_mv)
-                        if not rx_dual and (n_yi8 + n_ysc) <= len(self._rx_coalesce_buf):
-                            _recv_exact_into(self._sock0, self._rx_coalesce_mv[: n_yi8 + n_ysc])
-                            y_i8_mv[:] = self._rx_coalesce_mv[:n_yi8]
-                            y_sc_mv[:] = self._rx_coalesce_mv[n_yi8 : n_yi8 + n_ysc]
-                            dr0, dr1 = n_yi8, 0
-                        else:
-                            dr0, dr1 = self._recv_bytes_maybe_dual_rail(req.seq_id, y_i8_mv, rx_dual)
-                            _recv_exact_into(self._sock0, y_sc_mv)
-                        r0_rx += dr0 + n_ysc
-                        r1_rx += dr1
-
-                        dst_dev = self.device if target_dev is None else target_dev
-                        h2d_st, h2d_ev, rx_i8_g, rx_sc_g, _z0, _z1 = self._get_h2d_ctx(dst_dev)
-                        with torch.cuda.device(dst_dev), torch.cuda.stream(h2d_st):
-                            out_i8 = rx_i8_g[:m_tokens]
-                            out_sc = rx_sc_g[:m_tokens]
-                            out_i8.copy_(y_i8_pin_v, non_blocking=True)
-                            out_sc.copy_(y_sc_pin_v, non_blocking=True)
-                            h2d_ev.record(h2d_st)
-                    else:
-                        out_i8 = None
-                        out_sc = None
-
-                    with self._stats_lock:
-                        self._ep_dispatches += 1
-                        self._ep_tx_bytes += tx_total
-                        self._ep_rx_bytes += r0_rx + r1_rx
-                        self._ep_rail0_bytes += meta_tx + r0_tx + r0_rx
-                        self._ep_rail1_bytes += r1_tx + r1_rx
-
-                    req._complete_ok(
-                        has_output=rx_has_out,
-                        out_i8=out_i8,
-                        out_sc=out_sc,
-                        h2d_event=h2d_ev if rx_has_out else None,
-                        worker_compute_ms=float(worker_ms),
-                        io_done_t=time.perf_counter(),
-                    )
+                _raise_ep4_c_error("ep4_c_wait_combine_async", rc, int(res.err_code))
             except BaseException as exc:
-                self._tx_free_ev.set()
-                req._complete_error(exc)
+                req._error = exc
+                return
+
+        if res.skipped_empty:
+            req._skipped_empty = True
+            req._has_output = False
+            req._out_i8 = None
+            req._out_sc = None
+            req._h2d_event = None
+            with self._stats_lock:
+                self._ep_empty_skips += 1
+            return
+
+        req._has_output = bool(res.has_output)
+        req._worker_compute_ms = float(res.worker_compute_ms)
+        if not req._has_output:
+            req._out_i8 = None
+            req._out_sc = None
+            req._h2d_event = None
+
+        rt_ms = max(0.0, (int(res.io_done_ns) - req._dispatch_t0_ns) * 1e-6)
+        overlap_ms = max(0.0, rt_ms - wait_ms)
+        with self._stats_lock:
+            self._ep_dispatches += 1
+            self._ep_tx_bytes += int(res.tx_bytes)
+            self._ep_rx_bytes += int(res.rx_bytes)
+            self._ep_rail0_bytes += int(res.rail0_bytes)
+            self._ep_rail1_bytes += int(res.rail1_bytes)
+            self._ep_net_wait_ms += wait_ms
+            self._ep_roundtrip_ms += rt_ms
+            self._ep_overlap_saved_ms += overlap_ms
+            self._ep_worker_compute_ms += req._worker_compute_ms
+            if self._ep_rtt_min_ms == 0.0 or rt_ms < self._ep_rtt_min_ms:
+                self._ep_rtt_min_ms = rt_ms
 
     def dispatch_remote_async(
         self,
@@ -1139,16 +1191,18 @@ class SM120Ep4NodeTransport:
         compute_stream: torch.cuda.Stream | None = None,
         force_roundtrip: bool = False,
         target_device: torch.device | int | str | None = None,
+        out_i8: torch.Tensor | None = None,
+        out_sc: torch.Tensor | None = None,
     ) -> Ep4RemoteDispatchRequest:
-        """Asynchronously send compact ``INT8`` activations + routing metadata to ``ws-1``.
+        """Asynchronously send compact ``INT8`` activations + routing metadata to ``ws-1`` via C pthread.
 
-        Returns immediately after enqueueing async D2H on ``self.d2h_stream`` so ``ws-2`` can
-        execute local experts ``0..191`` + ``shared_expert`` in parallel with the 10GbE RTT and
-        ``ws-1``'s GPU 0 + GPU 1 expert compute.
+        Enqueues async D2H on ``d2h_stream`` and hands the pinned pointers + CUDA event directly
+        to the GIL-free C busy-poll I/O thread, returning in <2 us so ``ws-2`` executes local
+        experts ``0..191`` + ``shared_expert`` in parallel with zero GIL contention.
         """
-        if self._closed:
+        if self._closed or self._c_ctx is None:
             raise RuntimeError("SM120Ep4NodeTransport is closed")
-        if self.role != "coordinator" or self._coord_queue is None:
+        if self.role != "coordinator":
             raise RuntimeError("dispatch_remote_async may only be called on the coordinator transport")
         if x_i8.dtype != torch.int8 or x_i8.ndim != 2 or int(x_i8.size(1)) != self.hidden_dim:
             raise ValueError(f"Expected x_i8 [M, {self.hidden_dim}] int8, got {tuple(x_i8.shape)} {x_i8.dtype}")
@@ -1160,17 +1214,34 @@ class SM120Ep4NodeTransport:
         if tuple(topk_weights.shape) != (m_tokens, self.topk):
             raise ValueError(f"Expected topk_weights [{m_tokens}, {self.topk}], got {tuple(topk_weights.shape)}")
 
-        self._tx_free_ev.wait()
-        self._tx_free_ev.clear()
+        self._drain_inflight_req()
+        self._c_lib.ep4_c_wait_tx_free(self._c_ctx)
         if m_tokens > self._max_tokens:
             self._alloc_staging(m_tokens)
 
         self._seq_counter += 1
         seq_id = self._seq_counter
-        t0 = time.perf_counter()
+        t0_ns = int(self._c_lib.ep4_c_now_ns())
 
         src_dev = x_i8.device if x_i8.device.type == "cuda" else self.device
         tgt_dev = src_dev if target_device is None else require_sm120_cuda(target_device)
+        h2d_st, h2d_ev, rx_i8_g, rx_sc_g, _z0, _z1 = self._get_h2d_ctx(tgt_dev)
+        if (
+            out_i8 is not None
+            and out_sc is not None
+            and out_i8.device == tgt_dev
+            and out_sc.device == tgt_dev
+            and out_i8.is_contiguous()
+            and out_sc.is_contiguous()
+            and tuple(out_i8.shape) == (m_tokens, self.hidden_dim)
+            and tuple(out_sc.shape) == (m_tokens,)
+        ):
+            dst_i8 = out_i8
+            dst_sc = out_sc
+        else:
+            dst_i8 = rx_i8_g[:m_tokens]
+            dst_sc = rx_sc_g[:m_tokens]
+
         with allow_compiler_frontend("sm120_ep_transport.dispatch_async"), torch.cuda.device(src_dev):
             src_stream = compute_stream if compute_stream is not None else torch.cuda.current_stream(src_dev)
             copy_stream, ready_ev, done_ev = self._get_d2h_ctx(src_dev)
@@ -1197,15 +1268,45 @@ class SM120Ep4NodeTransport:
                 self._tx_w_pin[:m_tokens].copy_(w_c, non_blocking=True)
                 done_ev.record(copy_stream)
 
+        rem_lo, rem_hi = self.topology.remote_expert_range()
+        c_req = self._c_async_req
+        c_req.seq_id = seq_id
+        c_req.layer = int(layer)
+        c_req.m_tokens = m_tokens
+        c_req.dim = self.hidden_dim
+        c_req.topk = self.topk
+        c_req.force_roundtrip = 1 if force_roundtrip else 0
+        c_req.rem_lo = int(rem_lo)
+        c_req.rem_hi = int(rem_hi)
+        c_req.target_dev_idx = 0 if tgt_dev.index is None else int(tgt_dev.index)
+        c_req.d2h_done_ev = int(done_ev.cuda_event)
+        c_req.x_i8_ptr = int(self._tx_x_i8_pin.data_ptr())
+        c_req.x_sc_ptr = int(self._tx_x_sc_pin.data_ptr())
+        c_req.idx_ptr = int(self._tx_idx_pin.data_ptr())
+        c_req.w_ptr = int(self._tx_w_pin.data_ptr())
+        c_req.y_i8_ptr = int(self._rx_y_i8_pin.data_ptr())
+        c_req.y_sc_ptr = int(self._rx_y_sc_pin.data_ptr())
+        c_req.dst_gpu_y_i8_ptr = int(dst_i8.data_ptr())
+        c_req.dst_gpu_y_sc_ptr = int(dst_sc.data_ptr())
+        c_req.h2d_stream = int(h2d_st.cuda_stream)
+        c_req.h2d_done_ev = int(h2d_ev.cuda_event)
+
+        rc = int(self._c_lib.ep4_c_submit_dispatch_async(self._c_ctx, ctypes.byref(c_req)))
+        if rc != _EP4_C_OK:
+            _raise_ep4_c_error("ep4_c_submit_dispatch_async", rc, 0)
+
         req = Ep4RemoteDispatchRequest(
             transport=self,
             seq_id=seq_id,
             layer=int(layer),
             m_tokens=m_tokens,
             dim=self.hidden_dim,
-            dispatch_t0=t0,
+            dispatch_t0_ns=t0_ns,
+            out_i8=dst_i8,
+            out_sc=dst_sc,
+            h2d_event=h2d_ev,
         )
-        self._coord_queue.put((req, done_ev, m_tokens, bool(force_roundtrip), tgt_dev))
+        self._inflight_req = req
         return req
 
     def ping_int8_wire(
@@ -1213,8 +1314,8 @@ class SM120Ep4NodeTransport:
         x_i8: torch.Tensor,
         x_sc: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, float]:
-        """Standalone GPU-to-GPU bit-exact ``INT8``-wire round-trip & RTT test."""
-        if self._closed or self.role != "coordinator":
+        """Standalone GPU-to-GPU bit-exact ``INT8``-wire C busy-poll round-trip & RTT test."""
+        if self._closed or self._c_ctx is None or self.role != "coordinator":
             raise RuntimeError("ping_int8_wire requires an open coordinator transport")
         if x_i8.dtype != torch.int8 or x_i8.ndim != 2 or int(x_i8.size(1)) != self.hidden_dim:
             raise ValueError(f"Expected x_i8 [M, {self.hidden_dim}] int8, got {tuple(x_i8.shape)} {x_i8.dtype}")
@@ -1225,42 +1326,49 @@ class SM120Ep4NodeTransport:
             self._alloc_staging(m_tokens)
 
         with self._io_lock, allow_compiler_frontend("sm120_ep_transport.ping"), torch.cuda.device(self.device):
+            self._drain_inflight_req()
             self._seq_counter += 1
             seq_id = self._seq_counter
+            x_i8_c = x_i8.contiguous()
+            x_sc_c = x_sc.contiguous()
             t0 = time.perf_counter()
 
-            self._tx_x_i8_pin[:m_tokens].copy_(x_i8.contiguous(), non_blocking=False)
-            self._tx_x_sc_pin[:m_tokens].copy_(x_sc.contiguous(), non_blocking=False)
-            x_i8_mv = _tensor_u8_memoryview(self._tx_x_i8_pin[:m_tokens])
-            x_sc_mv = _tensor_u8_memoryview(self._tx_x_sc_pin[:m_tokens])
-            use_dual = self._sock1 is not None and len(x_i8_mv) >= self.dual_rail_threshold_bytes
-            flags = _EP_FLAG_HAS_PAYLOAD | (_EP_FLAG_DUAL_RAIL if use_dual else 0)
-            hdr = _EP_HDR_STRUCT.pack(
-                _EP_MAGIC, _EP_VERSION, _EP_MSG_PING, flags, seq_id, 0, m_tokens, self.hidden_dim, self.topk, 0, 0.0
+            with torch.cuda.stream(self.d2h_stream):
+                self._tx_x_i8_pin[:m_tokens].copy_(x_i8_c, non_blocking=True)
+                self._tx_x_sc_pin[:m_tokens].copy_(x_sc_c, non_blocking=True)
+            self.d2h_stream.synchronize()
+
+            c_err = ctypes.c_int(0)
+            rc = int(
+                self._c_lib.ep4_c_ping_roundtrip(
+                    self._c_ctx,
+                    seq_id,
+                    m_tokens,
+                    self.hidden_dim,
+                    self.topk,
+                    int(self._tx_x_i8_pin.data_ptr()),
+                    int(self._tx_x_sc_pin.data_ptr()),
+                    int(self._rx_y_i8_pin.data_ptr()),
+                    int(self._rx_y_sc_pin.data_ptr()),
+                    ctypes.byref(c_err),
+                )
             )
-            _send_all_mv(self._sock0, hdr)
-            self._send_bytes_maybe_dual_rail(seq_id, x_i8_mv, use_dual)
-            _send_all_mv(self._sock0, x_sc_mv)
+            if rc != _EP4_C_OK:
+                _raise_ep4_c_error("ep4_c_ping_roundtrip", rc, int(c_err.value))
 
-            resp_raw = _recv_exact_bytes(self._sock0, _EP_HDR_STRUCT.size)
-            magic, ver, mtype, rflags, rseq, _l, rm, rdim, _tk, _aux, _wms = _EP_HDR_STRUCT.unpack(resp_raw)
-            if magic != _EP_MAGIC or ver != _EP_VERSION or mtype != _EP_MSG_PONG or rseq != seq_id or rm != m_tokens or rdim != self.hidden_dim:
-                raise RuntimeError(f"Invalid PONG header: {(magic, ver, mtype, rseq, rm, rdim)}")
-            rx_dual = bool(rflags & _EP_FLAG_DUAL_RAIL)
-            self._recv_bytes_maybe_dual_rail(seq_id, _tensor_u8_memoryview(self._rx_y_i8_pin[:m_tokens]), rx_dual)
-            _recv_exact_into(self._sock0, _tensor_u8_memoryview(self._rx_y_sc_pin[:m_tokens]))
-
-            out_i8 = self._rx_y_i8_gpu[:m_tokens].copy_(self._rx_y_i8_pin[:m_tokens], non_blocking=False).clone()
-            out_sc = self._rx_y_sc_gpu[:m_tokens].copy_(self._rx_y_sc_pin[:m_tokens], non_blocking=False).clone()
-            torch.cuda.synchronize(self.device)
+            with torch.cuda.stream(self.h2d_stream):
+                self._rx_y_i8_gpu[:m_tokens].copy_(self._rx_y_i8_pin[:m_tokens], non_blocking=True)
+                self._rx_y_sc_gpu[:m_tokens].copy_(self._rx_y_sc_pin[:m_tokens], non_blocking=True)
+            self.h2d_stream.synchronize()
             rtt_ms = (time.perf_counter() - t0) * 1000.0
-            return out_i8, out_sc, rtt_ms
+            return self._rx_y_i8_gpu[:m_tokens].clone(), self._rx_y_sc_gpu[:m_tokens].clone(), rtt_ms
 
     def query_worker_stats(self) -> dict[str, Any]:
         """Request JSON telemetry snapshot from the remote worker over the EP control channel."""
         if self._closed or self.role != "coordinator":
             raise RuntimeError("query_worker_stats requires an open coordinator transport")
         with self._io_lock:
+            self._drain_inflight_req()
             self._seq_counter += 1
             seq_id = self._seq_counter
             hdr = _EP_HDR_STRUCT.pack(
@@ -1279,6 +1387,7 @@ class SM120Ep4NodeTransport:
         if self._closed or self.role != "coordinator":
             raise RuntimeError("reset_worker_stats requires an open coordinator transport")
         with self._io_lock:
+            self._drain_inflight_req()
             self._seq_counter += 1
             seq_id = self._seq_counter
             hdr = _EP_HDR_STRUCT.pack(
@@ -1295,6 +1404,7 @@ class SM120Ep4NodeTransport:
         if self._closed or self.role != "coordinator":
             return
         with self._io_lock:
+            self._drain_inflight_req()
             self._seq_counter += 1
             hdr = _EP_HDR_STRUCT.pack(
                 _EP_MAGIC, _EP_VERSION, _EP_MSG_SHUTDOWN, 0, self._seq_counter, 0, 0, 0, 0, 0, 0.0
@@ -1306,58 +1416,116 @@ class SM120Ep4NodeTransport:
 
     def serve_worker_loop(
         self,
-        dispatch_handler: Callable[[Ep4WorkerDispatchPacket], tuple[torch.Tensor | None, torch.Tensor | None, float]],
+        dispatch_handler: Callable[[Ep4WorkerDispatchPacket], tuple[Any, ...]],
         *,
         stats_provider: Callable[[], dict[str, Any]] | None = None,
         reset_stats_cb: Callable[[], None] | None = None,
     ) -> None:
-        """Blocking worker event loop on ``ws-1`` handling dispatches, pings, stats, and shutdown.
+        """Blocking C busy-poll worker event loop on ``ws-1`` handling dispatches, pings, stats, and shutdown.
 
-        ``dispatch_handler(packet)`` executes ranks 2 & 3 in parallel on ``ws-1`` GPU 0 & GPU 1,
-        reduces via intra-node CUDA P2P, and returns ``(y_i8_gpu, y_sc_gpu, compute_ms)`` (or
-        ``(None, None, compute_ms)`` if no remote experts were active).
+        Uses ``ep4_c_recv_dispatch`` / ``ep4_c_send_combine`` in pure C (ZERO Python GIL during
+        socket polling and CUDA event sync) directly over ``cudaHostAlloc`` pinned staging memory.
         """
-        if self._closed or self.role != "worker":
+        if self._closed or self._c_ctx is None or self.role != "worker":
             raise RuntimeError("serve_worker_loop requires an open worker transport")
 
+        r2_lo, r2_hi = self.topology.range_for_rank(2)
+        r3_lo, r3_hi = self.topology.range_for_rank(3)
+        recv_res = self._c_recv_res
+        send_stats = self._c_send_stats
+        c_err = ctypes.c_int(0)
+
         while not self._closed:
-            try:
-                _recv_exact_into(self._sock0, self._hdr_recv_mv)
-            except ConnectionError:
+            rc = int(
+                self._c_lib.ep4_c_recv_dispatch(
+                    self._c_ctx,
+                    int(self._max_tokens),
+                    int(self.hidden_dim),
+                    int(self.topk),
+                    int(self._tx_x_i8_pin.data_ptr()),
+                    int(self._tx_x_sc_pin.data_ptr()),
+                    int(self._tx_idx_pin.data_ptr()),
+                    int(self._tx_w_pin.data_ptr()),
+                    int(r2_lo),
+                    int(r2_hi),
+                    int(r3_lo),
+                    int(r3_hi),
+                    self._c_r2_ids,
+                    self._c_r3_ids,
+                    int(self._c_max_rank_ids),
+                    ctypes.byref(recv_res),
+                )
+            )
+            if rc == _EP4_C_ERR_EOF or rc == _EP4_C_ERR_CLOSED:
                 return
-            magic, ver, mtype, flags, seq_id, layer, m_tokens, dim, topk, _aux, _ms = _EP_HDR_STRUCT.unpack(self._hdr_recv_buf)
-            if magic != _EP_MAGIC or ver != _EP_VERSION:
-                raise RuntimeError(f"Corrupt EP4 packet header on worker: magic={magic!r}, ver={ver}")
+            if rc == _EP4_C_ERR_NEED_GROW:
+                m_need = int(recv_res.m_tokens)
+                self._alloc_staging(m_need)
+                rc = int(
+                    self._c_lib.ep4_c_recv_dispatch_body(
+                        self._c_ctx,
+                        int(recv_res.msg_type),
+                        int(recv_res.flags),
+                        int(recv_res.seq_id),
+                        m_need,
+                        int(recv_res.dim),
+                        int(recv_res.topk),
+                        int(self._tx_x_i8_pin.data_ptr()),
+                        int(self._tx_x_sc_pin.data_ptr()),
+                        int(self._tx_idx_pin.data_ptr()),
+                        int(self._tx_w_pin.data_ptr()),
+                        int(r2_lo),
+                        int(r2_hi),
+                        int(r3_lo),
+                        int(r3_hi),
+                        self._c_r2_ids,
+                        self._c_r3_ids,
+                        int(self._c_max_rank_ids),
+                        ctypes.byref(recv_res),
+                    )
+                )
+            if rc != _EP4_C_OK:
+                if rc == _EP4_C_ERR_EOF or rc == _EP4_C_ERR_CLOSED:
+                    return
+                _raise_ep4_c_error("ep4_c_recv_dispatch", rc, int(recv_res.err_code))
+
+            mtype = int(recv_res.msg_type)
+            seq_id = int(recv_res.seq_id)
+            layer = int(recv_res.layer)
+            m_tokens = int(recv_res.m_tokens)
+            dim = int(recv_res.dim)
+            topk = int(recv_res.topk)
 
             if mtype == _EP_MSG_SHUTDOWN:
                 return
 
             if mtype == _EP_MSG_PING:
-                if m_tokens > self._max_tokens:
-                    self._alloc_staging(m_tokens)
-                rx_dual = bool(flags & _EP_FLAG_DUAL_RAIL)
                 x_i8_pin = self._tx_x_i8_pin[:m_tokens]
                 x_sc_pin = self._tx_x_sc_pin[:m_tokens]
-                self._recv_bytes_maybe_dual_rail(seq_id, _tensor_u8_memoryview(x_i8_pin), rx_dual)
-                _recv_exact_into(self._sock0, _tensor_u8_memoryview(x_sc_pin))
                 # Round-trip through ws-1 GPU H2D -> D2H to prove real GPU-to-GPU bit-exact INT8 wire.
                 with allow_compiler_frontend("sm120_ep_transport.worker_pong"), torch.cuda.device(self.device):
                     g_i8 = self._rx_y_i8_gpu[:m_tokens]
                     g_sc = self._rx_y_sc_gpu[:m_tokens]
-                    g_i8.copy_(x_i8_pin, non_blocking=False)
-                    g_sc.copy_(x_sc_pin, non_blocking=False)
-                    self._rx_y_i8_pin[:m_tokens].copy_(g_i8, non_blocking=False)
-                    self._rx_y_sc_pin[:m_tokens].copy_(g_sc, non_blocking=False)
-                out_i8_mv = _tensor_u8_memoryview(self._rx_y_i8_pin[:m_tokens])
-                out_sc_mv = _tensor_u8_memoryview(self._rx_y_sc_pin[:m_tokens])
-                tx_dual = self._sock1 is not None and len(out_i8_mv) >= self.dual_rail_threshold_bytes
-                pflags = _EP_FLAG_HAS_PAYLOAD | (_EP_FLAG_DUAL_RAIL if tx_dual else 0)
-                phdr = _EP_HDR_STRUCT.pack(
-                    _EP_MAGIC, _EP_VERSION, _EP_MSG_PONG, pflags, seq_id, 0, m_tokens, dim, topk, 0, 0.0
+                    with torch.cuda.stream(self.h2d_stream):
+                        g_i8.copy_(x_i8_pin, non_blocking=True)
+                        g_sc.copy_(x_sc_pin, non_blocking=True)
+                        self._rx_y_i8_pin[:m_tokens].copy_(g_i8, non_blocking=True)
+                        self._rx_y_sc_pin[:m_tokens].copy_(g_sc, non_blocking=True)
+                    self.h2d_stream.synchronize()
+                rc_p = int(
+                    self._c_lib.ep4_c_send_pong(
+                        self._c_ctx,
+                        seq_id,
+                        m_tokens,
+                        dim,
+                        topk,
+                        int(self._rx_y_i8_pin.data_ptr()),
+                        int(self._rx_y_sc_pin.data_ptr()),
+                        ctypes.byref(c_err),
+                    )
                 )
-                _send_all_mv(self._sock0, phdr)
-                self._send_bytes_maybe_dual_rail(seq_id, out_i8_mv, tx_dual)
-                _send_all_mv(self._sock0, out_sc_mv)
+                if rc_p != _EP4_C_OK:
+                    _raise_ep4_c_error("ep4_c_send_pong", rc_p, int(c_err.value))
                 continue
 
             if mtype == _EP_MSG_GET_STATS:
@@ -1384,62 +1552,38 @@ class SM120Ep4NodeTransport:
             if mtype != _EP_MSG_DISPATCH:
                 raise RuntimeError(f"Unsupported EP4 message type {mtype} on worker")
 
-            if dim != self.hidden_dim or topk != self.topk:
-                raise ValueError(f"Worker dispatch geometry mismatch: got ({dim}, {topk}), expected ({self.hidden_dim}, {self.topk})")
-            if m_tokens > self._max_tokens:
-                self._alloc_staging(m_tokens)
-
-            rx_dual = bool(flags & _EP_FLAG_DUAL_RAIL)
-            x_i8_pin = self._tx_x_i8_pin[:m_tokens]
-            x_sc_pin = self._tx_x_sc_pin[:m_tokens]
-            idx_pin = self._tx_idx_pin[:m_tokens]
-            w_pin = self._tx_w_pin[:m_tokens]
-
-            x_i8_mv = _tensor_u8_memoryview(x_i8_pin)
-            x_sc_mv = _tensor_u8_memoryview(x_sc_pin)
-            idx_mv = _tensor_u8_memoryview(idx_pin)
-            w_mv = _tensor_u8_memoryview(w_pin)
-            n_x = len(x_i8_mv)
-            n_sc = len(x_sc_mv)
-            n_i = len(idx_mv)
-            n_w = len(w_mv)
-            tot_body = n_x + n_sc + n_i + n_w
-
-            if not rx_dual and tot_body <= len(self._rx_coalesce_buf):
-                _recv_exact_into(self._sock0, self._rx_coalesce_mv[:tot_body])
-                o = 0
-                x_i8_mv[:] = self._rx_coalesce_mv[o : o + n_x]
-                o += n_x
-                x_sc_mv[:] = self._rx_coalesce_mv[o : o + n_sc]
-                o += n_sc
-                idx_mv[:] = self._rx_coalesce_mv[o : o + n_i]
-                o += n_i
-                w_mv[:] = self._rx_coalesce_mv[o : o + n_w]
-                dr0, dr1 = n_x, 0
-            else:
-                dr0, dr1 = self._recv_bytes_maybe_dual_rail(seq_id, x_i8_mv, rx_dual)
-                _recv_exact_into(self._sock0, x_sc_mv)
-                _recv_exact_into(self._sock0, idx_mv)
-                _recv_exact_into(self._sock0, w_mv)
-            rx_meta = _EP_HDR_STRUCT.size + n_sc + n_i + n_w
+            c2 = int(recv_res.rank2_count)
+            c3 = int(recv_res.rank3_count)
+            r2_eids: tuple[int, ...] | None = (
+                tuple(int(self._c_r2_ids[i]) for i in range(c2)) if c2 <= self._c_max_rank_ids else None
+            )
+            r3_eids: tuple[int, ...] | None = (
+                tuple(int(self._c_r3_ids[i]) for i in range(c3)) if c3 <= self._c_max_rank_ids else None
+            )
 
             pkt = Ep4WorkerDispatchPacket(
-                seq_id=int(seq_id),
-                layer=int(layer),
-                m_tokens=int(m_tokens),
-                dim=int(dim),
-                topk=int(topk),
-                x_i8_pin=x_i8_pin,
-                x_sc_pin=x_sc_pin,
-                topk_indices_pin=idx_pin,
-                topk_weights_pin=w_pin,
+                seq_id=seq_id,
+                layer=layer,
+                m_tokens=m_tokens,
+                dim=dim,
+                topk=topk,
+                x_i8_pin=self._tx_x_i8_pin[:m_tokens],
+                x_sc_pin=self._tx_x_sc_pin[:m_tokens],
+                topk_indices_pin=self._tx_idx_pin[:m_tokens],
+                topk_weights_pin=self._tx_w_pin[:m_tokens],
+                rank2_eids=r2_eids,
+                rank3_eids=r3_eids,
             )
             res = dispatch_handler(pkt)
-            if len(res) == 4:
-                y_i8_gpu, y_sc_gpu, compute_ms, compute_done_ev = res  # type: ignore[misc]
+            if len(res) == 5:
+                y_i8_gpu, y_sc_gpu, compute_ms, compute_done_ev, compute_stream = res
+            elif len(res) == 4:
+                y_i8_gpu, y_sc_gpu, compute_ms, compute_done_ev = res
+                compute_stream = None
             else:
-                y_i8_gpu, y_sc_gpu, compute_ms = res  # type: ignore[misc]
+                y_i8_gpu, y_sc_gpu, compute_ms = res
                 compute_done_ev = None
+                compute_stream = None
 
             if y_i8_gpu is not None and y_sc_gpu is not None:
                 y_dev = y_i8_gpu.device
@@ -1447,69 +1591,55 @@ class SM120Ep4NodeTransport:
                     y_i8_pin = self._rx_y_i8_pin[:m_tokens]
                     y_sc_pin = self._rx_y_sc_pin[:m_tokens]
                     d2h_st, ready_ev, done_ev = self._get_d2h_ctx(y_dev)
-                    if compute_done_ev is not None:
-                        d2h_st.wait_event(compute_done_ev)
-                    else:
-                        ready_ev.record(torch.cuda.current_stream(y_dev))
-                        d2h_st.wait_event(ready_ev)
                     y_i8_c = y_i8_gpu if y_i8_gpu.is_contiguous() else y_i8_gpu.contiguous()
                     y_sc_c = y_sc_gpu if y_sc_gpu.is_contiguous() else y_sc_gpu.contiguous()
-                    with torch.cuda.stream(d2h_st):
-                        y_i8_pin.copy_(y_i8_c, non_blocking=True)
-                        y_sc_pin.copy_(y_sc_c, non_blocking=True)
-                        done_ev.record(d2h_st)
-                    done_ev.synchronize()
-                y_i8_mv = _tensor_u8_memoryview(y_i8_pin)
-                y_sc_mv = _tensor_u8_memoryview(y_sc_pin)
-                n_yi8 = len(y_i8_mv)
-                n_ysc = len(y_sc_mv)
-                tx_dual = self._sock1 is not None and n_yi8 >= self.dual_rail_threshold_bytes
-                cflags = _EP_FLAG_HAS_PAYLOAD | (_EP_FLAG_DUAL_RAIL if tx_dual else 0)
-                hdr_sz = _EP_HDR_STRUCT.size
-                tot_c = hdr_sz + n_yi8 + n_ysc
-                if not tx_dual and tot_c <= len(self._tx_coalesce_buf):
-                    _EP_HDR_STRUCT.pack_into(
-                        self._tx_coalesce_buf,
-                        0,
-                        _EP_MAGIC,
-                        _EP_VERSION,
-                        _EP_MSG_COMBINE,
-                        cflags,
-                        seq_id,
-                        layer,
-                        m_tokens,
-                        dim,
-                        topk,
-                        0,
-                        float(compute_ms),
-                    )
-                    self._tx_coalesce_mv[hdr_sz : hdr_sz + n_yi8] = y_i8_mv
-                    self._tx_coalesce_mv[hdr_sz + n_yi8 : tot_c] = y_sc_mv
-                    _send_all_mv(self._sock0, self._tx_coalesce_mv[:tot_c])
-                    tr0, tr1 = n_yi8, 0
-                    tx_meta = hdr_sz + n_ysc
-                else:
-                    chdr = _EP_HDR_STRUCT.pack(
-                        _EP_MAGIC, _EP_VERSION, _EP_MSG_COMBINE, cflags, seq_id, layer, m_tokens, dim, topk, 0, float(compute_ms)
-                    )
-                    _send_all_mv(self._sock0, chdr)
-                    tr0, tr1 = self._send_bytes_maybe_dual_rail(seq_id, y_i8_mv, tx_dual)
-                    _send_all_mv(self._sock0, y_sc_mv)
-                    tx_meta = len(chdr) + n_ysc
+                    if compute_stream is not None:
+                        # Single-stream D2H directly behind compute (eliminates cross-stream event handoff!).
+                        with torch.cuda.stream(compute_stream):
+                            y_i8_pin.copy_(y_i8_c, non_blocking=True)
+                            y_sc_pin.copy_(y_sc_c, non_blocking=True)
+                            done_ev.record(compute_stream)
+                    else:
+                        if compute_done_ev is not None:
+                            d2h_st.wait_event(compute_done_ev)
+                        else:
+                            ready_ev.record(torch.cuda.current_stream(y_dev))
+                            d2h_st.wait_event(ready_ev)
+                        with torch.cuda.stream(d2h_st):
+                            y_i8_pin.copy_(y_i8_c, non_blocking=True)
+                            y_sc_pin.copy_(y_sc_c, non_blocking=True)
+                            done_ev.record(d2h_st)
+                d2h_ev_handle = int(done_ev.cuda_event)
+                has_out = 1
             else:
-                chdr = _EP_HDR_STRUCT.pack(
-                    _EP_MAGIC, _EP_VERSION, _EP_MSG_COMBINE, 0, seq_id, layer, m_tokens, dim, topk, 0, float(compute_ms)
+                d2h_ev_handle = 0
+                has_out = 0
+
+            rc_s = int(
+                self._c_lib.ep4_c_send_combine(
+                    self._c_ctx,
+                    seq_id,
+                    layer,
+                    m_tokens,
+                    dim,
+                    topk,
+                    has_out,
+                    float(compute_ms),
+                    d2h_ev_handle,
+                    int(self._rx_y_i8_pin.data_ptr()),
+                    int(self._rx_y_sc_pin.data_ptr()),
+                    ctypes.byref(send_stats),
                 )
-                _send_all_mv(self._sock0, chdr)
-                tr0, tr1 = 0, 0
-                tx_meta = len(chdr)
+            )
+            if rc_s != _EP4_C_OK:
+                _raise_ep4_c_error("ep4_c_send_combine", rc_s, int(send_stats.err_code))
 
             with self._stats_lock:
                 self._ep_dispatches += 1
-                self._ep_rx_bytes += rx_meta + dr0 + dr1
-                self._ep_tx_bytes += tx_meta + tr0 + tr1
-                self._ep_rail0_bytes += rx_meta + dr0 + tx_meta + tr0
-                self._ep_rail1_bytes += dr1 + tr1
+                self._ep_rx_bytes += int(recv_res.rx_bytes)
+                self._ep_tx_bytes += int(send_stats.tx_bytes)
+                self._ep_rail0_bytes += int(recv_res.rail0_bytes) + int(send_stats.rail0_bytes)
+                self._ep_rail1_bytes += int(recv_res.rail1_bytes) + int(send_stats.rail1_bytes)
                 self._ep_worker_compute_ms += float(compute_ms)
 
     def stats(self) -> Ep4TransportStats:
@@ -1531,6 +1661,7 @@ class SM120Ep4NodeTransport:
                 ep_rtt_min_ms=self._ep_rtt_min_ms,
                 ep_rtt_avg_ms=avg_rtt,
                 dual_rail_enabled=(self._sock1 is not None),
+                c_transport_enabled=(self._c_ctx is not None),
             )
 
     def reset_stats(self) -> None:
@@ -1551,20 +1682,19 @@ class SM120Ep4NodeTransport:
         if self._closed:
             return
         self._closed = True
-        if self._coord_queue is not None:
-            self._coord_queue.put(None)
-        if self._coord_thread is not None and self._coord_thread.is_alive():
-            self._coord_thread.join(timeout=2.0)
-        if self._rail1_queue is not None:
-            self._rail1_queue.put(None)
-        if self._rail1_thread is not None and self._rail1_thread.is_alive():
-            self._rail1_thread.join(timeout=2.0)
+        # Shutdown sockets BEFORE destroying C threads so any blocked recv/poll returns immediately
+        # while the file descriptors remain valid until after pthread_join.
         for s in (self._sock0, self._sock1):
             if s is not None:
                 try:
                     s.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
+        if self._c_ctx is not None:
+            self._c_lib.ep4_c_destroy(self._c_ctx)
+            self._c_ctx = None
+        for s in (self._sock0, self._sock1):
+            if s is not None:
                 try:
                     s.close()
                 except OSError:
@@ -2209,14 +2339,22 @@ def _resolve_remote_sub4_codec(
     return name, resolved
 
 
+_PACK_SUB4_HAS_COPACKED: bool = "copacked" in inspect.signature(pack_phase3_sub4_tensor).parameters
+_PROBE_SUB4_HAS_COPACKED: bool = "copacked" in inspect.signature(_probe_sub4_slot_layout).parameters
+
+
 def _pack_remote_sub4_tensor(
     w_f32: torch.Tensor,
     codec_expr: CodecExpr,
     *,
     align_bytes: int = _ALIGN_BYTES,
     fwht64_mat: torch.Tensor | None = None,
+    copacked: bool | None = None,
 ) -> tuple[torch.Tensor, tuple[tuple[str, int, int], ...]]:
-    return pack_phase3_sub4_tensor(w_f32, codec_expr, align_bytes=align_bytes, fwht64_mat=fwht64_mat)
+    kw: dict[str, Any] = {"align_bytes": align_bytes, "fwht64_mat": fwht64_mat}
+    if copacked is not None and _PACK_SUB4_HAS_COPACKED:
+        kw["copacked"] = bool(copacked)
+    return pack_phase3_sub4_tensor(w_f32, codec_expr, **kw)
 
 
 class RemoteSafetensorsMoECache:
@@ -2226,7 +2364,7 @@ class RemoteSafetensorsMoECache:
     both explicit-view and zero-sync GPU-routed grouped indirect MoE (``expert_to_slot_gpu``,
     ``get_gpu_slab_info``, ``ensure_experts_for_gpu_routing``, ``preload_experts``,
     ``prefetch_layer_async``), plus zero-quantization remote AOT sub-4 streaming over dual-rail
-    TCP when ``ws-2`` serves a matching ``AotFlatExpertArchive``.
+    TCP when ``ws-2`` serves a matching ``AotFlatExpertArchive`` (including ``copacked_64x64_v1``).
     """
 
     def __init__(
@@ -2249,6 +2387,7 @@ class RemoteSafetensorsMoECache:
         protected_layers: Sequence[int] = (0,),
         sub4_sparse_k: int = 2,
         sub4_codec_expr: CodecExpr | None = None,
+        copacked: bool | None = None,
         aot_cache_dir: str | Path | None = None,
         min_vram_slots: int = 1,
         mxfp4_weight_dtype: Mxfp4WeightDtypeKind = "uint8",
@@ -2272,6 +2411,9 @@ class RemoteSafetensorsMoECache:
         self._is_protected_subpool: bool = bool(_is_protected_subpool)
         self._sub4_codec_name: str | None = None
         self._uses_fwht64: bool = bool(use_fwht64) if weight_mode == "sm120_sub4" else False
+        self._copacked_req: bool | None = copacked
+        self._sub4_copacked: bool = False
+        self._sub4_layout_id: str | None = None
         self._layer0_mode: Layer0ModeKind = layer0_mode
         self._protected_layers: tuple[int, ...] = ()
         self._protected_layer_set: frozenset[int] = frozenset()
@@ -2332,13 +2474,23 @@ class RemoteSafetensorsMoECache:
                     self._fwht64_mat_gpu = _get_fwht64_matrix(
                         self.device, int(RAD_FWHT64_BASIS.rad_sign_mask), inverse=False
                     )
-                self._sub4_layout = _probe_sub4_slot_layout(
-                    self._mxfp4_layout,
-                    expr,
-                    codec_name=cname,
-                    uses_fwht64=self._uses_fwht64,
-                    device=self.device,
-                    fwht64_mat=self._fwht64_mat_gpu,
+                probe_kw: dict[str, Any] = {
+                    "codec_name": cname,
+                    "uses_fwht64": self._uses_fwht64,
+                    "device": self.device,
+                    "fwht64_mat": self._fwht64_mat_gpu,
+                }
+                if copacked is not None and _PROBE_SUB4_HAS_COPACKED:
+                    probe_kw["copacked"] = bool(copacked)
+                self._sub4_layout = _probe_sub4_slot_layout(self._mxfp4_layout, expr, **probe_kw)
+                w1_snames = {sn for sn, _so, _sl in self._sub4_layout.proj_stream_offsets["w1"]}
+                self._sub4_copacked = "copack" in w1_snames
+                self._sub4_layout_id = str(
+                    getattr(
+                        self._sub4_layout,
+                        "layout_id",
+                        "copacked_64x64_v1" if self._sub4_copacked else "separate_streams_v1",
+                    )
                 )
                 self._slot_bytes: int = self._sub4_layout.slot_bytes
                 with torch.cuda.device(self.device), allow_compiler_frontend("sm120_ep_transport.fp4_lut"):
@@ -2378,6 +2530,7 @@ class RemoteSafetensorsMoECache:
                         use_fwht64=self._uses_fwht64 if prot_mode == "sm120_sub4" else False,
                         layer0_mode="same",
                         protected_layers=(),
+                        copacked=copacked if prot_mode == "sm120_sub4" else None,
                         aot_cache_dir=aot_cache_dir,
                         min_vram_slots=min_vram_slots,
                         mxfp4_weight_dtype=mxfp4_weight_dtype,
@@ -2409,14 +2562,27 @@ class RemoteSafetensorsMoECache:
                     r_slot = int(lmeta.get("slot_bytes", 0))
                     r_nexp = int(lmeta.get("num_experts", 0))
                     r_dig = str(lmeta.get("codec_digest_hex", ""))[:32]
+                    r_layout = lmeta.get("layout")
                     if r_wm == self.weight_mode:
-                        if r_nexp != self._num_experts or r_slot != self._slot_bytes or r_dig != exp_digest.hex():
+                        layout_mismatch = (
+                            self.weight_mode == "sm120_sub4"
+                            and isinstance(r_layout, str)
+                            and self._sub4_layout_id is not None
+                            and r_layout != self._sub4_layout_id
+                        )
+                        if (
+                            r_nexp != self._num_experts
+                            or r_slot != self._slot_bytes
+                            or r_dig != exp_digest.hex()
+                            or layout_mismatch
+                        ):
                             raise ValueError(
                                 f"Remote weight server flat AOT mismatch at layer {li}: "
                                 f"server=(weight_mode={r_wm!r}, codec={lmeta.get('codec')!r}, "
-                                f"fwht64={lmeta.get('fwht64')}, slot_bytes={r_slot}, digest={r_dig}), "
+                                f"layout={r_layout!r}, fwht64={lmeta.get('fwht64')}, slot_bytes={r_slot}, digest={r_dig}), "
                                 f"client=(weight_mode={self.weight_mode!r}, codec={self._sub4_codec_name!r}, "
-                                f"fwht64={self._uses_fwht64}, slot_bytes={self._slot_bytes}, digest={exp_digest.hex()})"
+                                f"layout={self._sub4_layout_id!r}, fwht64={self._uses_fwht64}, "
+                                f"slot_bytes={self._slot_bytes}, digest={exp_digest.hex()})"
                             )
                         self._remote_aot_layers.add(li)
 
@@ -2557,6 +2723,11 @@ class RemoteSafetensorsMoECache:
                             sn: self._vram_base_ptr + slay.proj_offsets["w2"] + so
                             for sn, so, _sl in slay.proj_stream_offsets["w2"]
                         }
+                        slab_extra: dict[str, Any] = {}
+                        if "layout_id" in GpuMoESlabInfo.__dataclass_fields__:
+                            slab_extra["layout_id"] = self._sub4_layout_id or (
+                                "copacked_64x64_v1" if "copack" in w1_sp else "separate_streams_v1"
+                            )
                         for li in self._active_bulk_layers:
                             self._slab_info_cache[li] = GpuMoESlabInfo(
                                 layer=li,
@@ -2588,6 +2759,7 @@ class RemoteSafetensorsMoECache:
                                 sub4_codec_name=slay.sub4_codec_name,
                                 uses_fwht64=slay.uses_fwht64,
                                 is_protected=bool(self._is_protected_subpool),
+                                **slab_extra,
                             )
             else:
                 self._vram_base_ptr = 0
@@ -2737,6 +2909,14 @@ class RemoteSafetensorsMoECache:
     @property
     def uses_fwht64(self) -> bool:
         return self._uses_fwht64
+
+    @property
+    def is_copacked(self) -> bool:
+        return self._sub4_copacked
+
+    @property
+    def sub4_layout_id(self) -> str | None:
+        return self._sub4_layout_id
 
     @property
     def layer0_mode(self) -> Layer0ModeKind:
@@ -3220,7 +3400,11 @@ class RemoteSafetensorsMoECache:
                         w_f32 = decode_mxfp4_tensor(w_gpu, s_gpu, out_dtype=torch.float32, lut_f32=self._fp4_lut_gpu)
                         del w_gpu, s_gpu
                         blob, s_offs = _pack_remote_sub4_tensor(
-                            w_f32, slay.codec_expr, align_bytes=_ALIGN_BYTES, fwht64_mat=self._fwht64_mat_gpu
+                            w_f32,
+                            slay.codec_expr,
+                            align_bytes=_ALIGN_BYTES,
+                            fwht64_mat=self._fwht64_mat_gpu,
+                            copacked=self._copacked_req,
                         )
                         del w_f32
                         exp_nb = slay.proj_nbytes[proj_nm]
@@ -3298,7 +3482,11 @@ class RemoteSafetensorsMoECache:
                 w_f32 = decode_mxfp4_tensor(w_gpu, s_gpu, out_dtype=torch.float32, lut_f32=self._fp4_lut_gpu)
                 del w_gpu, s_gpu
                 blob, s_offs = _pack_remote_sub4_tensor(
-                    w_f32, slay.codec_expr, align_bytes=_ALIGN_BYTES, fwht64_mat=self._fwht64_mat_gpu
+                    w_f32,
+                    slay.codec_expr,
+                    align_bytes=_ALIGN_BYTES,
+                    fwht64_mat=self._fwht64_mat_gpu,
+                    copacked=self._copacked_req,
                 )
                 del w_f32
                 exp_nb = slay.proj_nbytes[proj_nm]
@@ -3877,6 +4065,8 @@ class RemoteSafetensorsMoECache:
             extra["uses_fwht64"] = self._uses_fwht64
         if "is_protected" in fnames:
             extra["is_protected"] = self._is_protected_subpool
+        if "layout_id" in fnames:
+            extra["layout_id"] = self._sub4_layout_id or ("copacked_64x64_v1" if "copack" in s1 else "separate_streams_v1")
         return ExpertSub4Views(
             layer=layer,
             expert_id=expert_id,

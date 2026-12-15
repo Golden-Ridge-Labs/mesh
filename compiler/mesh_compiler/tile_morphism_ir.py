@@ -21,11 +21,11 @@ from .operation_types import CollectiveAlgebra
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from enum import Enum
+from enum import Enum, StrEnum
 import math
 from typing import Any, Generic, Literal, TypeVar
 
-from .algebra import ALG_C2_INTERVAL, MonoidCombineIR, classify_monoid_algebra
+from .algebra import ALG_C2_INTERVAL, MonoidCombineIR, TransferOp, classify_monoid_algebra
 from .basis_gauge_types import AlgebraicFrame, ErrorCertificate, IDENTITY_FRAME, SyncDomainKind
 from .codec_algebra import ATOM_WIRE_BF16, CodecExpr, adjoint_codec_expr, is_homomorphic_for_monoid
 from .tile_monoid_ir import AffineGuard, IndirectTileDomain, LayoutMorphism
@@ -1954,17 +1954,469 @@ def price_quotient_epoch_makespan(
     )
 
 
+# ---------------------------------------------------------------------------
+# Generic Quantized Wire IR & Dual-Microbatch Overlap Planning
+# ---------------------------------------------------------------------------
+
+
+class WireFormat(StrEnum):
+    """Canonical activation/inter-CTA wire quantization and storage layouts."""
+
+    ROW_I8_F32 = "row_i8_f32"
+    BLK64_I8_UE8M0 = "blk64_i8_ue8m0"
+    BLK32_MXFP8_UE8M0 = "blk32_mxfp8_ue8m0"
+    BLK16_NVFP4 = "blk16_nvfp4"
+    FP16 = "fp16"
+    BF16 = "bf16"
+    FP32 = "fp32"
+    INT8_RAW = "int8_raw"
+
+    @property
+    def block_size(self) -> int:
+        if self == WireFormat.BLK64_I8_UE8M0:
+            return 64
+        if self == WireFormat.BLK32_MXFP8_UE8M0:
+            return 32
+        if self == WireFormat.BLK16_NVFP4:
+            return 16
+        if self == WireFormat.ROW_I8_F32:
+            return 0
+        return 1
+
+    @property
+    def scale_dtype(self) -> str:
+        if self in (WireFormat.BLK64_I8_UE8M0, WireFormat.BLK32_MXFP8_UE8M0):
+            return "ue8m0"
+        if self == WireFormat.BLK16_NVFP4:
+            return "fp8_e4m3"
+        if self == WireFormat.ROW_I8_F32:
+            return "fp32"
+        return "none"
+
+    @property
+    def is_cta_local_quant(self) -> bool:
+        return self in (
+            WireFormat.BLK64_I8_UE8M0,
+            WireFormat.BLK32_MXFP8_UE8M0,
+            WireFormat.BLK16_NVFP4,
+        )
+
+    @property
+    def requires_row_amax_reduction(self) -> bool:
+        return self == WireFormat.ROW_I8_F32
+
+    def data_bytes_per_row(self, cols: int) -> int:
+        c = max(0, int(cols))
+        if self == WireFormat.BLK16_NVFP4:
+            return (c + 1) // 2
+        if self in (WireFormat.FP16, WireFormat.BF16):
+            return c * 2
+        if self == WireFormat.FP32:
+            return c * 4
+        return c
+
+    def scale_bytes_per_row(self, cols: int) -> int:
+        c = max(0, int(cols))
+        if c == 0:
+            return 0
+        if self == WireFormat.ROW_I8_F32:
+            return 4
+        if self == WireFormat.BLK64_I8_UE8M0:
+            return (c + 63) // 64
+        if self == WireFormat.BLK32_MXFP8_UE8M0:
+            return (c + 31) // 32
+        if self == WireFormat.BLK16_NVFP4:
+            return (c + 15) // 16
+        return 0
+
+    def row_bytes(self, cols: int) -> int:
+        return self.data_bytes_per_row(cols) + self.scale_bytes_per_row(cols)
+
+    def tensor_bytes(self, rows: int, cols: int) -> int:
+        return max(0, int(rows)) * self.row_bytes(cols)
+
+
+@dataclass(frozen=True)
+class BlockScaleWire:
+    """Typed inter-CTA wire edge carrying quantized payload and block/row scale metadata."""
+
+    wire_id: str
+    wire_format: WireFormat
+    rows: int
+    cols: int
+    block_size: int | None = None
+    scale_dtype: str | None = None
+    codec: CodecExpr | None = None
+
+    def __post_init__(self) -> None:
+        if not self.wire_id:
+            raise TileMorphismError("BlockScaleWire requires non-empty wire_id")
+        fmt = WireFormat(self.wire_format)
+        object.__setattr__(self, "wire_format", fmt)
+        r, c = int(self.rows), int(self.cols)
+        if r < 1 or c < 1:
+            raise TileMorphismError(f"BlockScaleWire {self.wire_id!r} requires positive (rows, cols), got {(r, c)}")
+        object.__setattr__(self, "rows", r)
+        object.__setattr__(self, "cols", c)
+        bs = fmt.block_size if self.block_size is None else int(self.block_size)
+        if bs < 0:
+            raise TileMorphismError(f"BlockScaleWire {self.wire_id!r} block_size must be >= 0, got {bs}")
+        object.__setattr__(self, "block_size", bs)
+        sd = fmt.scale_dtype if self.scale_dtype is None else str(self.scale_dtype)
+        object.__setattr__(self, "scale_dtype", sd)
+
+    def data_bytes(self) -> int:
+        return self.rows * self.wire_format.data_bytes_per_row(self.cols)
+
+    def scale_bytes(self) -> int:
+        return self.rows * self.wire_format.scale_bytes_per_row(self.cols)
+
+    def total_bytes(self) -> int:
+        return self.data_bytes() + self.scale_bytes()
+
+    @property
+    def is_block64_promotable(self) -> bool:
+        return self.wire_format == WireFormat.ROW_I8_F32 and (self.cols % 64) == 0
+
+    def promoted_to_blk64(self) -> BlockScaleWire:
+        if not self.is_block64_promotable:
+            raise TileMorphismError(
+                f"BlockScaleWire {self.wire_id!r} ({self.wire_format.value}, cols={self.cols}) is not block-64 promotable"
+            )
+        return BlockScaleWire(
+            wire_id=self.wire_id,
+            wire_format=WireFormat.BLK64_I8_UE8M0,
+            rows=self.rows,
+            cols=self.cols,
+            block_size=64,
+            scale_dtype="ue8m0",
+            codec=self.codec,
+        )
+
+
+class WireOpKind(StrEnum):
+    """Generic model-agnostic op kinds over quantized compute/transfer wire graphs."""
+
+    GEMM = "gemm"
+    GROUPED_MOE_W13 = "grouped_moe_w13"
+    GROUPED_MOE_W2 = "grouped_moe_w2"
+    ROPE = "rope"
+    KV_NORM_ROPE_PACK = "kv_norm_rope_pack"
+    HC_POST = "hc_post"
+    SWIGLU = "swiglu"
+    ROUTER = "router"
+    NORM = "norm"
+    TRANSFER = "transfer"
+
+    @property
+    def is_contraction(self) -> bool:
+        return self in (
+            WireOpKind.GEMM,
+            WireOpKind.GROUPED_MOE_W13,
+            WireOpKind.GROUPED_MOE_W2,
+            WireOpKind.ROUTER,
+        )
+
+    @property
+    def is_horizontal_fusible(self) -> bool:
+        return self in (WireOpKind.GEMM, WireOpKind.ROUTER)
+
+    @property
+    def is_epilogue_producer(self) -> bool:
+        return self in (
+            WireOpKind.GEMM,
+            WireOpKind.GROUPED_MOE_W13,
+            WireOpKind.GROUPED_MOE_W2,
+            WireOpKind.ROUTER,
+        )
+
+    @property
+    def is_fusible_epilogue(self) -> bool:
+        return self in (
+            WireOpKind.ROPE,
+            WireOpKind.KV_NORM_ROPE_PACK,
+            WireOpKind.HC_POST,
+            WireOpKind.SWIGLU,
+        )
+
+
+@dataclass(frozen=True)
+class WireOpNode:
+    """Generic quantized compute/communication IR node for target fusion & wire passes."""
+
+    op_id: str
+    kind: WireOpKind
+    inputs: tuple[str, ...] = ()
+    outputs: tuple[str, ...] = ()
+    m: int = 1
+    n: int = 1
+    k: int = 0
+    h_q: int = 0
+    h_kv: int = 0
+    input_wire_format: WireFormat = WireFormat.ROW_I8_F32
+    output_wire_format: WireFormat = WireFormat.ROW_I8_F32
+    weight_codec: CodecExpr | str | None = None
+    weight_id: str = ""
+    can_fuse_epilogue: bool = True
+    device_rank: int = 0
+    needs_cross_cta_amax_barrier: bool | None = None
+    attrs: tuple[tuple[str, Any], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.op_id:
+            raise TileMorphismError("WireOpNode requires non-empty op_id")
+        kind_e = WireOpKind(self.kind)
+        object.__setattr__(self, "kind", kind_e)
+        in_w = tuple(str(w) for w in self.inputs)
+        out_w = tuple(str(w) for w in self.outputs)
+        object.__setattr__(self, "inputs", in_w)
+        object.__setattr__(self, "outputs", out_w)
+        m_i, n_i, k_i = int(self.m), int(self.n), int(self.k)
+        hq_i, hkv_i, rk_i = int(self.h_q), int(self.h_kv), int(self.device_rank)
+        if m_i < 1 or n_i < 1 or k_i < 0 or hq_i < 0 or hkv_i < 0 or rk_i < 0:
+            raise TileMorphismError(
+                f"WireOpNode {self.op_id!r} invalid shape/rank: "
+                f"m={m_i}, n={n_i}, k={k_i}, h_q={hq_i}, h_kv={hkv_i}, device_rank={rk_i}"
+            )
+        if kind_e.is_contraction and k_i < 1:
+            raise TileMorphismError(f"Contraction WireOpNode {self.op_id!r} ({kind_e.value}) requires k >= 1, got {k_i}")
+        object.__setattr__(self, "m", m_i)
+        object.__setattr__(self, "n", n_i)
+        object.__setattr__(self, "k", k_i)
+        object.__setattr__(self, "h_q", hq_i)
+        object.__setattr__(self, "h_kv", hkv_i)
+        object.__setattr__(self, "device_rank", rk_i)
+        in_fmt = WireFormat(self.input_wire_format)
+        out_fmt = WireFormat(self.output_wire_format)
+        object.__setattr__(self, "input_wire_format", in_fmt)
+        object.__setattr__(self, "output_wire_format", out_fmt)
+        object.__setattr__(self, "can_fuse_epilogue", bool(self.can_fuse_epilogue))
+        if self.needs_cross_cta_amax_barrier is None:
+            needs_bar = bool(kind_e.is_contraction and out_fmt.requires_row_amax_reduction)
+        else:
+            needs_bar = bool(self.needs_cross_cta_amax_barrier)
+        object.__setattr__(self, "needs_cross_cta_amax_barrier", needs_bar)
+        if isinstance(self.attrs, Mapping):
+            norm_attrs = tuple(sorted((str(ak), av) for ak, av in self.attrs.items()))
+        else:
+            norm_attrs = tuple((str(ak), av) for ak, av in self.attrs)
+        object.__setattr__(self, "attrs", norm_attrs)
+
+    @property
+    def x_wire_id(self) -> str:
+        return self.inputs[0] if self.inputs else ""
+
+    @property
+    def out_wire_id(self) -> str:
+        return self.outputs[0] if self.outputs else ""
+
+    def attr_dict(self) -> dict[str, Any]:
+        return dict(self.attrs)
+
+    def input_wire_spec(self) -> BlockScaleWire | None:
+        if not self.x_wire_id:
+            return None
+        cols = self.k if self.kind.is_contraction else self.n
+        return BlockScaleWire(self.x_wire_id, self.input_wire_format, self.m, cols)
+
+    def output_wire_spec(self) -> BlockScaleWire | None:
+        if not self.out_wire_id:
+            return None
+        return BlockScaleWire(self.out_wire_id, self.output_wire_format, self.m, self.n)
+
+
+@dataclass(frozen=True)
+class MicrobatchOverlapPlan:
+    """Analytical and executable dual-microbatch communication-computation overlap schedule."""
+
+    num_microbatches: Literal[1, 2]
+    slices: tuple[tuple[int, int], ...]
+    predicted_makespan_ms: float
+    predicted_speedup: float
+    overlap_hidden_ms: float
+    stage_order: tuple[str, ...]
+    total_tokens: int
+    monolithic_makespan_ms: float
+    dual_makespan_ms: float
+    raw_overlap_ms: float
+    reason: str
+    collective_kind: CollectiveAlgebra | None = None
+    sm_count: int = 170
+
+
+_MONOLITHIC_STAGE_ORDER: tuple[str, ...] = (
+    "dispatch_remote:A",
+    "wait_remote:A",
+    "run_local:A",
+    "combine:A",
+)
+_DUAL_MICROBATCH_STAGE_ORDER: tuple[str, ...] = (
+    "dispatch_remote:A",
+    "run_local:B",
+    "wait_remote:A",
+    "dispatch_remote:B",
+    "run_local:A",
+    "wait_remote:B",
+    "combine:A",
+    "combine:B",
+)
+
+
+def plan_microbatch_comm_overlap(
+    m: int,
+    *,
+    rtt_s: float = 0.0,
+    payload_bytes_per_tok: int = 0,
+    link_bw_Bps: float = 10e9,
+    bw_Bps: float | None = None,
+    t_remote_per_tok_s: float = 0.0,
+    t_local_base_s: float = 0.0,
+    t_local_per_tok_s: float = 0.0,
+    t_local_fn: Callable[[int], float] | None = None,
+    t_remote_fn: Callable[[int], float] | None = None,
+    transfer_op: TransferOp | None = None,
+    sm_count: int = 170,
+    split_overhead_s: float = 5e-6,
+    min_speedup: float = 1.0,
+) -> MicrobatchOverlapPlan:
+    """Analytically schedule monolithic (k=1) vs dual-microbatch (k=2) comm-compute overlap.
+
+    Evaluates exact 2-engine critical-path makespan via ``price_quotient_epoch_makespan``:
+    - ``k = 1``: monolithic serialized step ``T_remote(M) + T_local(M)`` on ``[(0, M)]``.
+    - ``k = 2``: dual-microbatch ``M_a = M // 2, M_b = M - M_a`` across 2 streams where
+      ``stream_a`` dispatches remote microbatch A while ``stream_b`` runs local compute on B,
+      then ``stream_b`` dispatches remote B while ``stream_a`` runs local compute on A:
+      ``max(T_remote(M_a), T_local(M_b)) + max(T_remote(M_b), T_local(M_a)) + split_overhead_s``.
+    """
+    m_i = int(m)
+    if m_i < 1:
+        raise ValueError(f"plan_microbatch_comm_overlap requires m >= 1, got {m_i}")
+    eff_bw = float(bw_Bps) if bw_Bps is not None else float(link_bw_Bps)
+    if eff_bw <= 0.0 or not math.isfinite(eff_bw):
+        raise ValueError(f"link_bw_Bps must be finite and > 0, got {eff_bw}")
+    rtt = float(rtt_s)
+    pay_b = int(payload_bytes_per_tok)
+    t_rem_tok = float(t_remote_per_tok_s)
+    t_loc_base = float(t_local_base_s)
+    t_loc_tok = float(t_local_per_tok_s)
+    ovh = float(split_overhead_s)
+    min_sp = float(min_speedup)
+    sm_i = int(sm_count)
+    if any(v < 0.0 or not math.isfinite(v) for v in (rtt, t_rem_tok, t_loc_base, t_loc_tok, ovh)) or pay_b < 0:
+        raise ValueError("Timing and payload parameters must be finite and non-negative")
+    if sm_i < 1:
+        raise ValueError(f"sm_count must be >= 1, got {sm_i}")
+    if min_sp < 1.0 or not math.isfinite(min_sp):
+        raise ValueError(f"min_speedup must be finite and >= 1.0, got {min_sp}")
+    if transfer_op is not None and not isinstance(transfer_op, TransferOp):
+        raise TypeError(f"transfer_op must be a TransferOp or None, got {type(transfer_op)!r}")
+
+    def _eval_remote_us(toks: int) -> float:
+        if t_remote_fn is not None:
+            v = float(t_remote_fn(toks))
+            if v < 0.0 or not math.isfinite(v):
+                raise ValueError(f"t_remote_fn({toks}) returned invalid duration {v}")
+            return v * 1e6
+        return (rtt + (float(toks * pay_b) / eff_bw) + float(toks) * t_rem_tok) * 1e6
+
+    def _eval_local_us(toks: int) -> float:
+        if t_local_fn is not None:
+            v = float(t_local_fn(toks))
+            if v < 0.0 or not math.isfinite(v):
+                raise ValueError(f"t_local_fn({toks}) returned invalid duration {v}")
+            return v * 1e6
+        return (t_loc_base + float(toks) * t_loc_tok) * 1e6
+
+    rem_full_us = _eval_remote_us(m_i)
+    loc_full_us = _eval_local_us(m_i)
+    mono_res = price_quotient_epoch_makespan((
+        ("remote:A", "remote_link", rem_full_us, 1, ()),
+        ("local:A", "local_compute", loc_full_us, 1, ("remote:A",)),
+    ))
+    mono_ms = mono_res.makespan_us / 1e3
+    ck = transfer_op.collective_kind if transfer_op is not None else None
+
+    if m_i < 2:
+        return MicrobatchOverlapPlan(
+            num_microbatches=1,
+            slices=((0, m_i),),
+            predicted_makespan_ms=round(mono_ms, 6),
+            predicted_speedup=1.0,
+            overlap_hidden_ms=0.0,
+            stage_order=_MONOLITHIC_STAGE_ORDER,
+            total_tokens=m_i,
+            monolithic_makespan_ms=round(mono_ms, 6),
+            dual_makespan_ms=round(mono_ms, 6),
+            raw_overlap_ms=0.0,
+            reason="m_lt_2",
+            collective_kind=ck,
+            sm_count=sm_i,
+        )
+
+    m_a = m_i // 2
+    m_b = m_i - m_a
+    rem_a_us = _eval_remote_us(m_a)
+    rem_b_us = _eval_remote_us(m_b)
+    loc_a_us = _eval_local_us(m_a)
+    loc_b_us = _eval_local_us(m_b)
+    dual_res = price_quotient_epoch_makespan((
+        ("remote:A", "remote_link", rem_a_us, 1, ()),
+        ("local:B", "local_compute", loc_b_us, 1, ()),
+        ("remote:B", "remote_link", rem_b_us, 1, ("remote:A", "local:B")),
+        ("local:A", "local_compute", loc_a_us, 1, ("remote:A", "local:B")),
+    ))
+    dual_ms = (dual_res.makespan_us + ovh * 1e6) / 1e3
+    raw_ov_ms = dual_res.overlapped_us / 1e3
+
+    use_dual = mono_ms > 0.0 and dual_ms < (mono_ms / min_sp) - 1e-9
+    if use_dual:
+        hidden_ms = max(0.0, mono_ms - dual_ms)
+        speedup = mono_ms / max(dual_ms, 1e-12)
+        return MicrobatchOverlapPlan(
+            num_microbatches=2,
+            slices=((0, m_a), (m_a, m_i)),
+            predicted_makespan_ms=round(dual_ms, 6),
+            predicted_speedup=round(speedup, 6),
+            overlap_hidden_ms=round(hidden_ms, 6),
+            stage_order=_DUAL_MICROBATCH_STAGE_ORDER,
+            total_tokens=m_i,
+            monolithic_makespan_ms=round(mono_ms, 6),
+            dual_makespan_ms=round(dual_ms, 6),
+            raw_overlap_ms=round(raw_ov_ms, 6),
+            reason="dual_microbatch_overlap_beneficial",
+            collective_kind=ck,
+            sm_count=sm_i,
+        )
+
+    return MicrobatchOverlapPlan(
+        num_microbatches=1,
+        slices=((0, m_i),),
+        predicted_makespan_ms=round(mono_ms, 6),
+        predicted_speedup=1.0,
+        overlap_hidden_ms=0.0,
+        stage_order=_MONOLITHIC_STAGE_ORDER,
+        total_tokens=m_i,
+        monolithic_makespan_ms=round(mono_ms, 6),
+        dual_makespan_ms=round(dual_ms, 6),
+        raw_overlap_ms=round(raw_ov_ms, 6),
+        reason="monolithic_faster_due_to_rtt_or_base_overhead",
+        collective_kind=ck,
+        sm_count=sm_i,
+    )
+
+
 __all__ = [
-    "Coord", "CtaTraversalSpec", "DistributedTileSet", "EngineKind", "Fiber", "FissionEpochSchedule",
-    "FoldVertex", "Hop", "Key", "Locus", "MemSpace", "MonoidSpecLaw", "Occ", "OccPhase",
-    "PhysicalRegion", "Placement", "QuotientBlockPlan", "QuotientMakespanResult", "RegionEffects",
-    "RoutingHypergraph", "ScheduledTileMorphism", "SteinerRoutingSolution", "SyncGroup",
-    "Synchronization", "Term", "TileFiberState", "TileIndexSpace", "TileMorphism",
-    "TileMorphismError", "Traversal", "VisibilityScope",
+    "BlockScaleWire", "Coord", "CtaTraversalSpec", "DistributedTileSet", "EngineKind", "Fiber",
+    "FissionEpochSchedule", "FoldVertex", "Hop", "Key", "Locus", "MemSpace",
+    "MicrobatchOverlapPlan", "MonoidSpecLaw", "Occ", "OccPhase", "PhysicalRegion", "Placement",
+    "QuotientBlockPlan", "QuotientMakespanResult", "RegionEffects", "RoutingHypergraph",
+    "ScheduledTileMorphism", "SteinerRoutingSolution", "SyncGroup", "Synchronization", "Term",
+    "TileFiberState", "TileIndexSpace", "TileMorphism", "TileMorphismError", "Traversal",
+    "VisibilityScope", "WireFormat", "WireOpKind", "WireOpNode",
     "adjoint_routing_hypergraph", "build_collective_routing_hypergraph",
-    "build_lex_swizzled_traversal", "compose_tile_morphisms", "price_quotient_epoch_makespan",
-    "solve_cta_swizzle_traversal", "solve_fission_traversal_epochs",
-    "solve_quotient_blocks_2d", "solve_steiner_placement_and_routing",
-    "solve_sync_group_quotient", "verify_scheduled_tile_morphism",
-    "verify_zero_copy_swizzle_compatibility",
+    "build_lex_swizzled_traversal", "compose_tile_morphisms", "plan_microbatch_comm_overlap",
+    "price_quotient_epoch_makespan", "solve_cta_swizzle_traversal",
+    "solve_fission_traversal_epochs", "solve_quotient_blocks_2d",
+    "solve_steiner_placement_and_routing", "solve_sync_group_quotient",
+    "verify_scheduled_tile_morphism", "verify_zero_copy_swizzle_compatibility",
 ]

@@ -3082,6 +3082,27 @@ def _build_trit5_lut_u32() -> tuple[int, ...]:
 TRIT5_LUT_U32: tuple[int, ...] = _build_trit5_lut_u32()
 
 
+def _build_trit5_i8x5_mul16_lut_u32() -> tuple[int, ...]:
+    """243-entry SM120 shared-memory LUT packing 5 signed ``{-16, 0, +16}`` trits into one ``u32`` (`972 B`).
+
+    Low 4 bytes hold ``(w0, w1, w2, w3)`` with bits ``0..3`` zero; bits ``0..3`` hold ``(w4 >> 4) & 0xF``.
+    Unpack: ``lo = e & 0xFFFFFFF0u`` (4 signed ``int8_t``), ``hi = (e << 4) & 0xF0u`` (5th signed ``int8_t``).
+    """
+    tbl: list[int] = []
+    for b in range(243):
+        v = b
+        ws = []
+        for _ in range(5):
+            t = (v % 3) - 1
+            v //= 3
+            ws.append((t * 16) & 0xFF)
+        tbl.append(ws[0] | (ws[1] << 8) | (ws[2] << 16) | (ws[3] << 24) | ((ws[4] >> 4) & 0x0F))
+    return tuple(tbl)
+
+
+TRIT5_I8X5_MUL16_LUT_U32: tuple[int, ...] = _build_trit5_i8x5_mul16_lut_u32()
+
+
 def pack_trit5_bytes(trits: Sequence[int]) -> bytes:
     """Pack signed ternary weights ``w_i in {-1, 0, +1}`` at 5 trits/byte (1.60 bpw asymptotic, 13 B per 64 elems)."""
     out = bytearray()
@@ -4866,14 +4887,22 @@ def _micro_decode_alu_ops(micro: CodecMicroProgram) -> float:
     i8_blk_sc = _micro_needs_i8_blk_scale(micro)
     for op in micro.ops:
         if isinstance(op, OrthoTransformOp): ops_c += 6.0
-        elif isinstance(op, DequantAtomOp) and op.atom_kind != MicroAtom.ZERO: ops_c += 2.0
+        elif isinstance(op, DequantAtomOp) and op.atom_kind != MicroAtom.ZERO:
+            if op.atom_kind == MicroAtom.MIXED_RADIX_I8 and op.swar_storage_packing == "trit5":
+                ops_c += 0.6
+            elif op.atom_kind == MicroAtom.MIXED_RADIX_I8 and op.swar_storage_packing == "swar_tans":
+                ops_c += 1.4
+            elif op.atom_kind == MicroAtom.LUT_I8 and op.lut_entries in (4, 8):
+                ops_c += 0.4
+            else:
+                ops_c += 2.0
         elif isinstance(op, ScaleApplyOp) and (op.scale_fmt != ScaleEncoding.NONE or (op.row_scale_buf is not None and op.global_scale_mode != GlobalScaleMode.NONE)):
             ops_c += 10.0 if (i8_blk_sc and op.scale_fmt in (ScaleEncoding.FP16, ScaleEncoding.E4M3)) else 1.0
         elif isinstance(op, CombineStrataOp) or (isinstance(op, DiagonalGaugeOp) and not op.folded_into_norm): ops_c += 1.0
         elif isinstance(op, LoadBitsOp):
             if op.packing == Packing.PACKED6_3W8L: ops_c += 14.0
-            elif op.packing == Packing.PACKED_B3: ops_c += 5.0
-            elif op.packing in (Packing.PACKED_B1, Packing.PACKED_B2): ops_c += 2.0
+            elif op.packing == Packing.PACKED_B3: ops_c += 1.0
+            elif op.packing in (Packing.PACKED_B1, Packing.PACKED_B2): ops_c += 0.5
             elif op.bitwidth not in (0, 8, 16, 32): ops_c += 1.0
     return ops_c
 
@@ -5788,17 +5817,418 @@ extern "C" __global__ void {fn_name}(
 """
 
 
+# ============================================================================
+# SM 120 Co-Packed 64x64 Tile Layout, CTA Shared-LUT Preload & Decode Cost Model
+# ============================================================================
+
+SM120_COPACKED_LAYOUT_ID: str = "copacked_64x64_v1"
+SM120_TRIT5_LUT_BYTES: int = 243 * 4  # 972 B
+SM120_TRIT5_LUT_SMEM_BYTES: int = ((SM120_TRIT5_LUT_BYTES + 15) // 16) * 16  # 976 B (16B aligned)
+
+
+@dataclass(frozen=True)
+class Sm120CopackedTileSpec:
+    """Exact byte-offset contract for ``copacked_64x64_v1`` SM 120 sub-4 weight tiles.
+
+    For weight ``(N, K)`` (``N % 64 == 0``, ``K % 64 == 0``), ``num_k_blks = K // 64``,
+    tile index ``t = n_tile * num_k_blks + k_blk`` (contiguous across K-blocks for sequential
+    GDDR7 prefetch). Every section inside the ``64x64`` tile is 64-byte aligned (exact multiple
+    of 16 bytes, zero padding):
+      1. ``bulk``: ``64 * bulk_bytes_per_row`` bytes, row-major ``row 0..63``.
+      2. ``sp_idx`` (if ``sparse_k > 0``): ``64 * sparse_k`` bytes (``uint8_t[64][sparse_k]``).
+      3. ``sp_val`` (if ``sparse_k > 0``): ``64 * sparse_k`` bytes (``int8_t[64][sparse_k]``).
+      4. ``blk_scale``: ``64 * scale_bytes_per_row`` bytes (FP16=2B, UE8M0=1B/2B, FP32=4B).
+    """
+
+    layout_id: str
+    tile_n: int
+    tile_k: int
+    n_dim: int
+    k_dim: int
+    num_n_tiles: int
+    num_k_blks: int
+    total_tiles: int
+    bulk_kind: str
+    bulk_bytes_per_row: int
+    sparse_k: int
+    scale_fmt: ScaleFmt
+    scale_bytes_per_row: int
+    bulk_off: int
+    bulk_bytes: int
+    sp_idx_off: int
+    sp_idx_bytes: int
+    sp_val_off: int
+    sp_val_bytes: int
+    scale_off: int
+    scale_bytes: int
+    tile_bytes: int
+    tile_v4: int
+    total_bytes: int
+    effective_bpw: float
+    w_mul: int
+    lut_stream_name: str | None
+    lut_entries: int
+    has_fwht64: bool
+    rad_sign_mask: int
+
+    @property
+    def stream_keys(self) -> tuple[str, ...]:
+        return ("copack", self.lut_stream_name) if self.lut_stream_name else ("copack",)
+
+
+def describe_sm120_copacked_tile(
+    weight_codec: CodecExpr,
+    n_dim: int,
+    k_dim: int,
+    *,
+    scale_bytes_per_row_override: int | None = None,
+) -> Sm120CopackedTileSpec:
+    """Derive the exact pinned ``copacked_64x64_v1`` byte layout for a sub-4 ``CodecExpr``."""
+    n_i, k_i = int(n_dim), int(k_dim)
+    if n_i <= 0 or (n_i % 64) != 0 or k_i <= 0 or (k_i % 64) != 0:
+        raise ValueError(
+            f"copacked_64x64_v1 requires positive N, K divisible by 64, got n_dim={n_dim}, k_dim={k_dim}"
+        )
+
+    has_fwht64 = False
+    ortho_mask: int | None = None
+    cur: CodecExpr = weight_codec
+    while isinstance(cur, (OrthoWrap, DiagonalGauge)):
+        if isinstance(cur, OrthoWrap):
+            b = cur.basis
+            if b.kind == OrthoKind.NONE:
+                cur = cur.inner
+            elif b.kind in (OrthoKind.PLAIN_FWHT, OrthoKind.RADEMACHER_FWHT):
+                if int(b.block_size) != 64:
+                    raise NotImplementedError(
+                        f"TODO: describe_sm120_copacked_tile requires FWHT block_size=64, got {b.block_size}"
+                    )
+                if cur.is_transposed:
+                    raise NotImplementedError(
+                        "TODO: describe_sm120_copacked_tile does not support transposed OrthoWrap"
+                    )
+                has_fwht64 = True
+                m_val = 0 if b.kind == OrthoKind.PLAIN_FWHT else (int(b.rad_sign_mask) & _MASK64)
+                if ortho_mask is None:
+                    ortho_mask = m_val
+                cur = cur.inner
+            else:
+                raise NotImplementedError(
+                    f"TODO: describe_sm120_copacked_tile unsupported OrthoBasis {b!r}"
+                )
+        else:
+            if not cur.folded_into_norm:
+                raise NotImplementedError(
+                    "TODO: describe_sm120_copacked_tile requires DiagonalGauge(folded_into_norm=True)"
+                )
+            cur = cur.inner
+
+    rad_sign_mask = ortho_mask if ortho_mask is not None else ((int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64) if has_fwht64 else 0)
+
+    sparse_k = 0
+    if isinstance(cur, SparseOutlierSplit):
+        if int(cur.block_size) != 64:
+            raise NotImplementedError(
+                f"TODO: describe_sm120_copacked_tile requires SparseOutlierSplit block_size=64, got {cur.block_size}"
+            )
+        sparse_k = int(cur.k_outliers)
+        if sparse_k < 0 or sparse_k > 8:
+            raise ValueError(f"copacked_64x64_v1 requires 0 <= sparse_k <= 8, got {sparse_k}")
+        if sparse_k > 0 and not (isinstance(cur.outlier, CodecAtom) and cur.outlier.kind == AtomKind.INT8):
+            raise NotImplementedError(
+                f"TODO: describe_sm120_copacked_tile SparseOutlierSplit requires ATOM_INT8 outlier, got {cur.outlier!r}"
+            )
+        cur = cur.bulk
+        while isinstance(cur, DiagonalGauge):
+            if not cur.folded_into_norm:
+                raise NotImplementedError(
+                    "TODO: describe_sm120_copacked_tile requires DiagonalGauge(folded_into_norm=True)"
+                )
+            cur = cur.inner
+
+    lut_stream_name: str | None = None
+    if isinstance(cur, MixedRadixPack) and cur.storage_packing == "trit5":
+        bulk_kind = "trit5"
+        bulk_bpr = 13
+        scale_fmt = cur.scale_fmt
+        w_mul = 16 if sparse_k > 0 else 1
+        lut_entries = 243
+    elif isinstance(cur, MixedRadixPack) and cur.storage_packing == "swar_tans":
+        bulk_kind = "swar_tans"
+        bulk_bpr = 20  # 16 B uint32_t[4] stream words + 4 B uint32_t init state4 per 64-elem row
+        scale_fmt = cur.scale_fmt
+        w_mul = 16 if sparse_k > 0 else 1
+        lut_stream_name = "bulk_tans_lut" if sparse_k > 0 else "tans_lut"
+        lut_entries = 32
+    elif (
+        isinstance(cur, StreamLutCode)
+        and int(cur.bits_per_index) in (2, 3)
+        and int(cur.group_dim) == 1
+        and int(cur.stages) == 1
+        and cur.codebook_codomain == ExecCodomain.I8
+        and cur.entropy_wrap is None
+    ):
+        bits = int(cur.bits_per_index)
+        bulk_kind = "lut2b" if bits == 2 else "lut3b"
+        bulk_bpr = 16 if bits == 2 else 24
+        scale_fmt = cur.scale_fmt
+        w_mul = 1
+        lut_stream_name = "bulk_lut" if sparse_k > 0 else "lut"
+        lut_entries = 1 << bits
+    else:
+        raise NotImplementedError(
+            f"TODO: describe_sm120_copacked_tile unsupported sub-4 weight_codec={weight_codec!r}"
+        )
+
+    if scale_bytes_per_row_override is not None:
+        scale_bpr = int(scale_bytes_per_row_override)
+        if scale_bpr not in (0, 1, 2, 4):
+            raise ValueError(f"Unsupported scale_bytes_per_row_override={scale_bpr}; expected 0, 1, 2, or 4")
+    elif scale_fmt == ScaleFmt.BLK64_FP16:
+        scale_bpr = 2
+    elif scale_fmt == ScaleFmt.BLK64_FP32:
+        scale_bpr = 4
+    elif scale_fmt == ScaleFmt.BLK32_E8M0:
+        scale_bpr = 2
+    elif scale_fmt in (ScaleFmt.NONE, ScaleFmt.PER_ROW_FP32):
+        scale_bpr = 0
+    else:
+        raise NotImplementedError(
+            f"TODO: describe_sm120_copacked_tile unsupported scale_fmt={scale_fmt!r}"
+        )
+
+    bulk_off = 0
+    bulk_bytes = 64 * bulk_bpr
+    sp_idx_off = bulk_off + bulk_bytes
+    sp_idx_bytes = 64 * sparse_k
+    sp_val_off = sp_idx_off + sp_idx_bytes
+    sp_val_bytes = 64 * sparse_k
+    scale_off = sp_val_off + sp_val_bytes
+    scale_bytes = 64 * scale_bpr
+    tile_bytes = scale_off + scale_bytes
+    if (tile_bytes % 16) != 0:
+        raise AssertionError(f"copacked_64x64_v1 tile_bytes={tile_bytes} not a multiple of 16")
+
+    num_n_tiles = n_i // 64
+    num_k_blks = k_i // 64
+    total_tiles = num_n_tiles * num_k_blks
+    return Sm120CopackedTileSpec(
+        layout_id=SM120_COPACKED_LAYOUT_ID,
+        tile_n=64,
+        tile_k=64,
+        n_dim=n_i,
+        k_dim=k_i,
+        num_n_tiles=num_n_tiles,
+        num_k_blks=num_k_blks,
+        total_tiles=total_tiles,
+        bulk_kind=bulk_kind,
+        bulk_bytes_per_row=bulk_bpr,
+        sparse_k=sparse_k,
+        scale_fmt=scale_fmt,
+        scale_bytes_per_row=scale_bpr,
+        bulk_off=bulk_off,
+        bulk_bytes=bulk_bytes,
+        sp_idx_off=sp_idx_off,
+        sp_idx_bytes=sp_idx_bytes,
+        sp_val_off=sp_val_off,
+        sp_val_bytes=sp_val_bytes,
+        scale_off=scale_off,
+        scale_bytes=scale_bytes,
+        tile_bytes=tile_bytes,
+        tile_v4=tile_bytes // 16,
+        total_bytes=total_tiles * tile_bytes,
+        effective_bpw=(tile_bytes * 8.0) / 4096.0,
+        w_mul=w_mul,
+        lut_stream_name=lut_stream_name,
+        lut_entries=lut_entries,
+        has_fwht64=has_fwht64,
+        rad_sign_mask=rad_sign_mask,
+    )
+
+
+@dataclass(frozen=True)
+class Sm120Sub4DecodePlan:
+    """SM 120 decode strategy selected by the sub-4 ALU + shared-LUT cost model."""
+
+    bulk_kind: str
+    strategy: str  # "smem_lut243" | "swar_ffma" | "reg_prmt_lut4" | "reg_prmt_lut8" | "smem_tans_lut32"
+    lut_smem_bytes: int
+    alu_cycles_per_32w: float
+    lds_ops_per_32w: int
+    reason: str
+
+
+def plan_sm120_sub4_decode_cost(
+    codec_or_micro: CodecExpr | CodecMicroProgram,
+    *,
+    lut_budget_bytes: int = 2048,
+    alu_policy: CudaAluMode | str = "auto",
+) -> Sm120Sub4DecodePlan:
+    """Analytical SM 120 sub-4 decode cost model selecting shared-memory LUT vs SWAR-FFMA / register PRMT."""
+    micro = (
+        lower_codec_expr(codec_or_micro, direction=Direction.DECODE, skip_fwht=True)
+        if isinstance(codec_or_micro, CodecExpr)
+        else codec_or_micro
+    )
+    budget = max(0, int(lut_budget_bytes))
+    deqs = [op for op in micro.ops if isinstance(op, DequantAtomOp)]
+    for op in deqs:
+        if op.atom_kind == MicroAtom.MIXED_RADIX_I8 and op.swar_storage_packing == "trit5":
+            # 32 weights = 7 packed trit5 bytes:
+            # - Shared-memory LUT (972 B = 976 B aligned): 7 LDS.32 + 9 PRMT + 7 LOP3 = ~16 INT ops (~0.25 cyc/warp-slot)
+            # - Zero-LUT SWAR-FFMA Barrett /3: 7 * (4 FFMA + 4 PRMT + 1 IMAD) = ~63 ops (~0.62 cyc/warp-slot)
+            smem_cyc = _sm120_dual_pipe_cycles(0.0, 16.0)
+            ffma_dec = select_cuda_alu_mode(
+                CudaAluChainProfile(
+                    chain_len=4, num_independent_streams=2, max_operand_bits=8,
+                    boundary_bitops=1, splice_strip_ops=2, has_exact_mantissa_const=True,
+                ),
+                policy=alu_policy,
+            )
+            ffma_cyc = min(ffma_dec.cycles_ffma, ffma_dec.cycles_imad, ffma_dec.cycles_interleaved) * 3.5
+            if SM120_TRIT5_LUT_SMEM_BYTES <= budget and smem_cyc <= ffma_cyc:
+                return Sm120Sub4DecodePlan(
+                    bulk_kind="trit5",
+                    strategy="smem_lut243",
+                    lut_smem_bytes=SM120_TRIT5_LUT_SMEM_BYTES,
+                    alu_cycles_per_32w=smem_cyc,
+                    lds_ops_per_32w=14,
+                    reason=f"smem_lut243_wins(972B<={budget}B,cyc={smem_cyc:.3f}<=ffma={ffma_cyc:.3f})",
+                )
+            return Sm120Sub4DecodePlan(
+                bulk_kind="trit5",
+                strategy="swar_ffma",
+                lut_smem_bytes=0,
+                alu_cycles_per_32w=ffma_cyc,
+                lds_ops_per_32w=7,
+                reason=f"swar_ffma_selected(budget={budget}B,mode={ffma_dec.mode.value})",
+            )
+        if op.atom_kind == MicroAtom.MIXED_RADIX_I8 and op.swar_storage_packing == "swar_tans":
+            return Sm120Sub4DecodePlan(
+                bulk_kind="swar_tans",
+                strategy="smem_tans_lut32",
+                lut_smem_bytes=128,
+                alu_cycles_per_32w=_sm120_dual_pipe_cycles(0.0, 48.0),
+                lds_ops_per_32w=32,
+                reason="smem_tans_lut32(128B)",
+            )
+        if op.atom_kind == MicroAtom.LUT_I8 and int(op.lut_entries) == 4:
+            return Sm120Sub4DecodePlan(
+                bulk_kind="lut2b",
+                strategy="reg_prmt_lut4",
+                lut_smem_bytes=16,
+                alu_cycles_per_32w=_sm120_dual_pipe_cycles(0.0, 16.0),
+                lds_ops_per_32w=2,
+                reason="reg_prmt_lut4(4B_broadcast)",
+            )
+        if op.atom_kind == MicroAtom.LUT_I8 and int(op.lut_entries) == 8:
+            return Sm120Sub4DecodePlan(
+                bulk_kind="lut3b",
+                strategy="reg_prmt_lut8",
+                lut_smem_bytes=16,
+                alu_cycles_per_32w=_sm120_dual_pipe_cycles(0.0, 24.0),
+                lds_ops_per_32w=3,
+                reason="reg_prmt_lut8(8B_broadcast)",
+            )
+    return Sm120Sub4DecodePlan(
+        bulk_kind="generic",
+        strategy="smem_generic_lut",
+        lut_smem_bytes=0,
+        alu_cycles_per_32w=_micro_decode_alu_ops(micro),
+        lds_ops_per_32w=16,
+        reason="generic_micro_ir",
+    )
+
+
+def plan_sm120_cta_lut_preload(
+    micro_or_expr: CodecMicroProgram | CodecExpr,
+    arg_prefix: str,
+    *,
+    smem_base_expr: str,
+    threads: int,
+    lut_budget_bytes: int | None = None,
+    budget_bytes: int | None = None,
+    indent: str = "    ",
+    trit5_lut_sym: str = "s_t5lut",
+) -> tuple[list[str], dict[str, str], int, list[str]]:
+    """SM 120 CTA shared-memory LUT preload planner covering ``trit5`` (`972 B`), ``lut2b``/``lut3b``, ``swar_tans``, and generic LUT streams."""
+    from .sm120_nvrtc_runtime import (
+        SM120_CTA_LUT_SMEM_BUDGET_BYTES,
+        cuda_codec_spec_type,
+        sanitize_ident,
+    )
+
+    micro = (
+        lower_codec_expr(micro_or_expr, direction=Direction.DECODE, skip_fwht=True)
+        if isinstance(micro_or_expr, CodecExpr)
+        else micro_or_expr
+    )
+    raw_b = lut_budget_bytes if lut_budget_bytes is not None else (
+        budget_bytes if budget_bytes is not None else SM120_CTA_LUT_SMEM_BUDGET_BYTES
+    )
+    budget = max(0, int(raw_b))
+    preload_roles = (StreamRole.LUT, StreamRole.RANS_LUT, StreamRole.COSET)
+    lines: list[str] = []
+    overrides: dict[str, str] = {}
+    features: list[str] = []
+    used = 0
+
+    for spec in micro.inputs:
+        if spec.is_scalar or spec.role not in preload_roles or spec.block_bytes <= 0:
+            continue
+        cty, eb = cuda_codec_spec_type(spec)
+        aligned = ((int(spec.block_bytes) + 15) // 16) * 16
+        if used + aligned > budget:
+            features.append(f"lut_ldg_fallback:{spec.name}")
+            continue
+        n_elems, pname = max(1, int(spec.block_bytes) // eb), f"{arg_prefix}{spec.name}"
+        svar = f"s_lut_{sanitize_ident(pname)}"
+        src = f"{pname}[_li]" if cty == "__half" else f"__ldg({pname} + _li)"
+        lines.append(f"{indent}{cty}* {svar} = reinterpret_cast<{cty}*>(({smem_base_expr}) + {used // 16});")
+        lines.append(f"{indent}for (int _li = tid; _li < {n_elems}; _li += {int(threads)}) {svar}[_li] = {src};")
+        overrides[spec.name] = svar
+        used += aligned
+        if spec.role == StreamRole.LUT and int(spec.block_bytes) in (4, 8):
+            features.append(f"reg_prmt_lut{int(spec.block_bytes)}")
+
+    has_trit5 = any(
+        isinstance(op, DequantAtomOp)
+        and op.atom_kind == MicroAtom.MIXED_RADIX_I8
+        and op.swar_storage_packing == "trit5"
+        for op in micro.ops
+    )
+    if has_trit5:
+        if used + SM120_TRIT5_LUT_SMEM_BYTES <= budget:
+            lines.append(
+                f"{indent}uint32_t* {trit5_lut_sym} = reinterpret_cast<uint32_t*>(({smem_base_expr}) + {used // 16});"
+            )
+            lines.append(f"{indent}sm120_preload_trit5_lut_mul16_smem({trit5_lut_sym}, tid, {int(threads)});")
+            overrides["__trit5_lut__"] = trit5_lut_sym
+            used += SM120_TRIT5_LUT_SMEM_BYTES
+            features.append(f"sram_trit5_lut243:{SM120_TRIT5_LUT_BYTES}B")
+        else:
+            features.append("trit5_swar_ffma_fallback")
+
+    if used > 0:
+        lines.append(f"{indent}__syncthreads();")
+        features.append(f"sram_lut_preload:{used}B")
+    return lines, overrides, used, features
+
+
 __all__ = [
     "AirSsaBackend", "AppleNaxSramLayout", "BufferSpec", "CodecMicroEmitter", "CodecMicroOp", "CodecMicroProgram",
     "CodecPageLayout", "CodecTransducerSpec", "CombineStrataOp", "CudaAluChainProfile", "CudaAluCostDecision",
     "CudaAluMode", "CudaBackend", "DequantAtomOp", "DiagonalGaugeOp", "LoadBitsOp", "MmseGainOp", "OrthoTransformOp",
-    "QuantEncodeOp", "RadixPackOp", "RadixUnpackOp", "ResidualSubOp", "ScaleApplyOp", "SliceStratumOp",
-    "SparseSelectOp", "StratumKind", "TRIT5_LUT_U32", "TransducerFootprint", "TransducerPermutation",
+    "QuantEncodeOp", "RadixPackOp", "RadixUnpackOp", "ResidualSubOp", "SM120_COPACKED_LAYOUT_ID",
+    "SM120_TRIT5_LUT_BYTES", "SM120_TRIT5_LUT_SMEM_BYTES", "ScaleApplyOp", "SliceStratumOp",
+    "Sm120CopackedTileSpec", "Sm120Sub4DecodePlan", "SparseSelectOp", "StratumKind",
+    "TRIT5_I8X5_MUL16_LUT_U32", "TRIT5_LUT_U32", "TransducerFootprint", "TransducerPermutation",
     "TransducerProduct", "TransducerStratum", "build_swar_tans_table", "codec_page_layout",
-    "compute_apple_nax_sram_layout", "describe_transducer_footprint", "emit_codec_air_ssa", "emit_codec_cuda",
-    "emit_codec_page_pack_cuda", "emit_codec_page_unpack_cuda", "emit_dyadic_rescale_cuda", "emit_page_cuda",
-    "emit_swar_tans_to_mr2x2_cuda", "emit_swar_trit5_to_mr2x2_cuda", "emit_waterfilling_dispatch_air_ssa",
-    "emit_waterfilling_dispatch_cuda", "lift_domain_to_codec_expr", "lower_codec_expr", "lower_codec_to_transducer",
-    "pack_swar_tans_block", "pack_trit5_bytes", "pack_waterfilling_breakpoint_table", "resolve_cuda_codomain",
-    "select_cuda_alu_mode", "unpack_swar_tans_block", "unpack_trit5_bytes",
+    "compute_apple_nax_sram_layout", "describe_sm120_copacked_tile", "describe_transducer_footprint",
+    "emit_codec_air_ssa", "emit_codec_cuda", "emit_codec_page_pack_cuda", "emit_codec_page_unpack_cuda",
+    "emit_dyadic_rescale_cuda", "emit_page_cuda", "emit_swar_tans_to_mr2x2_cuda", "emit_swar_trit5_to_mr2x2_cuda",
+    "emit_waterfilling_dispatch_air_ssa", "emit_waterfilling_dispatch_cuda", "lift_domain_to_codec_expr",
+    "lower_codec_expr", "lower_codec_to_transducer", "pack_swar_tans_block", "pack_trit5_bytes",
+    "pack_waterfilling_breakpoint_table", "plan_sm120_cta_lut_preload", "plan_sm120_sub4_decode_cost",
+    "resolve_cuda_codomain", "select_cuda_alu_mode", "unpack_swar_tans_block", "unpack_trit5_bytes",
 ]
