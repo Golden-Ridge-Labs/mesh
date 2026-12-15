@@ -2364,57 +2364,69 @@ class ExpertMxfp4Views:
 
     @property
     def w1_weight_u8(self) -> torch.Tensor:
-        return self.w1_weight.view(torch.uint8)
+        with allow_compiler_frontend("sm120_moe_offload.mxfp4_view"):
+            return self.w1_weight.view(torch.uint8)
 
     @property
     def w3_weight_u8(self) -> torch.Tensor:
-        return self.w3_weight.view(torch.uint8)
+        with allow_compiler_frontend("sm120_moe_offload.mxfp4_view"):
+            return self.w3_weight.view(torch.uint8)
 
     @property
     def w2_weight_u8(self) -> torch.Tensor:
-        return self.w2_weight.view(torch.uint8)
+        with allow_compiler_frontend("sm120_moe_offload.mxfp4_view"):
+            return self.w2_weight.view(torch.uint8)
 
     @property
     def w1_weight_i8(self) -> torch.Tensor:
-        return self.w1_weight.view(torch.int8)
+        with allow_compiler_frontend("sm120_moe_offload.mxfp4_view"):
+            return self.w1_weight.view(torch.int8)
 
     @property
     def w3_weight_i8(self) -> torch.Tensor:
-        return self.w3_weight.view(torch.int8)
+        with allow_compiler_frontend("sm120_moe_offload.mxfp4_view"):
+            return self.w3_weight.view(torch.int8)
 
     @property
     def w2_weight_i8(self) -> torch.Tensor:
-        return self.w2_weight.view(torch.int8)
+        with allow_compiler_frontend("sm120_moe_offload.mxfp4_view"):
+            return self.w2_weight.view(torch.int8)
 
     @property
     def w1_weight_fp4(self) -> torch.Tensor:
         if _FP4_X2_DTYPE is None:
             raise NotImplementedError("TODO: torch.float4_e2m1fn_x2 is unavailable in this PyTorch build.")
-        return self.w1_weight.view(_FP4_X2_DTYPE)
+        with allow_compiler_frontend("sm120_moe_offload.mxfp4_view"):
+            return self.w1_weight.view(_FP4_X2_DTYPE)
 
     @property
     def w3_weight_fp4(self) -> torch.Tensor:
         if _FP4_X2_DTYPE is None:
             raise NotImplementedError("TODO: torch.float4_e2m1fn_x2 is unavailable in this PyTorch build.")
-        return self.w3_weight.view(_FP4_X2_DTYPE)
+        with allow_compiler_frontend("sm120_moe_offload.mxfp4_view"):
+            return self.w3_weight.view(_FP4_X2_DTYPE)
 
     @property
     def w2_weight_fp4(self) -> torch.Tensor:
         if _FP4_X2_DTYPE is None:
             raise NotImplementedError("TODO: torch.float4_e2m1fn_x2 is unavailable in this PyTorch build.")
-        return self.w2_weight.view(_FP4_X2_DTYPE)
+        with allow_compiler_frontend("sm120_moe_offload.mxfp4_view"):
+            return self.w2_weight.view(_FP4_X2_DTYPE)
 
     @property
     def w1_scale_u8(self) -> torch.Tensor:
-        return self.w1_scale.view(torch.uint8)
+        with allow_compiler_frontend("sm120_moe_offload.mxfp4_view"):
+            return self.w1_scale.view(torch.uint8)
 
     @property
     def w3_scale_u8(self) -> torch.Tensor:
-        return self.w3_scale.view(torch.uint8)
+        with allow_compiler_frontend("sm120_moe_offload.mxfp4_view"):
+            return self.w3_scale.view(torch.uint8)
 
     @property
     def w2_scale_u8(self) -> torch.Tensor:
-        return self.w2_scale.view(torch.uint8)
+        with allow_compiler_frontend("sm120_moe_offload.mxfp4_view"):
+            return self.w2_scale.view(torch.uint8)
 
 
 @dataclass(frozen=True)
