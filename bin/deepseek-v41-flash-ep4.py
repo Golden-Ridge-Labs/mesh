@@ -939,6 +939,7 @@ class _Sm120DeviceKernelSuite:
         self.mxfp8_blk64_blk64: Sm120CompiledKernel | None = None
         self.mxfp8_blk64_i8: Sm120CompiledKernel | None = None
         self.mxfp8_raw_i8: Sm120CompiledKernel | None = None
+        self.mxfp8_raw_blk64: Sm120CompiledKernel | None = None
         self.mxfp8_i8_i8_g8: Sm120CompiledKernel | None = None
         self.mxfp8_i8_i8_g4: Sm120CompiledKernel | None = None
         self.mxfp8_i8_blk64_g8: Sm120CompiledKernel | None = None
@@ -968,6 +969,7 @@ class _Sm120DeviceKernelSuite:
         self.nvfp4_sparse_attn_i8: Sm120CompiledKernel | None = None
         self.moe_router_i8: Sm120CompiledKernel | None = None
         self.engram_qk_gate: Sm120CompiledKernel | None = None
+        self.engram_qk_gate_blk64: Sm120CompiledKernel | None = None
         self.compressor_kernels: dict[int, Sm120CompiledKernel] = {}
         self.compressor_kernels_blk64: dict[int, Sm120CompiledKernel] = {}
         self.indexer_i8: Sm120CompiledKernel | None = None
@@ -994,6 +996,11 @@ class _Sm120DeviceKernelSuite:
                 "mxfp8_raw_to_i8_bm16",
                 emit_sm120_mxfp8_gemm_cuda(act_mode="mxfp8_raw", out_mode="i8", bm=16, **mxfp8_tma_kw),
             )
+            if self.use_blk64_wires:
+                self.mxfp8_raw_blk64 = _compile_and_audit(
+                    "mxfp8_raw_to_blk64_bm16",
+                    emit_sm120_mxfp8_gemm_cuda(act_mode="mxfp8_raw", out_mode="blk64_i8", bm=16, **mxfp8_tma_kw),
+                )
             if dense_tp2:
                 self.mxfp8_i8_i8_g4 = _compile_and_audit(
                     "mxfp8_i8_to_i8_g4_bm16",
@@ -1244,9 +1251,16 @@ class _Sm120DeviceKernelSuite:
             self.engram_qk_gate = _compile_and_audit(
                 "engram_qk_gate_blk64_i8",
                 emit_sm120_engram_qk_gate_blk64_i8_cuda(
-                    dim=dim, hc_mult=hc_mult, eps=norm_eps, qk_weight_mode="f32"
+                    dim=dim, hc_mult=hc_mult, eps=norm_eps, qk_weight_mode="f32", kv_mode="i8"
                 ),
             )
+            if self.use_blk64_wires:
+                self.engram_qk_gate_blk64 = _compile_and_audit(
+                    "engram_qk_gate_blk64_kvblk64",
+                    emit_sm120_engram_qk_gate_blk64_i8_cuda(
+                        dim=dim, hc_mult=hc_mult, eps=norm_eps, qk_weight_mode="f32", kv_mode="blk64_i8"
+                    ),
+                )
             for r in sorted({int(v) for v in compress_ratios if int(v) > 0}):
                 self.compressor_kernels[r] = _compile_and_audit(
                     f"compressor_i8_r{r}",
@@ -1471,6 +1485,26 @@ class _Sm120DeviceKernelSuite:
             self.mxfp8_raw_i8,
             act_mode="mxfp8_raw",
             out_mode="i8",
+            a=a_u8,
+            a_scale=a_sc_u8,
+            w_fp8=w_fp8,
+            w_scale=w_sc,
+            prng_seed=self._next_seed(),
+            workspace=self.workspace,
+        )
+
+    def mxfp8_raw_to_blk64(
+        self,
+        a_u8: torch.Tensor,
+        a_sc_u8: torch.Tensor,
+        w_fp8: torch.Tensor,
+        w_sc: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.mxfp8_raw_blk64 is not None
+        return run_sm120_mxfp8_gemm(
+            self.mxfp8_raw_blk64,
+            act_mode="mxfp8_raw",
+            out_mode="blk64_i8",
             a=a_u8,
             a_scale=a_sc_u8,
             w_fp8=w_fp8,
@@ -3518,13 +3552,28 @@ class DeepSeekV41FlashEp4Coordinator:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert lw.engram is not None
         ks = self.kernels[lw.device]
-        assert ks.engram_qk_gate is not None
         w_u8, s_u8 = engram_raw_pair
         if w_u8.device != lw.device:
             self._sync_dev_to_dev(w_u8.device, lw.device)
             w_u8 = w_u8.to(device=lw.device, non_blocking=True)
             s_u8 = s_u8.to(device=lw.device, non_blocking=True)
-        # Direct mxfp8_raw SSD -> GPU -> SM 120 MXFP8 TC GEMM -> INT8 wire -> blk64 INT8 QK-gate (ZERO BF16!)
+        # Direct mxfp8_raw SSD -> GPU -> SM 120 MXFP8 TC GEMM -> blk64_i8/i8 wire -> blk64 INT8 QK-gate (ZERO BF16!)
+        if ks.use_blk64_wires:
+            assert ks.engram_qk_gate_blk64 is not None
+            kv_i8, kv_sc = ks.mxfp8_raw_to_blk64(w_u8, s_u8, lw.engram.wkv_w, lw.engram.wkv_s)
+            return run_sm120_engram_qk_gate_blk64_i8(
+                kv_i8,
+                kv_sc,
+                h_q,
+                h_s,
+                lw.engram.qk_weight_f32,
+                eps=self.cfg.norm_eps,
+                kv_mode="blk64_i8",
+                inplace=True,
+                prng_seed=ks._next_seed(),
+                compiled=ks.engram_qk_gate_blk64,
+            )
+        assert ks.engram_qk_gate is not None
         kv_i8, kv_sc = ks.mxfp8_raw_to_i8(w_u8, s_u8, lw.engram.wkv_w, lw.engram.wkv_s)
         return run_sm120_engram_qk_gate_blk64_i8(
             kv_i8,
@@ -3533,6 +3582,7 @@ class DeepSeekV41FlashEp4Coordinator:
             h_s,
             lw.engram.qk_weight_f32,
             eps=self.cfg.norm_eps,
+            kv_mode="i8",
             inplace=True,
             prng_seed=ks._next_seed(),
             compiled=ks.engram_qk_gate,

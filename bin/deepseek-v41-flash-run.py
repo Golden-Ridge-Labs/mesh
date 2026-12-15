@@ -759,6 +759,7 @@ class _DeviceKernelSuite:
     q16_scale_buf: torch.Tensor
     # Pass #1 blk64_i8 + Pass #3 fused kernels (compiled when enabled by fusion_plan / use_blk64_wires)
     mxfp8_blk64_to_blk64: Sm120CompiledKernel | None = None
+    mxfp8_raw_to_blk64: Sm120CompiledKernel | None = None
     mxfp8_wo_a_i8_to_blk64: Sm120CompiledKernel | None = None
     fused_wq_a_wkv: Sm120CompiledKernel | None = None
     fused_wq_a_wkv_ep2: str = "none"
@@ -775,6 +776,7 @@ class _DeviceKernelSuite:
     q_rope_blk64_attn: Sm120CompiledKernel | None = None
     q_rope_blk64_idx: Sm120CompiledKernel | None = None
     moe_router_blk64: Sm120CompiledKernel | None = None
+    engram_qk_gate_blk64: Sm120CompiledKernel | None = None
     compressor_blk64_by_ratio: dict[int, Sm120CompiledKernel] | None = None
     indexer_blk64: Sm120CompiledKernel | None = None
     # Legacy bf16-mode kernels (only compiled if kv_cache_mode="bf16")
@@ -1531,6 +1533,14 @@ class DeepSeekV41Flash1214Runner:
         src_mxfp8_raw_i8 = emit_sm120_mxfp8_gemm_cuda(
             act_mode="mxfp8_raw", out_mode="i8", groups=1, bm=16, kernel_name="ds1214_mxfp8_raw_to_i8_bm16", **mxfp8_tma_kw
         )
+        src_mxfp8_raw_blk64: Sm120JitKernelSource | None = (
+            emit_sm120_mxfp8_gemm_cuda(
+                act_mode="mxfp8_raw", out_mode="blk64_i8", groups=1, bm=16,
+                kernel_name="ds1214_mxfp8_raw_to_blk64_bm16", **mxfp8_tma_kw,
+            )
+            if self.use_blk64_wires
+            else None
+        )
         src_mxfp8_wo_a_i8 = emit_sm120_mxfp8_gemm_cuda(
             act_mode="i8", out_mode="i8", groups=cfg.o_groups, bm=16,
             kernel_name=f"ds1214_mxfp8_wo_a_g{cfg.o_groups}_i8_to_i8_bm16", **mxfp8_tma_kw,
@@ -1795,8 +1805,16 @@ class DeepSeekV41Flash1214Runner:
             else None
         )
         src_engram_gate = emit_sm120_engram_qk_gate_blk64_i8_cuda(
-            dim=cfg.dim, hc_mult=cfg.hc_mult, eps=cfg.norm_eps, qk_weight_mode="f32",
+            dim=cfg.dim, hc_mult=cfg.hc_mult, eps=cfg.norm_eps, qk_weight_mode="f32", kv_mode="i8",
             kernel_name=f"ds1214_engram_qk_gate_blk64_d{cfg.dim}_hc{cfg.hc_mult}",
+        )
+        src_engram_gate_blk64: Sm120JitKernelSource | None = (
+            emit_sm120_engram_qk_gate_blk64_i8_cuda(
+                dim=cfg.dim, hc_mult=cfg.hc_mult, eps=cfg.norm_eps, qk_weight_mode="f32", kv_mode="blk64_i8",
+                kernel_name=f"ds1214_engram_qk_gate_blk64_kvblk64_d{cfg.dim}_hc{cfg.hc_mult}",
+            )
+            if self.use_blk64_wires
+            else None
         )
         src_comp_by_ratio: dict[int, Sm120JitKernelSource] = {
             r: emit_sm120_compressor_i8_cuda(
@@ -1840,6 +1858,7 @@ class DeepSeekV41Flash1214Runner:
                 k_mxfp8_i8 = _c(src_mxfp8_i8_i8)
                 k_mxfp8_blk64 = _c(src_mxfp8_blk64) if src_mxfp8_blk64 is not None else None
                 k_mxfp8_raw_i8 = _c(src_mxfp8_raw_i8)
+                k_mxfp8_raw_blk64 = _c(src_mxfp8_raw_blk64) if src_mxfp8_raw_blk64 is not None else None
                 k_wo_a_i8 = _c(src_mxfp8_wo_a_i8)
                 k_wo_a_blk64 = _c(src_mxfp8_wo_a_blk64) if src_mxfp8_wo_a_blk64 is not None else None
                 k_sh_w13 = _c(src_shared_w13)
@@ -1876,6 +1895,7 @@ class DeepSeekV41Flash1214Runner:
                 k_router = _c(src_moe_router)
                 k_router_b64 = _c(src_moe_router_blk64) if src_moe_router_blk64 is not None else None
                 k_engram = _c(src_engram_gate)
+                k_engram_b64 = _c(src_engram_gate_blk64) if src_engram_gate_blk64 is not None else None
                 k_comps = {r: _c(s) for r, s in src_comp_by_ratio.items()}
                 k_comps_b64 = {r: _c(s) for r, s in src_comp_blk64_by_ratio.items()}
                 k_indexer = _c(src_indexer)
@@ -1905,6 +1925,7 @@ class DeepSeekV41Flash1214Runner:
                 ]
                 for opt_lbl, opt_k in (
                     ("mxfp8_blk64_to_blk64", k_mxfp8_blk64),
+                    ("mxfp8_raw_to_blk64", k_mxfp8_raw_blk64),
                     ("mxfp8_wo_a_i8_to_blk64", k_wo_a_blk64),
                     ("fused_wq_a_wkv", k_fused_dual),
                     ("fused_wkv_kvnorm", k_fused_wkv),
@@ -1917,6 +1938,7 @@ class DeepSeekV41Flash1214Runner:
                     ("q_rope_blk64_attn", k_qr_attn_b64),
                     ("q_rope_blk64_idx", k_qr_idx_b64),
                     ("moe_router_blk64", k_router_b64),
+                    ("engram_qk_gate_blk64", k_engram_b64),
                     ("indexer_blk64", k_indexer_b64),
                 ):
                     if opt_k is not None:
@@ -1979,6 +2001,7 @@ class DeepSeekV41Flash1214Runner:
                     dst_slot_buf=torch.zeros((1,), dtype=torch.int32, device=dev),
                     q16_scale_buf=torch.full((max(16, self.max_batch_size * 16),), Q15_16_INV_SCALE, dtype=torch.float32, device=dev),
                     mxfp8_blk64_to_blk64=k_mxfp8_blk64,
+                    mxfp8_raw_to_blk64=k_mxfp8_raw_blk64,
                     mxfp8_wo_a_i8_to_blk64=k_wo_a_blk64,
                     fused_wq_a_wkv=k_fused_dual,
                     fused_wq_a_wkv_ep2=plan_dual_ep2,
@@ -1995,6 +2018,7 @@ class DeepSeekV41Flash1214Runner:
                     q_rope_blk64_attn=k_qr_attn_b64,
                     q_rope_blk64_idx=k_qr_idx_b64,
                     moe_router_blk64=k_router_b64,
+                    engram_qk_gate_blk64=k_engram_b64,
                     compressor_blk64_by_ratio=k_comps_b64,
                     indexer_blk64=k_indexer_b64,
                 )
@@ -2495,6 +2519,32 @@ class DeepSeekV41Flash1214Runner:
         w_u8 = engram_w_u8 if engram_w_u8.device == lw.device else engram_w_u8.to(device=lw.device, non_blocking=True)
         s_u8 = engram_s_u8 if engram_s_u8.device == lw.device else engram_s_u8.to(device=lw.device, non_blocking=True)
         ks = self._kernels[lw.device]
+        if self.use_blk64_wires:
+            assert ks.mxfp8_raw_to_blk64 is not None and ks.engram_qk_gate_blk64 is not None
+            kv_i8, kv_sc = run_sm120_mxfp8_gemm(
+                ks.mxfp8_raw_to_blk64,
+                act_mode="mxfp8_raw",
+                out_mode="blk64_i8",
+                a=w_u8.contiguous(),
+                a_scale=s_u8.contiguous(),
+                w_fp8=lw.engram.wkv_w,
+                w_scale=lw.engram.wkv_s,
+                groups=1,
+                prng_seed=self._wire_seed(),
+                workspace=ks.workspace,
+            )
+            return run_sm120_engram_qk_gate_blk64_i8(
+                kv_i8,
+                kv_sc,
+                h_q,
+                h_s,
+                lw.engram.qk_weight_f32,
+                eps=self.cfg.norm_eps,
+                kv_mode="blk64_i8",
+                inplace=True,
+                prng_seed=self._wire_seed(),
+                compiled=ks.engram_qk_gate_blk64,
+            )
         kv_i8, kv_sc = run_sm120_mxfp8_gemm(
             ks.mxfp8_raw_to_i8,
             act_mode="mxfp8_raw",
@@ -2514,6 +2564,7 @@ class DeepSeekV41Flash1214Runner:
             h_s,
             lw.engram.qk_weight_f32,
             eps=self.cfg.norm_eps,
+            kv_mode="i8",
             inplace=True,
             prng_seed=self._wire_seed(),
             compiled=ks.engram_qk_gate,
