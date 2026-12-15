@@ -4018,7 +4018,7 @@ def lower_tile_monoid_to_sm120_cuda(
     trans_sig = f"_ta{int(_ta)}_tb{int(_tb)}" if (_ta, _tb) != (False, True) else ""
     kname = _sanitize_ident(kernel_name or f"sm120_jit_{prog.name}_{mon_kind}{ind_sig}{dir_sig}{trans_sig}{codec_sig}_{ep_sig}")
 
-    if prog.page_map is not None:
+    if prog.page_map is not None and (ind is None or parse_indirect_mode(ind.mode) != IndirectMode.GROUPED_MOE):
         return _emit_page_kernel(prog, eff_eps, kname, tx_mode, plan=eff_plan)
     if ind is not None:
         ind_mode = parse_indirect_mode(ind.mode)

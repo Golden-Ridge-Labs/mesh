@@ -72,17 +72,27 @@ inline const Sm120CuFuncLaunchDesc* validate_cu_func_op(const Sm120OpDesc& op, i
     if ((op.flags & SM120_CU_FUNC_FLAG_BIND_SLOTS) != 0) {
         const int64_t nparams = op.u[3];
         if (nparams <= 0 || nparams > SM120_CU_FUNC_MAX_PARAMS || ld->kernel_params == 0) return nullptr;
-        const uint64_t in_map = static_cast<uint64_t>(op.u[1]);
-        for (int k = 0; k < 8; ++k) {
-            const uint32_t pidx = static_cast<uint32_t>((in_map >> (k * 8)) & 0xFFu);
-            if (pidx == 0xFFu) continue;
-            if (pidx >= static_cast<uint32_t>(nparams) || op.in_slots[k] < 0 || op.in_slots[k] >= num_slots) return nullptr;
-        }
-        const uint64_t out_map = static_cast<uint64_t>(op.u[2]);
-        for (int k = 0; k < 4; ++k) {
-            const uint32_t pidx = static_cast<uint32_t>((out_map >> (k * 8)) & 0xFFu);
-            if (pidx == 0xFFu) continue;
-            if (pidx >= static_cast<uint32_t>(nparams) || op.out_slots[k] < 0 || op.out_slots[k] >= num_slots) return nullptr;
+        if (ld->num_slot_bindings > 0u) {
+            if (ld->num_slot_bindings > static_cast<uint32_t>(SM120_CU_FUNC_MAX_PARAMS) ||
+                ld->slot_bind_slots == 0u || ld->slot_bind_params == 0u) return nullptr;
+            const int32_t* b_slots = reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(ld->slot_bind_slots));
+            const uint32_t* b_params = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(ld->slot_bind_params));
+            for (uint32_t k = 0; k < ld->num_slot_bindings; ++k) {
+                if (b_params[k] >= static_cast<uint32_t>(nparams) || b_slots[k] < 0 || b_slots[k] >= num_slots) return nullptr;
+            }
+        } else {
+            const uint64_t in_map = static_cast<uint64_t>(op.u[1]);
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t pidx = static_cast<uint32_t>((in_map >> (k * 8)) & 0xFFu);
+                if (pidx == 0xFFu) continue;
+                if (pidx >= static_cast<uint32_t>(nparams) || op.in_slots[k] < 0 || op.in_slots[k] >= num_slots) return nullptr;
+            }
+            const uint64_t out_map = static_cast<uint64_t>(op.u[2]);
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t pidx = static_cast<uint32_t>((out_map >> (k * 8)) & 0xFFu);
+                if (pidx == 0xFFu) continue;
+                if (pidx >= static_cast<uint32_t>(nparams) || op.out_slots[k] < 0 || op.out_slots[k] >= num_slots) return nullptr;
+            }
         }
     }
     return ld;
@@ -179,6 +189,16 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                     const int32_t in_s = op.in_slots[j];
                     if (in_s >= 0 && (in_s == s0 || in_s == s1)) { dep_mask |= (1u << k); break; }
                 }
+                if ((dep_mask & (1u << k)) == 0u && op.op_kind == SM120_GRAPH_OP_CU_FUNCTION && op.u[0] != 0) {
+                    const Sm120CuFuncLaunchDesc* ld_dep = reinterpret_cast<const Sm120CuFuncLaunchDesc*>(static_cast<uintptr_t>(op.u[0]));
+                    if (ld_dep && ld_dep->num_slot_bindings > 0u && ld_dep->slot_bind_slots != 0u) {
+                        const int32_t* b_slots = reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(ld_dep->slot_bind_slots));
+                        for (uint32_t j = 0; j < ld_dep->num_slot_bindings; ++j) {
+                            const int32_t bs = b_slots[j];
+                            if (bs >= 0 && (bs == s0 || bs == s1)) { dep_mask |= (1u << k); break; }
+                        }
+                    }
+                }
             }
             if (dep_mask != 0u) { rc = join_aux_streams(dep_mask); if (rc != 0) return rc; }
         }
@@ -244,15 +264,23 @@ int sm120_graph_dispatch_ops(Sm120GraphPlan* p, cudaStream_t st) {
                 if ((op.flags & SM120_CU_FUNC_FLAG_BIND_SLOTS) != 0) {
                     const int32_t nparams = static_cast<int32_t>(op.u[3]);
                     memcpy(local_params, launch_params, static_cast<size_t>(nparams) * sizeof(void*));
-                    const uint64_t in_map = static_cast<uint64_t>(op.u[1]);
-                    for (int k = 0; k < 8; ++k) {
-                        const uint32_t pidx = static_cast<uint32_t>((in_map >> (k * 8)) & 0xFFu);
-                        if (pidx != 0xFFu) local_params[pidx] = &p->slot_ptrs[op.in_slots[k]];
-                    }
-                    const uint64_t out_map = static_cast<uint64_t>(op.u[2]);
-                    for (int k = 0; k < 4; ++k) {
-                        const uint32_t pidx = static_cast<uint32_t>((out_map >> (k * 8)) & 0xFFu);
-                        if (pidx != 0xFFu) local_params[pidx] = &p->slot_ptrs[op.out_slots[k]];
+                    if (ld->num_slot_bindings > 0u) {
+                        const int32_t* b_slots = reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(ld->slot_bind_slots));
+                        const uint32_t* b_params = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(ld->slot_bind_params));
+                        for (uint32_t k = 0; k < ld->num_slot_bindings; ++k) {
+                            local_params[b_params[k]] = &p->slot_ptrs[b_slots[k]];
+                        }
+                    } else {
+                        const uint64_t in_map = static_cast<uint64_t>(op.u[1]);
+                        for (int k = 0; k < 8; ++k) {
+                            const uint32_t pidx = static_cast<uint32_t>((in_map >> (k * 8)) & 0xFFu);
+                            if (pidx != 0xFFu) local_params[pidx] = &p->slot_ptrs[op.in_slots[k]];
+                        }
+                        const uint64_t out_map = static_cast<uint64_t>(op.u[2]);
+                        for (int k = 0; k < 4; ++k) {
+                            const uint32_t pidx = static_cast<uint32_t>((out_map >> (k * 8)) & 0xFFu);
+                            if (pidx != 0xFFu) local_params[pidx] = &p->slot_ptrs[op.out_slots[k]];
+                        }
                     }
                     launch_params = local_params;
                 }

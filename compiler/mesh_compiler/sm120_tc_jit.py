@@ -214,8 +214,15 @@ _SM120_I8_MICRO_ATOMS = frozenset({
 def _codec_micro_supports_i8(micro: CodecMicroProgram | None, st: TransducerStratum | None = None) -> bool:
     if micro is None:
         return False
-    from .codec_micro_ir import OrthoTransformOp
-    if any(isinstance(op, OrthoTransformOp) for op in micro.ops):
+    from .codec_micro_ir import CombineStrataOp, DiagonalGaugeOp, MmseGainOp, OrthoTransformOp
+    from .codec_types import CombineKind
+    if any(
+        isinstance(op, (OrthoTransformOp, DiagonalGaugeOp, MmseGainOp))
+        or (isinstance(op, CombineStrataOp) and op.kind != CombineKind.SPARSE_OUTLIER)
+        for op in micro.ops
+    ):
+        return False
+    if any(isinstance(op, ScaleApplyOp) and op.scale_fmt == ScaleEncoding.FP16_ZP for op in micro.ops):
         return False
     deqs = [op for op in micro.ops if isinstance(op, DequantAtomOp)]
     if not deqs:
@@ -223,6 +230,80 @@ def _codec_micro_supports_i8(micro: CodecMicroProgram | None, st: TransducerStra
     if all((op.output_codomain == ExecCodomain.I8) or (op.atom_kind in _SM120_I8_MICRO_ATOMS) for op in deqs):
         return True
     return bool(st is not None and (ExecCodomain.I8 in st.legal_codomains or st.stratum_kind in (StratumKind.PIPE_I8, StratumKind.DIRECT_I8)))
+
+
+def _codec_micro_has_blk_scale(micro: CodecMicroProgram | None) -> bool:
+    return bool(
+        micro is not None
+        and any((not sp.is_scalar) and sp.role == StreamRole.SCALE and sp.block_bytes > 0 for sp in micro.inputs)
+    )
+
+
+def _extract_i8_blk_scale_loader(
+    micro: CodecMicroProgram | None, arg_prefix: str, nkb_expr: str,
+) -> Callable[[str, str], str] | None:
+    if micro is None:
+        return None
+    sc_specs = [sp for sp in micro.inputs if (not sp.is_scalar) and sp.role == StreamRole.SCALE and sp.block_bytes > 0]
+    if len(sc_specs) != 1:
+        return None
+    sp = sc_specs[0]
+    sc_ops = [op for op in micro.ops if isinstance(op, ScaleApplyOp) and op.scale_buf == sp.name]
+    if sc_ops and int(sc_ops[0].block_size) != 64:
+        return None
+    sfmt = sc_ops[0].scale_fmt if sc_ops else ScaleEncoding.F32
+    if sfmt == ScaleEncoding.FP16_ZP:
+        return None
+    sym = f"{arg_prefix}{sp.name}"
+    if sp.dtype == BufferDtype.F32 or sfmt == ScaleEncoding.F32:
+        return lambda col_e, kb_e: f"__ldg(&{sym}[(int64_t)({col_e}) * ({nkb_expr}) + ({kb_e})])"
+    if sp.dtype == BufferDtype.F16 or sfmt == ScaleEncoding.FP16:
+        return lambda col_e, kb_e: f"__half2float(*reinterpret_cast<const __half*>(&{sym}[(int64_t)({col_e}) * ({nkb_expr}) + ({kb_e})]))"
+    if sp.dtype == BufferDtype.U8 and sfmt == ScaleEncoding.E4M3:
+        return lambda col_e, kb_e: f"fp8_e4m3_to_f32(static_cast<uint8_t>({sym}[(int64_t)({col_e}) * ({nkb_expr}) + ({kb_e})]))"
+    if sp.dtype == BufferDtype.U8 and sfmt == ScaleEncoding.E8M0:
+        return lambda col_e, kb_e: f"__uint_as_float(static_cast<uint32_t>({sym}[(int64_t)({col_e}) * ({nkb_expr}) + ({kb_e})]) << 23U)"
+    return None
+
+
+def _emit_s8_blk64_scaled_mma_lines(
+    *, tm: int, tn: int, bk_sub: int, row_v4: int, swz_fn: str,
+    blk_sc_loader: Callable[[str, str], str], nkb_expr: str, k_tile_expr: str,
+    extra_col_mul: str = "", extra_scalar_mul: str = "", indent: str = "            ",
+) -> list[str]:
+    lines: list[str] = []
+    for kb_s in range(bk_sub):
+        kb_e = f"(({k_tile_expr}) * {bk_sub} + {kb_s})" if bk_sub > 1 else f"({k_tile_expr})"
+        lines.append(f"{indent}{{")
+        lines.append(f"{indent}    int32_t t_acc[{tm}][{tn}][4];")
+        lines.append(f"{indent}    #pragma unroll")
+        lines.append(f"{indent}    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) t_acc[mi][ni][0] = t_acc[mi][ni][1] = t_acc[mi][ni][2] = t_acc[mi][ni][3] = 0;")
+        for sub_k in (kb_s * 2, kb_s * 2 + 1):
+            lines.extend(_emit_mma_inner_loop(
+                tm=tm, tn=tn, k_per_stage=bk_sub * 2, row_v4=row_v4, swz_fn=swz_fn,
+                mma_fn="mma_s8_m16n8k32", is_s8=True, indent=indent + "    ",
+                acc_sym="t_acc", kk_expr=str(sub_k),
+            ))
+        lines.append(f"{indent}    const int32_t _kbi = {kb_e}, _t_col_off = (lane & 3) << 1;")
+        lines.append(f"{indent}    if (_kbi < ({nkb_expr})) {{")
+        lines.append(f"{indent}        #pragma unroll")
+        lines.append(f"{indent}        for (int ni = 0; ni < {tn}; ++ni) {{")
+        lines.append(f"{indent}            const int32_t _c0 = bn0 + wn_id * {tn * 8} + ni * 8 + _t_col_off, _c1 = _c0 + 1;")
+        c0_x = f" * {extra_col_mul}[_c0]" if extra_col_mul else ""
+        c1_x = f" * {extra_col_mul}[_c1]" if extra_col_mul else ""
+        lines.append(f"{indent}            const float _ws0 = (_c0 < N) ? ({blk_sc_loader('_c0', '_kbi')}{c0_x}{extra_scalar_mul}) : 0.0f;")
+        lines.append(f"{indent}            const float _ws1 = (_c1 < N) ? ({blk_sc_loader('_c1', '_kbi')}{c1_x}{extra_scalar_mul}) : 0.0f;")
+        lines.append(f"{indent}            #pragma unroll")
+        lines.append(f"{indent}            for (int mi = 0; mi < {tm}; ++mi) {{")
+        lines.append(f"{indent}                acc[mi][ni][0] = fmaf(sm120_i22_to_f32_no_i2f(t_acc[mi][ni][0]), _ws0, acc[mi][ni][0]);")
+        lines.append(f"{indent}                acc[mi][ni][1] = fmaf(sm120_i22_to_f32_no_i2f(t_acc[mi][ni][1]), _ws1, acc[mi][ni][1]);")
+        lines.append(f"{indent}                acc[mi][ni][2] = fmaf(sm120_i22_to_f32_no_i2f(t_acc[mi][ni][2]), _ws0, acc[mi][ni][2]);")
+        lines.append(f"{indent}                acc[mi][ni][3] = fmaf(sm120_i22_to_f32_no_i2f(t_acc[mi][ni][3]), _ws1, acc[mi][ni][3]);")
+        lines.append(f"{indent}            }}")
+        lines.append(f"{indent}        }}")
+        lines.append(f"{indent}    }}")
+        lines.append(f"{indent}}}")
+    return lines
 
 
 def _codec_is_flat_lowbit_for_nvfp4(micro: CodecMicroProgram | None, st: TransducerStratum | None = None) -> bool:
@@ -1028,14 +1109,14 @@ def _emit_mr_radix_flush(indent: str, *, ra: int, rw: int, tm: int, tn: int, ba_
     ]
     for place, u, v in reversed(places):
         if place == 1:
-            lines.append(f"{indent}    {dst_acc}[{u}][{v}][mi][ni][e] += sm120_i32_to_f32_no_i2f(rest);")
+            lines.append(f"{indent}    {dst_acc}[{u}][{v}][mi][ni][e] += rest;")
         else:
             tag = f"_{u}_{v}"
             lines.extend((
                 f"{indent}    const int32_t rem{tag} = rest % {place};",
                 f"{indent}    const int32_t adj{tag} = (rem{tag} > {place // 2}) - (rem{tag} < {-(place // 2)});",
                 f"{indent}    const int32_t q{tag} = rest / {place} + adj{tag};",
-                f"{indent}    {dst_acc}[{u}][{v}][mi][ni][e] += sm120_i32_to_f32_no_i2f(q{tag});",
+                f"{indent}    {dst_acc}[{u}][{v}][mi][ni][e] += q{tag};",
                 f"{indent}    rest = rem{tag} - adj{tag} * {place};",
             ))
     return [*lines, f"{indent}}}"]
@@ -1335,8 +1416,8 @@ def _emit_unified_tc_gemm(
             (f"{o_ty}* __restrict__ O", "O", "ptr"), ("int32_t M", "M", "i32"), ("int32_t N", "N", "i32"), ("int32_t K", "K", "i32"),
             *([("int32_t split_k", "split_k", "i32")] if eff_sk > 1 else []), *dyadic_params, *ep_params,
         ]
-        mr_loop_lines: list[str] = [f"    float s_acc[RA][RW][{tm}][{tn}][4];"] if multi_mr else []
-        acc_dst = "s_acc" if multi_mr else "f_acc"
+        mr_loop_lines: list[str] = [f"    int32_t s_acc[RA][RW][{tm}][{tn}][4];"]
+        acc_dst = "s_acc"
         for si, (sk0, skl, smr, wsym, swsym, _ws, _sws, s_gs) in enumerate(eff_mr_strata):
             s_ba, s_bw = max(1, int(smr.base_a)), max(2, int(smr.base_w))
             s_kw = smr.radix_spec.proven_k_window()
@@ -1383,10 +1464,10 @@ def _emit_unified_tc_gemm(
             pipe_s = _emit_stratum_pipeline(stages=eff_stages, split_k=eff_sk, sk_tot_expr="", stg_v4=stg_v4, sa_v4=smem_a_v4, sb_v4=smem_b_v4, bm=eff_bm, kps=k_per_stage, k_off_expr=f"k_tile * {eff_bk}", ld_body=s_ld, mma_lines=s_mma, kt_setup_lines=kt_s, post_sync=True)
             g_mul = f" * {gain_sym_map[s_gs]}[0]" if s_gs else ""
             s_bias_term = (f" + ({'((sp == 0) ? ' if eff_sk > 1 else ''}((rm < M && cn < N) ? (SA[M + rm] * {swsym}[N + cn]{g_mul}) : 0.0f){' : 0.0f)' if eff_sk > 1 else ''})" if bool(smr.unsigned_intra_block) else "")
-            scale_op = f"f_acc[u][v][mi][ni][e] += s_acc[u][v][mi][ni][e] * sa_v * ((cn < N) ? {swsym}[cn] : 0.0f){g_mul}{s_bias_term};" if multi_mr else f"f_acc[u][v][mi][ni][e] = f_acc[u][v][mi][ni][e] * sa_v * ((cn < N) ? {swsym}[cn] : 0.0f){g_mul}{s_bias_term};"
+            scale_op = f"f_acc[u][v][mi][ni][e] += sm120_i32_to_f32_no_i2f(s_acc[u][v][mi][ni][e]) * sa_v * ((cn < N) ? {swsym}[cn] : 0.0f){g_mul}{s_bias_term};" if multi_mr else f"f_acc[u][v][mi][ni][e] = sm120_i32_to_f32_no_i2f(s_acc[u][v][mi][ni][e]) * sa_v * ((cn < N) ? {swsym}[cn] : 0.0f){g_mul}{s_bias_term};"
             mr_loop_lines.extend([
                 f"    {{ // MR stratum {si}: k0={sk0}, k_len={klen_e}, ba={s_ba}, bw={s_bw}, kw={s_kw}",
-                *([f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{ i_acc[mi][ni][e] = 0; for (int u = 0; u < RA; ++u) for (int v = 0; v < RW; ++v) s_acc[u][v][mi][ni][e] = 0.0f; }}"] if multi_mr else []),
+                f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int e = 0; e < 4; ++e) {{ i_acc[mi][ni][e] = 0; for (int u = 0; u < RA; ++u) for (int v = 0; v < RW; ++v) s_acc[u][v][mi][ni][e] = 0; }}",
                 f"        const bool fast_a_s = ((K & 15) == 0) && (({sk0} & 15) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15ULL) == 0ULL);",
                 f"        const bool fast_w_s = (({klen_e} & 15) == 0) && ((reinterpret_cast<uintptr_t>({wsym}) & 15ULL) == 0ULL);",
                 *pipe_s,
@@ -1560,8 +1641,16 @@ def _emit_unified_tc_gemm(
                     meta_strata.append({"si": si, "kind": "bf16_direct", "k0": k0, "kl": kl, "pfx": pfx, "stage_v4": s_stage_v4})
             else:
                 s_i8_ok = _codec_micro_supports_i8(s_micro, st)
-                use_s_i8 = s_i8_ok and (eff_act == ExecCodomain.I8 or staging.strata[si].operand == ExecCodomain.I8)
-                use_s_nv4 = (not use_s_i8) and s_i8_ok and (eff_act == ExecCodomain.FP4 or _codec_is_flat_lowbit_for_nvfp4(s_micro, st))
+                s_has_blk_sc = _codec_micro_has_blk_scale(s_micro)
+                s_lowbit_nv4 = _codec_is_flat_lowbit_for_nvfp4(s_micro, st)
+                s_blk_loader = _extract_i8_blk_scale_loader(s_micro, pfx, str(kl // 64)) if s_has_blk_sc else None
+                use_s_nv4 = s_i8_ok and (
+                    eff_act in (ExecCodomain.FP4, ExecCodomain.MIXED_BF16_NVFP4)
+                    or eff_plan.exec_codomain == ExecCodomain.FP4
+                    or (s_lowbit_nv4 and eff_act == ExecCodomain.I8 and s_has_blk_sc)
+                    or (s_lowbit_nv4 and eff_act == ExecCodomain.BF16 and eff_plan.exec_codomain not in (ExecCodomain.BF16, ExecCodomain.FP8))
+                )
+                use_s_i8 = (not use_s_nv4) and s_i8_ok and (eff_act == ExecCodomain.I8) and ((not s_has_blk_sc) or (s_blk_loader is not None))
                 if eff_act in (ExecCodomain.I8, ExecCodomain.FP8, ExecCodomain.FP4) and not (use_s_i8 or use_s_nv4):
                     raise NotImplementedError(f"TODO: SM 120 Mode C codec stratum {si} with act={eff_act!r} requires I8/NVFP4 decoder (no f32_to_bf16_rn fallback)")
                 s_dec_fn = sanitize_ident(f"{kname}_dec_s{si}")
@@ -1584,8 +1673,12 @@ def _emit_unified_tc_gemm(
                     helpers.append(_emit_codec_cuda_for_codomain(s_micro, s_dec_fn, codomain=ExecCodomain.I8))
                     w_p, w_call = cuda_codec_params_and_call_args(s_micro, pfx, f"(int64_t)n_row * {kl // s_bk_i8} + k_tile", "k_tile", row_idx_expr="n_row", ptr_overrides=ptr_ov, stream_paths=stream_paths, stream_path=st.stream_path)
                     params.extend(w_p)
+                    s_rs_sps = [sp for sp in s_micro.inputs if (not sp.is_scalar) and sp.role == StreamRole.ROW_SCALE]
+                    s_gs_sps = [sp for sp in s_micro.inputs if (not sp.is_scalar) and sp.role == StreamRole.GLOBAL_SCALE]
+                    s_rs_sym = f"{pfx}{s_rs_sps[0].name}" if s_rs_sps else ""
+                    s_gs_sym = f"{pfx}{s_gs_sps[0].name}" if s_gs_sps else ""
                     s_braw_v4 = (eff_bn * raw_v4) if use_raw else (eff_bn * 4)
-                    meta_strata.append({"si": si, "kind": "codec_i8", "k0": k0, "kl": kl, "pfx": pfx, "bk": s_bk_i8, "s_dec_fn": s_dec_fn, "b_dec": ", ".join(w_call), "use_raw": use_raw, "raw_sp": raw_sp, "raw_v4": raw_v4, "s_braw_v4": s_braw_v4, "stage_v4": st_b // 16})
+                    meta_strata.append({"si": si, "kind": "codec_i8", "k0": k0, "kl": kl, "pfx": pfx, "bk": s_bk_i8, "s_dec_fn": s_dec_fn, "b_dec": ", ".join(w_call), "use_raw": use_raw, "raw_sp": raw_sp, "raw_v4": raw_v4, "s_braw_v4": s_braw_v4, "stage_v4": st_b // 16, "blk_loader": s_blk_loader, "rscale_sym": s_rs_sym, "gscale_sym": s_gs_sym})
                 elif use_s_nv4:
                     has_nvfp4 = True
                     s_bk_n = 64
@@ -1612,7 +1705,10 @@ def _emit_unified_tc_gemm(
             helpers.extend([swz_f4_128_src, swz_f4_64_src, _NVFP4_MMA_HELPER])
         if has_s8_mma:
             helpers.extend([swz_i8_src, _S8_MMA_HELPER])
-        all_i8_strata = bool(meta_strata) and all(m["kind"] == "codec_i8" for m in meta_strata)
+        all_i8_strata = bool(meta_strata) and all(
+            m["kind"] == "codec_i8" and m.get("blk_loader") is None and not m.get("rscale_sym") and not m.get("gscale_sym")
+            for m in meta_strata
+        )
         nv_strata = [m for m in meta_strata if m["kind"] == "nvfp4"]
         a_nv_ptr = "A_nvfp4" if eff_act == ExecCodomain.MIXED_BF16_NVFP4 else "A"
         stratum_blocks: list[str] = ["    float acc_gs = 1.0f;"] if nv_strata else []
@@ -1669,14 +1765,36 @@ def _emit_unified_tc_gemm(
                 s_sm_a = eff_bm * s_rv4
                 nkb = kl // s_bk
                 use_raw, raw_sp, raw_v4, s_braw_v4 = ms["use_raw"], ms["raw_sp"], ms["raw_v4"], ms["s_braw_v4"]
-                acc_sym_i8 = "acc" if all_i8_strata else "i_acc_s"
-                mma_s8 = _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=s_kps, row_v4=s_rv4, swz_fn="tc_swz_i8", mma_fn="mma_s8_m16n8k32", is_s8=True, indent="            ", acc_sym=acc_sym_i8)
+                s_blk_loader = ms.get("blk_loader")
+                s_rs_sym, s_gs_sym = ms.get("rscale_sym", ""), ms.get("gscale_sym", "")
+                s_gs_mul = f" * {s_gs_sym}[0]" if s_gs_sym else ""
+                if s_blk_loader is not None:
+                    mma_s8 = _emit_s8_blk64_scaled_mma_lines(
+                        tm=tm, tn=tn, bk_sub=1, row_v4=s_rv4, swz_fn="tc_swz_i8",
+                        blk_sc_loader=s_blk_loader, nkb_expr=str(nkb), k_tile_expr="(kt0 + step)",
+                        extra_col_mul=s_rs_sym, extra_scalar_mul=s_gs_mul, indent="            ",
+                    )
+                    i8_pre, i8_post = [], []
+                else:
+                    acc_sym_i8 = "acc" if all_i8_strata else "i_acc_s"
+                    mma_s8 = _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=s_kps, row_v4=s_rv4, swz_fn="tc_swz_i8", mma_fn="mma_s8_m16n8k32", is_s8=True, indent="            ", acc_sym=acc_sym_i8)
+                    i8_pre = [] if all_i8_strata else [f"        int32_t i_acc_s[{tm}][{tn}][4];\n        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) i_acc_s[mi][ni][0] = i_acc_s[mi][ni][1] = i_acc_s[mi][ni][2] = i_acc_s[mi][ni][3] = 0;"]
+                    if all_i8_strata:
+                        i8_post = []
+                    elif s_rs_sym or s_gs_sym:
+                        c0_m = f"((_c0 < N) ? {s_rs_sym}[_c0] : 0.0f)" if s_rs_sym else "1.0f"
+                        c1_m = f"((_c1 < N) ? {s_rs_sym}[_c1] : 0.0f)" if s_rs_sym else "1.0f"
+                        i8_post = [
+                            "        const int32_t _p_col_off = (lane & 3) << 1;",
+                            f"        #pragma unroll\n        for (int ni = 0; ni < {tn}; ++ni) {{ const int32_t _c0 = bn0 + wn_id * {tn * 8} + ni * 8 + _p_col_off, _c1 = _c0 + 1; const float _ms0 = {c0_m}{s_gs_mul}, _ms1 = {c1_m}{s_gs_mul};",
+                            f"            #pragma unroll\n            for (int mi = 0; mi < {tm}; ++mi) {{ acc[mi][ni][0] = fmaf(sm120_i32_to_f32_no_i2f(i_acc_s[mi][ni][0]), _ms0, acc[mi][ni][0]); acc[mi][ni][1] = fmaf(sm120_i32_to_f32_no_i2f(i_acc_s[mi][ni][1]), _ms1, acc[mi][ni][1]); acc[mi][ni][2] = fmaf(sm120_i32_to_f32_no_i2f(i_acc_s[mi][ni][2]), _ms0, acc[mi][ni][2]); acc[mi][ni][3] = fmaf(sm120_i32_to_f32_no_i2f(i_acc_s[mi][ni][3]), _ms1, acc[mi][ni][3]); }} }}",
+                        ]
+                    else:
+                        i8_post = [f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int c = 0; c < 4; ++c) acc[mi][ni][c] += sm120_i32_to_f32_no_i2f(i_acc_s[mi][ni][c]);"]
                 ld_a_i8 = _emit_tc_i8_masked_stage(symbol="A", dst="sA", rows=eff_bm, bk=s_bk, threads=threads, row_base="bm0", row_lim="M", k_off_expr="k_off", k_lim_expr="K", row_stride="K", col_stride="1", swz_fn="tc_swz_i8", input_page=input_page_a, indent="            ")
                 ld_raw = _emit_tc_raw_b_cp_async(smem_braw_v4=s_braw_v4, raw_v4=raw_v4, threads=threads, raw_ptr=f"{pfx}{raw_sp.name}", nkb_expr=str(nkb), block_bytes=int(raw_sp.block_bytes), zfill_ptr=f"{pfx}{raw_sp.name}") if (use_raw and raw_sp is not None) else []
                 unpack = _emit_tc_codec_b_unpack(bn=eff_bn, total_warps=total_warps, dec_fn=ms["s_dec_fn"], call_args=ms["b_dec"], row_v4=s_rv4, swz_fn="tc_swz_i8", target_i8=True)
                 pipe = _emit_stratum_pipeline(stages=eff_stages, split_k=eff_sk, sk_tot_expr=str(nkb), stg_v4=ms["stage_v4"], sa_v4=s_sm_a, sb_v4=s_braw_v4, bm=eff_bm, kps=s_kps, k_off_expr=f"{k0} + k_tile * {s_bk}", ld_body=[*ld_a_i8, *ld_raw, "            cp_async_commit();"] if use_raw else [*ld_a_i8, "            cp_async_commit();", *unpack], mma_lines=mma_s8, use_raw_b=use_raw, post_wait_unpack=unpack if use_raw else None)
-                i8_pre = [] if all_i8_strata else [f"        int32_t i_acc_s[{tm}][{tn}][4];\n        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) i_acc_s[mi][ni][0] = i_acc_s[mi][ni][1] = i_acc_s[mi][ni][2] = i_acc_s[mi][ni][3] = 0;"]
-                i8_post = [] if all_i8_strata else [f"        #pragma unroll\n        for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) for (int c = 0; c < 4; ++c) acc[mi][ni][c] += sm120_i32_to_f32_no_i2f(i_acc_s[mi][ni][c]);"]
                 stratum_blocks.append("\n".join([f"    {{ // Stratum {si} (Codec INT8 mma_s8)", *i8_pre, *pipe, *i8_post, "    }"]))
                 continue
             s_bk = staging.strata[si].depth
@@ -1757,22 +1875,26 @@ def _emit_unified_tc_gemm(
     is_w_nvfp4 = bool(st0 is not None and (st0.is_pure_nvfp4 or sp_nvfp4 is not None))
     is_w_mxfp8 = bool(st0 is not None and st0.is_pure_fp8 and not is_w_nvfp4)
     w_i8_ok = _codec_micro_supports_i8(weight_micro, st0)
+    w_has_blk_sc = _codec_micro_has_blk_scale(weight_micro)
+    w_lowbit_nv4 = _codec_is_flat_lowbit_for_nvfp4(weight_micro, st0)
+    w_blk_loader = _extract_i8_blk_scale_loader(weight_micro, "w_", "num_k_blks") if w_has_blk_sc else None
     use_w4a4_nvfp4_tc = weight_micro is not None and eff_act in (ExecCodomain.BF16, ExecCodomain.FP4, ExecCodomain.MIXED_BF16_NVFP4, ExecCodomain.I8) and not trans_a and eff_bk in (64, 128) and is_w_nvfp4
     use_w8a8_mxfp8_tc = weight_micro is not None and eff_act in (ExecCodomain.BF16, ExecCodomain.FP8) and not trans_a and eff_bk in (64, 128) and is_w_mxfp8 and not use_w4a4_nvfp4_tc
-    use_codec_i8_tc = (
-        weight_micro is not None and not is_w_nvfp4 and not is_w_mxfp8 and not trans_a
-        and eff_bk >= 64 and (eff_bk % 64) == 0 and w_i8_ok
-        and (eff_plan.exec_codomain == ExecCodomain.I8 or eff_act == ExecCodomain.I8)
-        and eff_plan.exec_codomain != ExecCodomain.FP4
-    )
     use_codec_nvfp4_tc = (
-        weight_micro is not None and not is_w_nvfp4 and not is_w_mxfp8 and not use_codec_i8_tc and not trans_a
+        weight_micro is not None and not is_w_nvfp4 and not is_w_mxfp8 and not trans_a
         and eff_bk in (64, 128) and w_i8_ok
         and (
             eff_plan.exec_codomain == ExecCodomain.FP4
             or eff_act in (ExecCodomain.FP4, ExecCodomain.MIXED_BF16_NVFP4)
-            or (_codec_is_flat_lowbit_for_nvfp4(weight_micro, st0) and eff_act in (ExecCodomain.BF16, ExecCodomain.FP4, ExecCodomain.MIXED_BF16_NVFP4) and eff_plan.exec_codomain != ExecCodomain.FP8)
+            or (w_lowbit_nv4 and eff_act == ExecCodomain.I8 and w_has_blk_sc)
+            or (w_lowbit_nv4 and eff_act == ExecCodomain.BF16 and eff_plan.exec_codomain not in (ExecCodomain.BF16, ExecCodomain.FP8))
         )
+    )
+    use_codec_i8_tc = (
+        weight_micro is not None and not is_w_nvfp4 and not is_w_mxfp8 and not use_codec_nvfp4_tc and not trans_a
+        and eff_bk >= 64 and (eff_bk % 64) == 0 and w_i8_ok
+        and eff_act == ExecCodomain.I8
+        and ((not w_has_blk_sc) or (w_blk_loader is not None))
     )
     use_codec_mxfp8_tc = weight_micro is not None and not is_w_nvfp4 and not is_w_mxfp8 and not use_codec_i8_tc and not use_codec_nvfp4_tc and eff_plan.exec_codomain == ExecCodomain.FP8 and eff_act in (ExecCodomain.BF16, ExecCodomain.FP8) and not trans_a and eff_bk in (64, 128)
     use_any_mxfp8_mma = use_w8a8_mxfp8_tc or use_codec_mxfp8_tc
@@ -2020,7 +2142,16 @@ def _emit_unified_tc_gemm(
     )
     ep_row_sc = "A_sc" if (need_act_scale and not eff_out_i8) else ""
     ep_col_sc = codec_row_scale_sym if ((use_codec_i8_tc or use_codec_nvfp4_tc) and codec_row_scale_sym and not eff_out_i8) else ""
-    mma_lines = _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=k_per_stage, row_v4=row_v4, swz_fn="tc_swz", mma_fn=mma_fn, is_nvfp4_sf=use_block_sf_mma, is_s8=use_s8_mma, indent="            ")
+    d_s8_blk_scaled = bool(use_s8_mma and w_blk_loader is not None)
+    d_acc_is_i32 = bool(use_s8_mma and not d_s8_blk_scaled)
+    if d_s8_blk_scaled and w_blk_loader is not None:
+        mma_lines = _emit_s8_blk64_scaled_mma_lines(
+            tm=tm, tn=tn, bk_sub=bk_sub_eff, row_v4=row_v4, swz_fn="tc_swz",
+            blk_sc_loader=w_blk_loader, nkb_expr="num_k_blks", k_tile_expr="(kt0 + step)",
+            indent="            ",
+        )
+    else:
+        mma_lines = _emit_mma_inner_loop(tm=tm, tn=tn, k_per_stage=k_per_stage, row_v4=row_v4, swz_fn="tc_swz", mma_fn=mma_fn, is_nvfp4_sf=use_block_sf_mma, is_s8=use_s8_mma, indent="            ")
     sparse_tail_lines: list[str] = []
     if use_w4a4_nvfp4_tc and sp_nvfp4 is not None:
         sp_k, sp_vty_tag = sp_nvfp4
@@ -2126,7 +2257,7 @@ def _emit_unified_tc_gemm(
     ep_store_d = _emit_tc_gemm_epilogue_store(
         tm=tm, tn=tn, eff_out_bf16=eff_out_bf16, eff_eps=eff_eps, ep_call=ep_call, split_k=eff_sk,
         scale_mul=fp8_sc, row_scale_sym=ep_row_sc, col_scale_sym=ep_col_sc, o_layout_strides=o_lay_custom,
-        out_codomain=eff_out_cd, acc_is_i32=use_s8_mma, output_page=output_page,
+        out_codomain=eff_out_cd, acc_is_i32=d_acc_is_i32, output_page=output_page,
     )
     if use_pers_loop:
         batch_lines_p = (
@@ -2144,7 +2275,7 @@ def _emit_unified_tc_gemm(
             "    for (int32_t _pstep = blockIdx.y * (int32_t)gridDim.x + blockIdx.x; _pstep < _tot_tiles; _pstep += _grid_stride) {",
             *uni_trav.emit_cuda_invert_sigma(bm=eff_bm, bn=eff_bn, step_expr="_pstep"),
             *(["    (void)sigma_ep;"] if has_pub_db else ["    (void)sigma_ep; (void)sigma_q_grp;"]),
-            *_emit_tc_gemm_acc_zero(tm, tn, is_i32=use_s8_mma), "    {", *pipe_lines, "    }", *sparse_tail_lines,
+            *_emit_tc_gemm_acc_zero(tm, tn, is_i32=d_acc_is_i32), "    {", *pipe_lines, "    }", *sparse_tail_lines,
             *ep_store_d,
             *_emit_tc_gemm_group_publish_epilogue(uni_trav, has_pub_doorbell=has_pub_db),
             "    __syncthreads();",
@@ -2155,7 +2286,7 @@ def _emit_unified_tc_gemm(
             *_emit_tc_gemm_cta_prologue(bm=eff_bm, bn=eff_bn, wn=wn, split_k=eff_sk, bk=eff_bk, smem_decls=smem_decls, cta_trav=uni_trav), *batch_setup,
             *(["    (void)sigma_ep;"] if has_pub_db else ["    (void)sigma_ep; (void)sigma_q_grp;"]),
             *([f"    const int32_t num_k_blks = (K + 63) / 64;"] if is_codec_unpack else []), *lut_lines,
-            *_emit_tc_gemm_acc_zero(tm, tn, is_i32=use_s8_mma), "    {", *pipe_lines, "    }", *sparse_tail_lines,
+            *_emit_tc_gemm_acc_zero(tm, tn, is_i32=d_acc_is_i32), "    {", *pipe_lines, "    }", *sparse_tail_lines,
             *ep_store_d,
             *_emit_tc_gemm_group_publish_epilogue(uni_trav, has_pub_doorbell=has_pub_db),
         ]
