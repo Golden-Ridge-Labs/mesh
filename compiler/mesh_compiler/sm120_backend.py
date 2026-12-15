@@ -68,7 +68,7 @@ SM120_TILE_IDX_CONTIG = int(TileIndexMode.CONTIG)
 SM120_CU_FUNC_FLAG_INDIRECT_GRID: int = 1 << 1
 
 assert ctypes.sizeof(Sm120OpDesc) == 136, f"Sm120OpDesc ABI mismatch: {ctypes.sizeof(Sm120OpDesc)}"
-assert ctypes.sizeof(Sm120CuFuncLaunchDesc) == 48, f"Sm120CuFuncLaunchDesc ABI mismatch: {ctypes.sizeof(Sm120CuFuncLaunchDesc)}"
+assert ctypes.sizeof(Sm120CuFuncLaunchDesc) == 64, f"Sm120CuFuncLaunchDesc ABI mismatch: {ctypes.sizeof(Sm120CuFuncLaunchDesc)}"
 
 _CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED, _CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS, _CUDA_IPC_HANDLE_BYTES = 704, 1, 64
 _CSRC_DIR = Path(__file__).resolve().parent / "csrc"
