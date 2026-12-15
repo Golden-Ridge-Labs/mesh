@@ -532,8 +532,14 @@ def quantize_block64_ldlq(weight_rot: torch.Tensor, hessian_64: torch.Tensor | N
     nb, wb = k // 64, w.reshape(n, k // 64, 64)
     fb = _ldlq_fb(hessian_64, nb, damp_frac, w.device) if hessian_64 is not None else None
     cb, qmax = (torch.tensor(list(codebook), dtype=torch.float32, device=w.device) if codebook is not None else None), float((1 << (bits - 1)) - 1)
-    scales = (wb.abs().amax(dim=-1) / float(cb.abs().amax().clamp_min(1e-8).item())).clamp_min(1e-8).to(torch.float16).float().clamp_min(1e-8) if cb is not None else ((w.abs().amax(dim=-1, keepdim=True) / qmax).clamp_min(1e-8).expand(n, nb).contiguous() if per_row_scale else (wb.abs().amax(dim=-1) / qmax).clamp_min(1e-8).to(torch.float16).float().clamp_min(1e-8))
-    inv_s = 1.0 / scales
+    if cb is not None:
+        if per_row_scale:
+            scales = _fit_codebook_scales(w, cb, bits=bits, scale_dtype=torch.float32).unsqueeze(-1).expand(n, nb).contiguous()
+        else:
+            scales = _fit_codebook_scales(wb, cb, bits=bits, scale_dtype=torch.float16).to(torch.float32)
+    else:
+        scales = (w.abs().amax(dim=-1, keepdim=True) / qmax).clamp_min(1e-8).expand(n, nb).contiguous() if per_row_scale else (wb.abs().amax(dim=-1) / qmax).clamp_min(1e-8).to(torch.float16).float().clamp_min(1e-8)
+    inv_s = torch.where(scales > 0.0, 1.0 / scales.clamp_min(1e-18), torch.zeros_like(scales))
     if fb is None:
         z = wb * inv_s.unsqueeze(-1)
         if cb is not None:
@@ -797,6 +803,63 @@ def _pack_index_bits(idxs: torch.Tensor, b: int, n: int, nb: int) -> torch.Tenso
     return packed
 
 
+_LLOYD_MAX_STREAM_I8_LEVELS: dict[int, tuple[int, ...]] = {
+    **STREAM_I8_LEVELS,
+    2: (-3, -1, 1, 3),
+    3: (-12, -8, -4, -1, 1, 4, 8, 12),
+}
+_LLOYD_MAX_STREAM_F32_LEVELS: dict[int, tuple[float, ...]] = {
+    **STREAM_F32_LEVELS,
+    2: (-1.0, -0.2998, 0.2998, 1.0),
+    3: (-1.0, -0.6245, -0.3513, -0.1139, 0.1139, 0.3513, 0.6245, 1.0),
+}
+_LLOYD_MAX_OUTER_SIGMA: dict[int, float] = {1: 0.7979, 2: 1.5104, 3: 2.1520, 4: 2.7326, 6: 3.5000}
+
+
+def _stream_lut_levels(bits_per_index: int, is_i8: bool) -> tuple[int, ...] | tuple[float, ...]:
+    return (_LLOYD_MAX_STREAM_I8_LEVELS if is_i8 else _LLOYD_MAX_STREAM_F32_LEVELS)[int(bits_per_index)]
+
+
+def _fit_codebook_scales(
+    values: torch.Tensor,
+    lut_f32: torch.Tensor,
+    *,
+    bits: int,
+    scale_dtype: torch.dtype,
+    n_iters: int = 3,
+) -> torch.Tensor:
+    """Compute MSE-optimal per-group scale for a codebook, preserving exact zero groups."""
+    wf = values.to(torch.float32)
+    lut = torch.sort(lut_f32.to(device=wf.device, dtype=torch.float32)).values
+    mids = (0.5 * (lut[1:] + lut[:-1])).contiguous()
+    max_lvl = float(lut.abs().amax().clamp_min(1e-8).item())
+    amax = wf.abs().amax(dim=-1)
+    nonzero = amax > 0.0
+    rms = wf.pow(2).mean(dim=-1).sqrt()
+    alpha = _LLOYD_MAX_OUTER_SIGMA.get(int(bits), max(1.0, 0.7 * float(bits)))
+    sc_ls = (rms * (alpha / max_lvl)).clamp_min(1e-8)
+    for _ in range(max(1, int(n_iters))):
+        q = lut[torch.bucketize(wf / sc_ls.unsqueeze(-1), mids)]
+        den = q.pow(2).sum(dim=-1)
+        num = (wf * q).sum(dim=-1)
+        sc_ls = torch.where((den > 0.0) & (num > 0.0), num / den.clamp_min(1e-18), sc_ls).clamp_min(1e-8)
+    sc_abs = (amax / max_lvl).clamp_min(1e-8)
+    if scale_dtype == torch.float16:
+        f16_max = float(torch.finfo(torch.float16).max)
+        sc_ls_q = torch.where(nonzero, sc_ls.clamp(1e-7, f16_max), torch.zeros_like(sc_ls)).to(torch.float16)
+        sc_abs_q = torch.where(nonzero, sc_abs.clamp(1e-7, f16_max), torch.zeros_like(sc_abs)).to(torch.float16)
+    else:
+        sc_ls_q = torch.where(nonzero, sc_ls, torch.zeros_like(sc_ls)).to(scale_dtype)
+        sc_abs_q = torch.where(nonzero, sc_abs, torch.zeros_like(sc_abs)).to(scale_dtype)
+    sf_ls = sc_ls_q.to(torch.float32).unsqueeze(-1)
+    sf_abs = sc_abs_q.to(torch.float32).unsqueeze(-1)
+    q_ls = lut[torch.bucketize(wf / torch.where(sf_ls == 0.0, 1.0, sf_ls), mids)] * sf_ls
+    q_abs = lut[torch.bucketize(wf / torch.where(sf_abs == 0.0, 1.0, sf_abs), mids)] * sf_abs
+    err_ls = (wf - q_ls).pow(2).sum(dim=-1)
+    err_abs = (wf - q_abs).pow(2).sum(dim=-1)
+    return torch.where(err_abs < err_ls, sc_abs_q, sc_ls_q)
+
+
 def _quantize_stream_lut_2d(
     wf: torch.Tensor, *, bits_per_index: int = 2, stages: int = 1, is_i8: bool = True,
     scale_fmt: ScaleFmt = ScaleFmt.PER_ROW_FP32, pfx: str = "", fixed_rscale: torch.Tensor | None = None,
@@ -805,30 +868,33 @@ def _quantize_stream_lut_2d(
     """Single canonical 1-stage / multi-stage RVQ StreamLut quantizer shared by packers and moment calibration."""
     n, k = int(wf.shape[0]), int(wf.shape[1])
     nb, b, st_n = k // 64, int(bits_per_index), max(1, int(stages))
-    levels = (STREAM_I8_LEVELS if is_i8 else STREAM_F32_LEVELS)[b]
+    levels = _stream_lut_levels(b, is_i8)
     lut = torch.tensor(levels, dtype=torch.int8 if is_i8 else torch.float32, device=wf.device)
-    mult = 1.0 / max(map(abs, levels))
+    lut_f32 = lut.float()
+    mids = (0.5 * (lut_f32[1:] + lut_f32[:-1])).contiguous()
     streams: dict[str, torch.Tensor] = {}
     wf_rem, wf_acc = wf.reshape(n, nb, 64).clone(), torch.zeros((n, nb, 64), dtype=torch.float32, device=wf.device)
     for st in range(st_n):
         spfx = f"{pfx}s{st}_" if st_n > 1 else pfx
         if scale_fmt == ScaleFmt.PER_ROW_FP32:
-            rsc_st = (fixed_rscale if (st == 0 and fixed_rscale is not None) else (wf_rem.reshape(n, k).abs().amax(dim=-1).clamp_min(1e-8) * mult)).clamp_min(1e-8).to(torch.float32)
+            if st == 0 and fixed_rscale is not None:
+                rsc_st = fixed_rscale.clamp_min(1e-8).to(torch.float32)
+            else:
+                rsc_st = _fit_codebook_scales(wf_rem.reshape(n, k), lut_f32, bits=b, scale_dtype=torch.float32)
             sc_st = rsc_st.reshape(n, 1, 1)
             if emit_streams:
                 streams[f"{spfx}rscale"] = rsc_st.contiguous()
                 if st_n > 1 and st == 0: streams[f"{pfx}rscale"] = rsc_st.contiguous()
         elif scale_fmt == ScaleFmt.BLK64_FP16:
-            bsc_st = (wf_rem.abs().amax(dim=-1).clamp_min(1e-8) * mult).clamp_min(1e-8).to(torch.float16)
+            bsc_st = _fit_codebook_scales(wf_rem, lut_f32, bits=b, scale_dtype=torch.float16)
             sc_st = bsc_st.to(torch.float32).reshape(n, nb, 1)
             if emit_streams:
                 streams[f"{spfx}scale"] = bsc_st.contiguous()
         else:
             sc_st = torch.ones((n, 1, 1), dtype=torch.float32, device=wf.device)
-        normalized = wf_rem / torch.where(sc_st == 0, 1, sc_st)
-        idxs = torch.bucketize(normalized, (lut.float()[1:] + lut.float()[:-1]) / 2) if is_i8 else (
-            normalized.unsqueeze(-1) - lut.float()).abs().argmin(dim=-1)
-        q_val = lut.float()[idxs] * sc_st
+        normalized = wf_rem / torch.where(sc_st == 0.0, 1.0, sc_st)
+        idxs = torch.bucketize(normalized, mids)
+        q_val = lut_f32[idxs] * sc_st
         wf_acc = wf_acc + q_val
         wf_rem = wf_rem - q_val
         if emit_streams:
@@ -840,6 +906,13 @@ def _quantize_stream_lut_2d(
 def _quantize_mixed_radix_lane_2d(wl: torch.Tensor, bv: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Canonical single-base blk64 mixed-radix quantizer returning ``(u_int64, scale_fp16, recon_f32)``."""
     midpoint = 0.5 * (bv - 1)
+    if bv <= 5:
+        lut = torch.arange(bv, dtype=torch.float32, device=wl.device) - midpoint
+        scale = _fit_codebook_scales(wl, lut, bits=max(1, (bv - 1).bit_length()), scale_dtype=torch.float16)
+        step = scale.float().unsqueeze(-1)
+        norm = wl / torch.where(step == 0.0, 1.0, step)
+        digits = (norm + midpoint).round().clamp(0.0, float(bv - 1))
+        return digits.to(torch.int64), scale.unsqueeze(-1), (digits - midpoint) * step
     digits, scale = _quantize_symmetric_digits(wl, midpoint, scale_dtype=torch.float16, zero_point=midpoint)
     scale = scale.unsqueeze(-1)
     return digits.to(torch.int64), scale, (digits - midpoint) * scale.float()
@@ -1752,7 +1825,7 @@ def measure_2d_operand_moments(
         ca.ATOM_WIRE_BF16, ca.ATOM_FP32, ca.ATOM_INT4_ASYM, ca.ATOM_INT4, ca.ATOM_LUT4_16,
         ca.ATOM_FP4_E2M1, ca.ATOM_INT6, ca.ATOM_FP8_E4M3, ca.ATOM_INT8, *row_radices,
         *(ca.StreamLutCode(bits, stages=stages, scale_fmt=ScaleFmt.BLK64_FP16)
-          for bits, stages in ((2, 2), (2, 3), (4, 2), (4, 1), (2, 1), (1, 1))),
+          for bits, stages in ((2, 2), (2, 3), (4, 2), (4, 1), (3, 1), (2, 1), (1, 1))),
         *(ca.RadixMeasurement(b, True) for b in radix_blk_bases),
     )
     act_fp16_err_blk: tuple[float, ...] | None = None
@@ -2932,7 +3005,7 @@ def deepseek_sub4_moe_candidates() -> tuple[CodecExpr, ...]:
     trit5 = ca.MixedRadixPack(
         ca.ATOM_INT2, row_pack=1, col_pack=5, base_a=1, base_w=3,
         q_a_max=1, q_w_max=1, hw_a_bits=8, hw_w_bits=8,
-        carry_free_mma=False, scale_fmt=ScaleFmt.PER_ROW_FP32,
+        carry_free_mma=False, scale_fmt=ScaleFmt.BLK64_FP16,
     )
     return (
         ca.OrthoWrap(RAD_FWHT64_BASIS, ca.DiagonalGauge(trit5, alpha=0.5, folded_into_norm=True)),
@@ -2945,7 +3018,7 @@ def deepseek_sub4_moe_candidates() -> tuple[CodecExpr, ...]:
             ca.DiagonalGauge(
                 ca.StreamLutCode(
                     bits_per_index=2, group_dim=1, stages=1, codebook_codomain=ExecCodomain.I8,
-                    dyadic_default=True, block_size=64, scale_fmt=ScaleFmt.PER_ROW_FP32,
+                    dyadic_default=True, block_size=64, scale_fmt=ScaleFmt.BLK64_FP16,
                 ),
                 alpha=0.5, folded_into_norm=True,
             ),
@@ -2954,7 +3027,7 @@ def deepseek_sub4_moe_candidates() -> tuple[CodecExpr, ...]:
             RAD_FWHT64_BASIS,
             ca.DiagonalGauge(
                 ca.StreamLutCode(
-                    bits_per_index=2, group_dim=1, stages=1, codebook_codomain=ExecCodomain.I8,
+                    bits_per_index=3, group_dim=1, stages=1, codebook_codomain=ExecCodomain.I8,
                     dyadic_default=True, block_size=64, scale_fmt=ScaleFmt.BLK64_FP16,
                 ),
                 alpha=0.5, folded_into_norm=True,
@@ -3062,8 +3135,12 @@ def _ldlq_block64_compensate(
     if isinstance(core_expr, ca.MixedRadixPack):
         rads = core_expr.effective_radices
         qmax = max(1, (min(rads) - 1) // 2) if rads else max(1, int(core_expr.q_w_max))
-        sc = (work.abs().amax(dim=-1) / float(qmax)).clamp_min(1e-8)
-        inv_s = 1.0 / sc
+        if qmax <= 2:
+            lut_mr = torch.arange(-qmax, qmax + 1, dtype=torch.float32, device=w_rot.device)
+            sc = _fit_codebook_scales(work, lut_mr, bits=max(1, (2 * qmax).bit_length()), scale_dtype=torch.float16).to(torch.float32)
+        else:
+            sc = (work.abs().amax(dim=-1) / float(qmax)).clamp_min(1e-8)
+        inv_s = torch.where(sc > 0.0, 1.0 / sc.clamp_min(1e-18), torch.zeros_like(sc))
         q_out = torch.empty_like(work)
         for j in range(64):
             col = work[:, :, j]
@@ -3073,9 +3150,12 @@ def _ldlq_block64_compensate(
                 work[:, :, j + 1 :] -= (col - qv).unsqueeze(-1) * fb[:, j, j + 1 :].unsqueeze(0)
         return q_out.reshape(n, k)
     if isinstance(core_expr, ca.StreamLutCode):
-        levels = (STREAM_I8_LEVELS if core_expr.codebook_codomain == ExecCodomain.I8 else STREAM_F32_LEVELS)[int(core_expr.bits_per_index)]
+        levels = _stream_lut_levels(int(core_expr.bits_per_index), core_expr.codebook_codomain == ExecCodomain.I8)
         cb = torch.tensor(levels, dtype=torch.float32, device=w_rot.device)
-        q_out, _, _ = quantize_block64_ldlq(w_rot, h_rot, bits=int(core_expr.bits_per_index), codebook=cb.tolist(), damp_frac=damp_frac)
+        q_out, _, _ = quantize_block64_ldlq(
+            w_rot, h_rot, bits=int(core_expr.bits_per_index), codebook=cb.tolist(),
+            damp_frac=damp_frac, per_row_scale=(core_expr.scale_fmt == ScaleFmt.PER_ROW_FP32),
+        )
         return q_out
     if isinstance(core_expr, ca.CodecAtom):
         if core_expr.kind == AtomKind.FP4_E2M1:

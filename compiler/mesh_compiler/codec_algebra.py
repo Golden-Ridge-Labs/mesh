@@ -1363,14 +1363,21 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
             mk = MeasurementKey(expr, inside_basis)
             if (mm := tensor_moments.lookup_measured_mse(mk)) is not None:
                 return (0.0, mm, 0.0, 0.0)
-        if expr.native_i8_lookup:
+        if expr.scale_fmt == ScaleFmt.NONE:
+            return (0.0, 1.0, 0.0, 0.0)
+        if expr.native_i8_lookup and not inside_basis:
             levels = STREAM_I8_LEVELS[expr.bits_per_index]
             gap = max(b - a for a, b in zip(levels, levels[1:]))
             radius = (1 + 2**-11) * gap / (levels[-1] - levels[0])
             return (0.0, expr.block_size * radius ** (2 * expr.stages), 0.0, 0.0)
+        scale_mult = 1.0 if expr.scale_fmt == ScaleFmt.BLK64_FP16 else (1.25 if inside_basis else 2.5)
+        if expr.group_dim == 1 and expr.bits_per_index in (1, 2, 3, 4, 6):
+            base_mse = {1: 0.3634, 2: 0.1175, 3: 0.0345, 4: 0.0095, 6: 0.0007}[expr.bits_per_index]
+            eps = min(1.0, (base_mse ** expr.stages) * scale_mult * _tm(inside_basis, inside_sparse_k))
+            return (0.0, eps, 0.0, 0.0)
         rate = max(0.5, float(expr.bits_per_index * expr.stages) / float(max(1, int(expr.group_dim))))
         q_lvl = max(0.5, 0.5 * ((2.0 ** rate) - 1.0))
-        eps = min(1.0, _tm(inside_basis, inside_sparse_k) / (4.0 * q_lvl * q_lvl))
+        eps = min(1.0, scale_mult * _tm(inside_basis, inside_sparse_k) / (4.0 * q_lvl * q_lvl))
         return (0.0, eps, 0.0, 0.0)
     if isinstance(expr, LogRangeCode):
         if tensor_moments is not None and tensor_moments.is_measured:
@@ -1391,6 +1398,12 @@ def _leaf_moments(expr: CodecExpr, *, tensor_moments: TensorMoments | None = Non
                 return (0.0, mm, 0.0, 0.0)
         block = not expr.carry_free_mma or expr.scale_fmt == ScaleFmt.BLK64_FP32
         radices = expr.effective_radices if not expr.carry_free_mma else (2 * expr.q_w_max + 1,)
+        if not expr.carry_free_mma and inside_basis and (tensor_moments is None or not tensor_moments.is_measured):
+            if expr.scale_fmt == ScaleFmt.NONE:
+                return (0.0, 1.0, 0.0, 0.0)
+            scale_mult = 1.0 if expr.scale_fmt == ScaleFmt.BLK64_FP16 else 1.25
+            lane_mse = sum(min(1.0, 0.1902 if r == 3 else (2.0 / float(max(2, r) ** 2))) for r in radices) / float(len(radices))
+            return (0.0, min(1.0, lane_mse * scale_mult * _tm(inside_basis, inside_sparse_k)), 0.0, 0.0)
         span = 64 if block else k_dim
         eps = digit_mse(radices, span=span or math.inf, block_scaled=block, rotated=inside_basis,
                         moments=tensor_moments, scale_bits=24 if expr.carry_free_mma else 11)
@@ -2900,11 +2913,12 @@ def _enumerate_single_stratum_polycodecs(
     sfmt = ScaleFmt.BLK64_FP16 if is_link else ScaleFmt.PER_ROW_FP32
     lut4_i8, lut2_i8 = StreamLutCode(4, 1, 1, ExecCodomain.I8, True, scale_fmt=sfmt), StreamLutCode(2, 1, 1, ExecCodomain.I8, True, scale_fmt=sfmt)
     lut2_g64 = StreamLutCode(2, 1, 1, ExecCodomain.I8, True, scale_fmt=ScaleFmt.BLK64_FP16)
+    lut3_g64 = StreamLutCode(3, 1, 1, ExecCodomain.I8, True, scale_fmt=ScaleFmt.BLK64_FP16)
     rvq2_4b = StreamLutCode(4, 1, 2, ExecCodomain.I8, True, scale_fmt=ScaleFmt.BLK64_FP16)
     rvq2_2b = StreamLutCode(2, 1, 2, ExecCodomain.I8, True, scale_fmt=ScaleFmt.BLK64_FP16)
     rvq3_2b = StreamLutCode(2, 1, 3, ExecCodomain.I8, True, scale_fmt=ScaleFmt.BLK64_FP16)
 
-    l0_atoms: list[CodecExpr] = [a.with_rounding(rm) if isinstance(a, CodecAtom) else a for a in (ATOM_INT4, ATOM_INT4_ASYM, ATOM_FP4_E2M1, lut4_i8, lut2_i8, ATOM_LUT4_16, rvq2_2b, rvq3_2b, rvq2_4b, ATOM_INT6, ATOM_INT8, ATOM_FP8_E4M3, ATOM_WIRE_BF16)]
+    l0_atoms: list[CodecExpr] = [a.with_rounding(rm) if isinstance(a, CodecAtom) else a for a in (ATOM_INT4, ATOM_INT4_ASYM, ATOM_FP4_E2M1, lut4_i8, lut3_g64, lut2_g64, lut2_i8, ATOM_LUT4_16, rvq2_2b, rvq3_2b, rvq2_4b, ATOM_INT6, ATOM_INT8, ATOM_FP8_E4M3, ATOM_WIRE_BF16)]
     if not is_link and nt >= 256 and kt >= 64:
         l0_atoms.append(StreamLutCode(4, 64, 1, ExecCodomain.I8, False, scale_fmt=ScaleFmt.PER_ROW_FP32))
     if not is_link:
