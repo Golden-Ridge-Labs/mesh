@@ -868,6 +868,49 @@ __device__ __forceinline__ uint32_t sm120_atom_add_acq_rel_gpu_u32(uint32_t* ptr
 #endif
 }
 
+__device__ __forceinline__ void sm120_fwht64_i8_pair_to_i8_blk_no_i2f(
+    int8_t a0, int8_t a1, uint64_t rad_mask, unsigned int lane,
+    int8_t& q0_out, int8_t& q1_out, float& blk_scale_out) {
+    int32_t x0 = static_cast<int32_t>(a0);
+    int32_t x1 = static_cast<int32_t>(a1);
+    if (rad_mask != 0ULL) {
+        if ((rad_mask >> (lane * 2U)) & 1ULL) x0 = -x0;
+        if ((rad_mask >> (lane * 2U + 1U)) & 1ULL) x1 = -x1;
+    }
+    const int32_t s = x0 + x1;
+    const int32_t d = x0 - x1;
+    x0 = s;
+    x1 = d;
+    #pragma unroll
+    for (unsigned int mask = 1U; mask <= 16U; mask <<= 1U) {
+        const int32_t ox0 = __shfl_xor_sync(0xFFFFFFFFU, x0, static_cast<int>(mask));
+        const int32_t ox1 = __shfl_xor_sync(0xFFFFFFFFU, x1, static_cast<int>(mask));
+        const bool hi = (lane & mask) != 0U;
+        x0 = hi ? (ox0 - x0) : (x0 + ox0);
+        x1 = hi ? (ox1 - x1) : (x1 + ox1);
+    }
+    const uint32_t ax0 = static_cast<uint32_t>(x0 < 0 ? -x0 : x0);
+    const uint32_t ax1 = static_cast<uint32_t>(x1 < 0 ? -x1 : x1);
+    uint32_t am = (ax0 > ax1) ? ax0 : ax1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        am = max(am, __shfl_xor_sync(0xFFFFFFFFU, am, off));
+    }
+    const uint32_t sh = (am <= 127U) ? 0U : (25U - static_cast<uint32_t>(__clz(am)));
+    int32_t q0, q1;
+    if (sh == 0U) {
+        q0 = x0;
+        q1 = x1;
+    } else {
+        const int32_t rnd = 1 << (sh - 1U);
+        q0 = (x0 >= 0) ? ((x0 + rnd) >> sh) : -(((-x0) + rnd) >> sh);
+        q1 = (x1 >= 0) ? ((x1 + rnd) >> sh) : -(((-x1) + rnd) >> sh);
+    }
+    q0_out = static_cast<int8_t>(q0 < -127 ? -127 : (q0 > 127 ? 127 : q0));
+    q1_out = static_cast<int8_t>(q1 < -127 ? -127 : (q1 > 127 ? 127 : q1));
+    blk_scale_out = __uint_as_float((124U + sh) << 23U);
+}
+
 // ============================================================================
 // System-Scope Memory Ordering & Virtual-Channel Completion Signaling
 // ============================================================================
