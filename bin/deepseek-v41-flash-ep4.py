@@ -824,13 +824,8 @@ class _Sm120DeviceKernelSuite:
             )
             return comp
 
-        mxfp8_tma_kw: dict[str, Any] = (
-            {"use_tma_ws": bool(use_tma_ws)} if (_TC_MXFP8_HAS_TMA_WS and use_tma_ws is not None) else {}
-        )
+        mxfp8_tma_kw: dict[str, Any] = {}
         sub4_tma_kw: dict[str, Any] = {"use_tma_ws": use_tma_ws} if _TC_SUB4_HAS_TMA_WS else {}
-        fused_w13_tma_kw: dict[str, Any] = (
-            {"use_tma_ws": bool(use_tma_ws)} if (_TC_FUSED_W13_HAS_TMA_WS and use_tma_ws is not None) else {}
-        )
         gw13_blk_kw: dict[str, Any] = {"out_mode": "blk64_i8"} if self.moe_mid_blk64 else {}
         gw2_blk_kw: dict[str, Any] = {"act_mode": "blk64_i8"} if self.moe_mid_blk64 else {}
         mid_tag = "_mblk64" if self.moe_mid_blk64 else ""
@@ -2647,9 +2642,11 @@ class DeepSeekV41FlashEp4Coordinator:
                 dspark_extra_reserve_bytes = 0
                 if self.use_dspark and not self.dspark_ram_offload:
                     if self.dspark_weight_mode == "mxfp4_native":
-                        dspark_extra_reserve_bytes = int(3.0 * (1024 ** 3))
+                        dspark_extra_reserve_bytes = int(4.5 * (1024 ** 3))
                     elif eff_dspark_codec in ("bitplane_ternary_sparse_outlier", "lut2b_sparse_outlier", "lut3b"):
-                        dspark_extra_reserve_bytes = int(1.0 * (1024 ** 3))
+                        dspark_extra_reserve_bytes = int(3.5 * (1024 ** 3))
+                    else:
+                        dspark_extra_reserve_bytes = int(2.5 * (1024 ** 3))
 
                 for rank, dev in ((0, self.dev0), (1, self.dev1)):
                     rank_vram_bytes = (

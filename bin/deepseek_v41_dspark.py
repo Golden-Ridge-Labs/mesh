@@ -1289,13 +1289,8 @@ class DSparkSpeculativeEngine:
         eff_zero_bf16 = bool(zero_bf16_wire and kv_cache_mode == "nvfp4")
         eff_blk64 = bool(use_blk64_wires and eff_zero_bf16 and _TC_MXFP8_HAS_BLK64 and _TC_MOE_HAS_BLK64 and _TC_FUSED_W13_HAS_BLK64)
         wm = "blk64_i8" if eff_blk64 else "i8"
-        mx_tma_kw: dict[str, Any] = (
-            {"use_tma_ws": bool(use_tma_ws)} if (_TC_MXFP8_HAS_TMA_WS and use_tma_ws is not None) else {}
-        )
+        mx_tma_kw: dict[str, Any] = {}
         sub4_tma_kw: dict[str, Any] = {"use_tma_ws": use_tma_ws} if _TC_SUB4_HAS_TMA_WS else {}
-        sh_tma_kw: dict[str, Any] = (
-            {"use_tma_ws": bool(use_tma_ws)} if (_TC_FUSED_W13_HAS_TMA_WS and use_tma_ws is not None) else {}
-        )
 
         fusion_plan: FusionPassResult | None = None
         want_dual = False
@@ -1705,8 +1700,6 @@ class DSparkSpeculativeEngine:
                         }
                         if "bm" in _dual_params:
                             dual_kw["bm"] = 16
-                        if "use_tma_ws" in _dual_params and use_tma_ws is not None:
-                            dual_kw["use_tma_ws"] = bool(use_tma_ws)
                         fused_wq_a_wkv = _get_or_compile(
                             f"dspark_fused_wq_a_wkv_{plan_dual_ep2}",
                             None,

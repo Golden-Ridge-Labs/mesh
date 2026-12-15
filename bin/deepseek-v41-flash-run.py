@@ -1467,13 +1467,8 @@ class DeepSeekV41Flash1214Runner:
         # Emit architecture-independent SM 120 CUDA sources once (all zero-I2F, zero-F2I, zero-BF16-out!).
         wm = self.wire_mode
         blk_tag = "_blk64" if self.use_blk64_wires else ""
-        mxfp8_tma_kw: dict[str, Any] = (
-            {"use_tma_ws": bool(self.use_tma_ws)} if (_TC_MXFP8_HAS_TMA_WS and self.use_tma_ws is not None) else {}
-        )
+        mxfp8_tma_kw: dict[str, Any] = {}
         sub4_tma_kw: dict[str, Any] = {"use_tma_ws": self.use_tma_ws} if _TC_SUB4_HAS_TMA_WS else {}
-        fused_w13_tma_kw: dict[str, Any] = (
-            {"use_tma_ws": bool(self.use_tma_ws)} if (_TC_FUSED_W13_HAS_TMA_WS and self.use_tma_ws is not None) else {}
-        )
         sh_w13_blk_kw: dict[str, Any] = (
             {"act_mode": "blk64_i8", "out_mode": "blk64_i8"} if self.use_blk64_wires else {}
         )
