@@ -2771,7 +2771,7 @@ class DeepSeekV41FlashEp4Coordinator:
 
         ws1_stats = self.ep_transport.query_worker_stats()
         engram_st = self.engram_prefetcher.stats(sync_h2d=True) if self.engram_prefetcher is not None else None
-        dspark_st = self.dspark_engine.stats().to_dict() if self.dspark_engine is not None else None
+        dspark_st = self.dspark_engine.stats.to_dict() if self.dspark_engine is not None else None
         dspark_audit = self.dspark_engine.ptx_audit_report() if self.dspark_engine is not None else {}
 
         ws2_audit_all: dict[str, dict[str, int]] = {}
