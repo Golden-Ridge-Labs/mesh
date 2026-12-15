@@ -998,3 +998,219 @@ __device__ __forceinline__ void signal_vc_last_cta(
         st_release_sys_u32(&peer_flag[vc_id], target);
     }
 }
+
+// ============================================================================
+// SM 120 Zero-I2F Sub-4 Register-Direct Decode & DP4A Primitives
+// ============================================================================
+
+__device__ __forceinline__ int32_t sm120_dp4a_s32(uint32_t a, uint32_t b, int32_t c) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+    int32_t d;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+#else
+    int32_t d = c;
+    d += static_cast<int32_t>(static_cast<int8_t>(a & 0xFFU)) * static_cast<int32_t>(static_cast<int8_t>(b & 0xFFU));
+    d += static_cast<int32_t>(static_cast<int8_t>((a >> 8U) & 0xFFU)) * static_cast<int32_t>(static_cast<int8_t>((b >> 8U) & 0xFFU));
+    d += static_cast<int32_t>(static_cast<int8_t>((a >> 16U) & 0xFFU)) * static_cast<int32_t>(static_cast<int8_t>((b >> 16U) & 0xFFU));
+    d += static_cast<int32_t>(static_cast<int8_t>((a >> 24U) & 0xFFU)) * static_cast<int32_t>(static_cast<int8_t>((b >> 24U) & 0xFFU));
+    return d;
+#endif
+}
+
+__device__ __forceinline__ void sm120_preload_trit5_lut_mul16_smem(
+    uint32_t* s_t5lut, int32_t tid, int32_t threads) {
+    for (int32_t b = tid; b < 243; b += threads) {
+        const uint32_t v = static_cast<uint32_t>(b);
+        const uint32_t q1 = (v * 171U) >> 9U;
+        const uint32_t t0 = v - q1 * 3U;
+        const uint32_t q2 = (q1 * 171U) >> 9U;
+        const uint32_t t1 = q1 - q2 * 3U;
+        const uint32_t q3 = (q2 * 171U) >> 9U;
+        const uint32_t t2 = q2 - q3 * 3U;
+        const uint32_t t4 = (q3 * 171U) >> 9U;
+        const uint32_t t3 = q3 - t4 * 3U;
+        const uint32_t w0 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>((static_cast<int32_t>(t0) - 1) * 16)));
+        const uint32_t w1 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>((static_cast<int32_t>(t1) - 1) * 16)));
+        const uint32_t w2 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>((static_cast<int32_t>(t2) - 1) * 16)));
+        const uint32_t w3 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>((static_cast<int32_t>(t3) - 1) * 16)));
+        const uint32_t w4 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>((static_cast<int32_t>(t4) - 1) * 16)));
+        s_t5lut[b] = w0 | (w1 << 8U) | (w2 << 16U) | (w3 << 24U) | ((w4 >> 4U) & 0x0FU);
+    }
+}
+
+__device__ __forceinline__ void sm120_trit5_decode_half0_mul16(
+    const uint8_t* row13, const uint32_t* s_t5lut, uint32_t w[8]) {
+    const uint32_t e0 = s_t5lut[min(242U, static_cast<uint32_t>(row13[0]))];
+    const uint32_t e1 = s_t5lut[min(242U, static_cast<uint32_t>(row13[1]))];
+    const uint32_t e2 = s_t5lut[min(242U, static_cast<uint32_t>(row13[2]))];
+    const uint32_t e3 = s_t5lut[min(242U, static_cast<uint32_t>(row13[3]))];
+    const uint32_t e4 = s_t5lut[min(242U, static_cast<uint32_t>(row13[4]))];
+    const uint32_t e5 = s_t5lut[min(242U, static_cast<uint32_t>(row13[5]))];
+    const uint32_t e6 = s_t5lut[min(242U, static_cast<uint32_t>(row13[6]))];
+    const uint32_t l0 = e0 & 0xFFFFFFF0U, h0 = (e0 << 4U) & 0xF0U;
+    const uint32_t l1 = e1 & 0xFFFFFFF0U, h1 = (e1 << 4U) & 0xF0U;
+    const uint32_t l2 = e2 & 0xFFFFFFF0U, h2 = (e2 << 4U) & 0xF0U;
+    const uint32_t l3 = e3 & 0xFFFFFFF0U, h3 = (e3 << 4U) & 0xF0U;
+    const uint32_t l4 = e4 & 0xFFFFFFF0U, h4 = (e4 << 4U) & 0xF0U;
+    const uint32_t l5 = e5 & 0xFFFFFFF0U, h5 = (e5 << 4U) & 0xF0U;
+    const uint32_t l6 = e6 & 0xFFFFFFF0U;
+    w[0] = l0;
+    w[1] = __byte_perm(h0, l1, 0x6540U);
+    w[2] = __byte_perm(__byte_perm(l1, h1, 0x0043U), l2, 0x5410U);
+    w[3] = __byte_perm(__byte_perm(l2, h2, 0x0432U), l3, 0x4210U);
+    w[4] = __byte_perm(l3, h3, 0x4321U);
+    w[5] = l4;
+    w[6] = __byte_perm(h4, l5, 0x6540U);
+    w[7] = __byte_perm(__byte_perm(l5, h5, 0x0043U), l6, 0x5410U);
+}
+
+__device__ __forceinline__ void sm120_trit5_decode_half1_mul16(
+    const uint8_t* row13, const uint32_t* s_t5lut, uint32_t w[8]) {
+    const uint32_t e6  = s_t5lut[min(242U, static_cast<uint32_t>(row13[6]))];
+    const uint32_t e7  = s_t5lut[min(242U, static_cast<uint32_t>(row13[7]))];
+    const uint32_t e8  = s_t5lut[min(242U, static_cast<uint32_t>(row13[8]))];
+    const uint32_t e9  = s_t5lut[min(242U, static_cast<uint32_t>(row13[9]))];
+    const uint32_t e10 = s_t5lut[min(242U, static_cast<uint32_t>(row13[10]))];
+    const uint32_t e11 = s_t5lut[min(242U, static_cast<uint32_t>(row13[11]))];
+    const uint32_t e12 = s_t5lut[min(242U, static_cast<uint32_t>(row13[12]))];
+    const uint32_t l6  = e6  & 0xFFFFFFF0U, h6  = (e6  << 4U) & 0xF0U;
+    const uint32_t l7  = e7  & 0xFFFFFFF0U, h7  = (e7  << 4U) & 0xF0U;
+    const uint32_t l8  = e8  & 0xFFFFFFF0U, h8  = (e8  << 4U) & 0xF0U;
+    const uint32_t l9  = e9  & 0xFFFFFFF0U, h9  = (e9  << 4U) & 0xF0U;
+    const uint32_t l10 = e10 & 0xFFFFFFF0U, h10 = (e10 << 4U) & 0xF0U;
+    const uint32_t l11 = e11 & 0xFFFFFFF0U, h11 = (e11 << 4U) & 0xF0U;
+    const uint32_t l12 = e12 & 0xFFFFFFF0U;
+    w[0] = __byte_perm(__byte_perm(l6, h6, 0x0432U), l7, 0x4210U);
+    w[1] = __byte_perm(l7, h7, 0x4321U);
+    w[2] = l8;
+    w[3] = __byte_perm(h8, l9, 0x6540U);
+    w[4] = __byte_perm(__byte_perm(l9, h9, 0x0043U), l10, 0x5410U);
+    w[5] = __byte_perm(__byte_perm(l10, h10, 0x0432U), l11, 0x4210U);
+    w[6] = __byte_perm(l11, h11, 0x4321U);
+    w[7] = l12;
+}
+
+__device__ __forceinline__ uint32_t sm120_trit5_decode_k4_mul16(
+    const uint8_t* row13, const uint32_t* s_t5lut, uint32_t k0) {
+    const uint32_t g = (k0 * 205U) >> 10U;
+    const uint32_t rem = k0 - g * 5U;
+    const uint32_t ea = s_t5lut[min(242U, static_cast<uint32_t>(row13[g]))];
+    const uint32_t eb = (rem >= 2U) ? s_t5lut[min(242U, static_cast<uint32_t>(row13[g + 1U]))] : 0U;
+    const uint32_t lo_a = ea & 0xFFFFFFF0U;
+    const uint32_t hi_a = ((ea << 4U) & 0xF0U) | ((eb & 0xFFFFFFF0U) << 8U);
+    return (rem == 4U) ? hi_a : __funnelshift_r(lo_a, hi_a, rem << 3U);
+}
+
+__device__ __forceinline__ int8_t sm120_trit5_elem_mul16(
+    const uint8_t* row13, const uint32_t* s_t5lut, uint32_t k) {
+    const uint32_t g = (k * 205U) >> 10U;
+    const uint32_t p = k - g * 5U;
+    const uint32_t e = s_t5lut[min(242U, static_cast<uint32_t>(row13[g]))];
+    if (p == 4U) return static_cast<int8_t>((e << 4U) & 0xF0U);
+    return static_cast<int8_t>((e >> (p << 3U)) & 0xF0U);
+}
+
+__device__ __forceinline__ uint32_t sm120_lut2b_byte_to_i8x4(uint32_t b, uint32_t lut4_u32) {
+    const uint32_t sel = (b & 3U) | (((b >> 2U) & 3U) << 4U) | (((b >> 4U) & 3U) << 8U) | (((b >> 6U) & 3U) << 12U);
+    return __byte_perm(lut4_u32, 0U, sel);
+}
+
+__device__ __forceinline__ void sm120_lut2b_decode_half(
+    const uint8_t* row16, uint32_t lut4_u32, int half, uint32_t w[8]) {
+    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(row16) + (half << 1);
+    const uint32_t u0 = p32[0], u1 = p32[1];
+    w[0] = sm120_lut2b_byte_to_i8x4(u0 & 0xFFU, lut4_u32);
+    w[1] = sm120_lut2b_byte_to_i8x4((u0 >> 8U) & 0xFFU, lut4_u32);
+    w[2] = sm120_lut2b_byte_to_i8x4((u0 >> 16U) & 0xFFU, lut4_u32);
+    w[3] = sm120_lut2b_byte_to_i8x4((u0 >> 24U) & 0xFFU, lut4_u32);
+    w[4] = sm120_lut2b_byte_to_i8x4(u1 & 0xFFU, lut4_u32);
+    w[5] = sm120_lut2b_byte_to_i8x4((u1 >> 8U) & 0xFFU, lut4_u32);
+    w[6] = sm120_lut2b_byte_to_i8x4((u1 >> 16U) & 0xFFU, lut4_u32);
+    w[7] = sm120_lut2b_byte_to_i8x4((u1 >> 24U) & 0xFFU, lut4_u32);
+}
+
+__device__ __forceinline__ uint32_t sm120_lut2b_decode_k4(
+    const uint8_t* row16, uint32_t lut4_u32, uint32_t k0) {
+    return sm120_lut2b_byte_to_i8x4(static_cast<uint32_t>(row16[k0 >> 2U]), lut4_u32);
+}
+
+__device__ __forceinline__ int8_t sm120_lut2b_elem(
+    const uint8_t* row16, uint32_t lut4_u32, uint32_t k) {
+    const uint32_t idx = (static_cast<uint32_t>(row16[k >> 2U]) >> ((k & 3U) << 1U)) & 3U;
+    return static_cast<int8_t>((lut4_u32 >> (idx << 3U)) & 0xFFU);
+}
+
+__device__ __forceinline__ uint32_t sm120_lut3b_12b_to_i8x4(
+    uint32_t w12, uint32_t lut8_lo, uint32_t lut8_hi) {
+    const uint32_t sel = (w12 & 7U) | (((w12 >> 3U) & 7U) << 4U) | (((w12 >> 6U) & 7U) << 8U) | (((w12 >> 9U) & 7U) << 12U);
+    return __byte_perm(lut8_lo, lut8_hi, sel);
+}
+
+__device__ __forceinline__ void sm120_lut3b_decode_half(
+    const uint8_t* row24, uint32_t lut8_lo, uint32_t lut8_hi, int half, uint32_t w[8]) {
+    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(row24) + (half ? 3 : 0);
+    const uint32_t u0 = p32[0], u1 = p32[1], u2 = p32[2];
+    w[0] = sm120_lut3b_12b_to_i8x4(u0 & 0xFFFU, lut8_lo, lut8_hi);
+    w[1] = sm120_lut3b_12b_to_i8x4((u0 >> 12U) & 0xFFFU, lut8_lo, lut8_hi);
+    w[2] = sm120_lut3b_12b_to_i8x4((u0 >> 24U) | ((u1 & 0x0FU) << 8U), lut8_lo, lut8_hi);
+    w[3] = sm120_lut3b_12b_to_i8x4((u1 >> 4U) & 0xFFFU, lut8_lo, lut8_hi);
+    w[4] = sm120_lut3b_12b_to_i8x4((u1 >> 16U) & 0xFFFU, lut8_lo, lut8_hi);
+    w[5] = sm120_lut3b_12b_to_i8x4((u1 >> 28U) | ((u2 & 0xFFU) << 4U), lut8_lo, lut8_hi);
+    w[6] = sm120_lut3b_12b_to_i8x4((u2 >> 8U) & 0xFFFU, lut8_lo, lut8_hi);
+    w[7] = sm120_lut3b_12b_to_i8x4((u2 >> 20U) & 0xFFFU, lut8_lo, lut8_hi);
+}
+
+__device__ __forceinline__ uint32_t sm120_lut3b_decode_k4(
+    const uint8_t* row24, uint32_t lut8_lo, uint32_t lut8_hi, uint32_t k0) {
+    const uint32_t g8 = k0 >> 3U;
+    const uint8_t* p = row24 + g8 * 3U;
+    const uint32_t b0 = static_cast<uint32_t>(p[0]);
+    const uint32_t b1 = static_cast<uint32_t>(p[1]);
+    const uint32_t b2 = static_cast<uint32_t>(p[2]);
+    const uint32_t w12 = ((k0 & 4U) == 0U) ? (b0 | ((b1 & 0x0FU) << 8U)) : ((b1 >> 4U) | (b2 << 4U));
+    return sm120_lut3b_12b_to_i8x4(w12, lut8_lo, lut8_hi);
+}
+
+__device__ __forceinline__ int8_t sm120_lut3b_elem(
+    const uint8_t* row24, uint32_t lut8_lo, uint32_t lut8_hi, uint32_t k) {
+    const uint32_t g8 = k >> 3U;
+    const uint32_t p = k & 7U;
+    const uint8_t* ptr = row24 + g8 * 3U;
+    const uint32_t w24 = static_cast<uint32_t>(ptr[0]) | (static_cast<uint32_t>(ptr[1]) << 8U) | (static_cast<uint32_t>(ptr[2]) << 16U);
+    const uint32_t idx = (w24 >> (p * 3U)) & 7U;
+    return static_cast<int8_t>(__byte_perm(lut8_lo, lut8_hi, idx) & 0xFFU);
+}
+
+__device__ __forceinline__ uint32_t sm120_sparse_override_k4(
+    uint32_t w4, uint32_t k0, uint32_t j_s, int8_t v_s) {
+    const uint32_t d = j_s - k0;
+    const uint32_t sh = (d & 3U) << 3U;
+    const uint32_t mask = (d < 4U) ? (0xFFU << sh) : 0U;
+    const uint32_t val = static_cast<uint32_t>(static_cast<uint8_t>(v_s)) << sh;
+    return (w4 & ~mask) | (val & mask);
+}
+
+__device__ __forceinline__ void sm120_swar_tans_decode_row64_mul(
+    const uint32_t* words4, uint32_t state4, const uint32_t* s_tans_lut, int32_t w_mul, uint32_t w[16]) {
+    uint32_t st0 = state4 & 0xFFU, st1 = (state4 >> 8U) & 0xFFU, st2 = (state4 >> 16U) & 0xFFU, st3 = (state4 >> 24U) & 0xFFU;
+    uint32_t bp0 = 0U, bp1 = 0U, bp2 = 0U, bp3 = 0U;
+    const uint32_t b0 = words4[0], b1 = words4[1], b2 = words4[2], b3 = words4[3];
+    #pragma unroll
+    for (int step = 0; step < 16; ++step) {
+        const uint32_t e0 = s_tans_lut[st0 & 31U];
+        const uint32_t e1 = s_tans_lut[st1 & 31U];
+        const uint32_t e2 = s_tans_lut[st2 & 31U];
+        const uint32_t e3 = s_tans_lut[st3 & 31U];
+        const uint32_t nb0 = (e0 >> 8U) & 0xFFU, nb1 = (e1 >> 8U) & 0xFFU, nb2 = (e2 >> 8U) & 0xFFU, nb3 = (e3 >> 8U) & 0xFFU;
+        st0 = ((e0 >> 16U) & 0xFFU) + (__funnelshift_r(b0, 0U, bp0 & 31U) & ((1U << nb0) - 1U)); bp0 += nb0;
+        st1 = ((e1 >> 16U) & 0xFFU) + (__funnelshift_r(b1, 0U, bp1 & 31U) & ((1U << nb1) - 1U)); bp1 += nb1;
+        st2 = ((e2 >> 16U) & 0xFFU) + (__funnelshift_r(b2, 0U, bp2 & 31U) & ((1U << nb2) - 1U)); bp2 += nb2;
+        st3 = ((e3 >> 16U) & 0xFFU) + (__funnelshift_r(b3, 0U, bp3 & 31U) & ((1U << nb3) - 1U)); bp3 += nb3;
+        const uint32_t q0 = static_cast<uint8_t>(static_cast<int8_t>((static_cast<int32_t>(e0 & 0xFFU) - 1) * w_mul));
+        const uint32_t q1 = static_cast<uint8_t>(static_cast<int8_t>((static_cast<int32_t>(e1 & 0xFFU) - 1) * w_mul));
+        const uint32_t q2 = static_cast<uint8_t>(static_cast<int8_t>((static_cast<int32_t>(e2 & 0xFFU) - 1) * w_mul));
+        const uint32_t q3 = static_cast<uint8_t>(static_cast<int8_t>((static_cast<int32_t>(e3 & 0xFFU) - 1) * w_mul));
+        w[step] = q0 | (q1 << 8U) | (q2 << 16U) | (q3 << 24U);
+    }
+}
