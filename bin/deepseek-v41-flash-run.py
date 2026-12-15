@@ -14,17 +14,24 @@ compiled zero-float-dequant SM 120 stack:
     Blackwell MXFP8 TC GEMM (``act_mode="mxfp8_raw"``)
   - Low-rank YaRN RoPE attention: ``4x_i8`` SWAR ``RMSNorm`` (``attn_norm``, ``q_norm``),
     native SM 120 MXFP8 TC GEMMs (``wq_a``, ``wq_b``, ``wkv``, ``indexer.wq_b``, grouped
-    ``groups=8`` ``wo_a``, ``wo_b``), native SM 120 CUDA ``sparse_attn`` with ``attn_sink``
-    (all 64 heads in one launch)
+    ``groups=8`` ``wo_a``, ``wo_b``), packed ``NVFP4`` KV cache (``emit_sm120_kv_quant_nvfp4_cuda``)
+    + ``emit_sm120_nvfp4_sparse_attn_cuda(..., out_mode="i8")`` (``Q5.2 -> FP8 E5M2`` SWAR Softmax
+    + fused inverse RoPE) feeding grouped ``wo_a(act_mode="i8", out_mode="i8")`` directly with
+    zero BF16 bounce (plus ``--kv-cache-mode bf16`` option via ``emit_sm120_sparse_attn_cuda``)
   - All-40-layer MoE (384 routed experts + 1 shared expert, ``sqrtsoftplus`` gate,
     ``route_scale=1.5``, ``swiglu_limit=10.0``) executing end-to-end on ``INT8`` wires +
     Tier-2 ``4x_i8`` SWAR ``RMSNorm`` / ``SwiGLU`` / ``weighted_sum_k``, backed by 3-tier
     VRAM -> Pinned DDR5 -> SSD ``Safetensors1214MoECache``.
-- Two explicit SM 120 weight execution modes (both zero-``I2F``/``F2I``):
+- Explicit SM 120 weight execution modes (all zero-``I2F``/``F2I``):
   - ``--weight-mode mxfp4_native``: native SM 120 Blackwell MXFP4 TC GEMM (``act=i8 -> out=i8``)
     for routed experts + native MXFP8 TC GEMM for dense/attn/shared.
-  - ``--weight-mode sm120_sub4``: SM 120 zero-``I2F``/``F2I`` ``StreamLutCode`` (2-bit or 3-bit,
-    ``BLK64_FP16``) ``mma_s8_m16n8k32`` TC GEMM (``act=i8 -> out=i8``).
+  - ``--weight-mode sm120_sub4``: Phase-3 SM 120 zero-``I2F``/``F2I`` sub-4-bit codecs
+    (``lut3b``, ``lut2b``, ``trit5_mr2x2``, ``swar_tans_mr2x2``, ``trit5_sparse_outlier``,
+    ``lut2b_sparse_outlier``) with optional fused in-register ``FWHT64`` (``--fwht64``) and
+    Layer-0 sensitivity floor (``--layer0-mode {mxfp4_native,lut3b,same}``).
+- Optional lossless ``--dspark`` speculative draft/verify decoding (``mtp.0..2``,
+  ``dspark_block_size=5``, ``dspark_target_layer_ids=[37, 38, 39]``) with exact KV,
+  Compressor, Indexer, and Engram rollback on rejected draft tokens.
 - Built-in startup PTX audit verifying 0 ``cvt.rn.f32.s/u``, 0 float-to-int ``cvt``, and 0
   ``cvt.rn.bf16.f32`` on all ``INT8``-wire Tier-1/Tier-2 kernels.
 
@@ -45,10 +52,13 @@ import sys
 import time
 from typing import Any, Iterator, Literal, Sequence
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
+_BIN_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _BIN_DIR.parent
 _COMPILER_DIR = _REPO_ROOT / "compiler"
 if str(_COMPILER_DIR) not in sys.path:
     sys.path.insert(0, str(_COMPILER_DIR))
+if str(_BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(_BIN_DIR))
 
 import torch
 import torch.nn.functional as F
@@ -68,6 +78,8 @@ from mesh_compiler.sm120_jit_codegen import (
     Sm120CompiledKernel,
     Sm120JitKernelSource,
     emit_sm120_hc_sinkhorn_cuda,
+    emit_sm120_kv_quant_nvfp4_cuda,
+    emit_sm120_nvfp4_sparse_attn_cuda,
     emit_sm120_sparse_attn_cuda,
     emit_sm120_swar_i8_gumbel_max_wire_cuda,
     emit_sm120_swar_i8_residual_add_wire_cuda,
@@ -96,8 +108,31 @@ from mesh_compiler.sm120_tc_jit import (
 
 WeightMode = Literal["mxfp4_native", "sm120_sub4"]
 MoEIoBackend = Literal["io_uring", "pread"]
+KvCacheMode = Literal["nvfp4", "bf16"]
+Sub4CodecName = Literal[
+    "lut3b",
+    "lut2b",
+    "trit5_mr2x2",
+    "swar_tans_mr2x2",
+    "trit5_sparse_outlier",
+    "lut2b_sparse_outlier",
+]
+Layer0Mode = Literal["mxfp4_native", "lut3b", "same"]
+
+_PHASE3_ROTATED_CODECS: frozenset[str] = frozenset(
+    {"trit5_mr2x2", "swar_tans_mr2x2", "trit5_sparse_outlier", "lut2b_sparse_outlier"}
+)
+_ALL_SUB4_CODECS: tuple[str, ...] = (
+    "lut3b",
+    "lut2b",
+    "trit5_mr2x2",
+    "swar_tans_mr2x2",
+    "trit5_sparse_outlier",
+    "lut2b_sparse_outlier",
+)
 
 FP8_BLOCK_SIZE = 32
+NVFP4_SCALE_BLOCK = 16
 HEAD_LOGITS_VOCAB_CHUNK = 16384
 DEFAULT_GUMBEL_WINDOW = 16.0
 
@@ -165,6 +200,8 @@ class DeepSeekV41Flash1214Config:
     engram_head_dim: int
     engram_pad_id: int
     engram_compressed_vocab_size: int
+    dspark_target_layer_ids: tuple[int, ...]
+    dspark_block_size: int
     bos_token_id: int
     eos_token_id: int
     pad_token_id: int
@@ -177,6 +214,7 @@ class DeepSeekV41Flash1214Config:
         raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         tc = raw["text_config"] if "text_config" in raw else raw
         rope_scaling = tc.get("rope_scaling") or {}
+        dspark_layers = tuple(int(v) for v in tc.get("dspark_target_layer_ids", (37, 38, 39)))
         return cls(
             vocab_size=int(tc["vocab_size"]),
             dim=int(tc["hidden_size"]),
@@ -223,6 +261,8 @@ class DeepSeekV41Flash1214Config:
             engram_head_dim=int(tc["engram_head_dim"]),
             engram_pad_id=int(tc["engram_pad_token_id"]),
             engram_compressed_vocab_size=int(tc["engram_compressed_vocab_size"]),
+            dspark_target_layer_ids=dspark_layers,
+            dspark_block_size=int(tc.get("dspark_block_size", 5)),
             bos_token_id=int(raw.get("bos_token_id", 0)),
             eos_token_id=int(raw.get("eos_token_id", 1)),
             pad_token_id=int(raw.get("pad_token_id", 2)),
@@ -284,14 +324,12 @@ def _get_window_topk_idxs(
     start_pos: int,
     device: torch.device,
 ) -> torch.Tensor:
-    """Exact sliding-window KV ring indices matching ``inference/model.py``."""
+    """Exact sliding-window KV indices for prefill, 1-token decode, and multi-token verify."""
     if start_pos == 0:
         end = torch.arange(seqlen, device=device).unsqueeze(1)
         idxs = (end - window_size + 1).clamp(0) + torch.arange(min(seqlen, window_size), device=device)
         idxs = torch.where(idxs > end, -1, idxs)
-    else:
-        if seqlen != 1:
-            raise ValueError(f"Incremental decode expects seqlen=1 when start_pos={start_pos} > 0, got seqlen={seqlen}")
+    elif seqlen == 1:
         oldest = start_pos % window_size + 1
         idxs = torch.cat(
             [
@@ -300,6 +338,14 @@ def _get_window_topk_idxs(
             ]
         )
         idxs = torch.where(idxs > start_pos, -1, idxs).unsqueeze(0)
+    else:
+        # Multi-token incremental verify: window_kv is chronological [prev_base (base_len), new_kv (seqlen)].
+        base_len = min(start_pos, window_size)
+        total_len = base_len + seqlen
+        width = min(total_len, window_size)
+        end = base_len + torch.arange(seqlen, device=device).unsqueeze(1)
+        idxs = (end - window_size + 1).clamp(0) + torch.arange(width, device=device)
+        idxs = torch.where(idxs > end, -1, idxs)
     return idxs.int().unsqueeze(0).expand(bsz, -1, -1).contiguous()
 
 
@@ -443,20 +489,105 @@ def _audit_compiled_ptx(
     }
 
 
+class _Nvfp4AttnWorkspace:
+    """Self-resetting per-device scratchpad for ``emit_sm120_nvfp4_sparse_attn_cuda(out_mode='i8')``."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self._max_rows: int = 0
+        self._row_width: int = 0
+        self.tmp_f32: torch.Tensor | None = None
+        self.tmp_amax_u32: torch.Tensor | None = None
+        self.tmp_done: torch.Tensor | None = None
+
+    def ensure(self, rows: int, row_width: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if (
+            self.tmp_f32 is None
+            or self.tmp_amax_u32 is None
+            or self.tmp_done is None
+            or rows > self._max_rows
+            or row_width > self._row_width
+        ):
+            self._max_rows = max(rows, self._max_rows, 16)
+            self._row_width = max(row_width, self._row_width)
+            with torch.cuda.device(self.device):
+                self.tmp_f32 = torch.empty((self._max_rows, self._row_width), dtype=torch.float32, device=self.device)
+                self.tmp_amax_u32 = torch.zeros((self._max_rows,), dtype=torch.int32, device=self.device)
+                self.tmp_done = torch.zeros((self._max_rows,), dtype=torch.int32, device=self.device)
+        return self.tmp_f32, self.tmp_amax_u32, self.tmp_done
+
+
+@dataclass
+class _Nvfp4KvCache:
+    """Packed NVFP4 KV cache (``E2M1x2`` + ``UE4M3``/16 + per-row ``gscale``)."""
+
+    fp4: torch.Tensor  # [B, L, D // 2] uint8
+    sf: torch.Tensor  # [B, L, D // 16] uint8
+    gscale: torch.Tensor  # [B, L] float32
+
+    @property
+    def device(self) -> torch.device:
+        return self.fp4.device
+
+    @property
+    def seq_len(self) -> int:
+        return int(self.fp4.size(1))
+
+    def zero_(self) -> None:
+        self.fp4.zero_()
+        self.sf.zero_()
+        self.gscale.zero_()
+
+    def slice_batch_len(self, bsz: int, length: int) -> _Nvfp4KvCache:
+        return _Nvfp4KvCache(
+            fp4=self.fp4[:bsz, :length],
+            sf=self.sf[:bsz, :length],
+            gscale=self.gscale[:bsz, :length],
+        )
+
+    def to_device(self, dev: torch.device) -> _Nvfp4KvCache:
+        if self.device == dev:
+            return self
+        return _Nvfp4KvCache(
+            fp4=self.fp4.to(device=dev, non_blocking=True),
+            sf=self.sf.to(device=dev, non_blocking=True),
+            gscale=self.gscale.to(device=dev, non_blocking=True),
+        )
+
+    @staticmethod
+    def cat_seq(parts: Sequence[_Nvfp4KvCache]) -> _Nvfp4KvCache:
+        return _Nvfp4KvCache(
+            fp4=torch.cat([p.fp4 for p in parts], dim=1).contiguous(),
+            sf=torch.cat([p.sf for p in parts], dim=1).contiguous(),
+            gscale=torch.cat([p.gscale for p in parts], dim=1).contiguous(),
+        )
+
+
+@dataclass
+class _SpecVerifySnapshot:
+    """Exact pre-verify snapshot of ring-buffer slots & compressor states for O(1) rollback."""
+
+    window_slots: dict[int, tuple[list[int], Any]]  # layer_id -> (slot_idxs, saved_bf16_or_nvfp4_tuple)
+    compressor_states: dict[int, list[tuple[torch.Tensor, torch.Tensor]]]  # layer_id -> per-step (kv, score)
+
+
 @dataclass
 class _DeviceKernelSuite:
-    """All compiled SM 120 zero-float-dequant kernels and workspace for one RTX 5090 device."""
+    """All compiled SM 120 zero-float-dequant kernels and workspaces for one RTX 5090 device."""
 
     device: torch.device
     workspace: Sm120WireGemmWorkspace
+    attn_workspace: _Nvfp4AttnWorkspace
     # Tier-1 MXFP8 TC GEMM kernels
     mxfp8_i8_to_i8: Sm120CompiledKernel
     mxfp8_i8_to_bf16: Sm120CompiledKernel
     mxfp8_raw_to_bf16: Sm120CompiledKernel
-    mxfp8_wo_a_bf16_to_i8: Sm120CompiledKernel
-    # Tier-1 MoE routed expert TC GEMM kernel (either MXFP4 or sub-4-bit)
+    mxfp8_wo_a_i8_to_i8: Sm120CompiledKernel | None
+    mxfp8_wo_a_bf16_to_i8: Sm120CompiledKernel | None
+    # Tier-1 MoE routed expert TC GEMM kernels (MXFP4, bulk sub4, optional protected-layer sub4)
     mxfp4_i8_to_i8: Sm120CompiledKernel | None
     sub4_i8_to_i8: Sm120CompiledKernel | None
+    sub4_protected_i8_to_i8: Sm120CompiledKernel | None
     # Tier-2 4x_i8 SWAR wire kernels
     swar_rmsnorm_bf16_dim: Sm120CompiledKernel
     swar_rmsnorm_i8_q: Sm120CompiledKernel
@@ -464,14 +595,17 @@ class _DeviceKernelSuite:
     swar_residual_add: Sm120CompiledKernel
     swar_weighted_sum_k_bf16: Sm120CompiledKernel
     swar_gumbel_max: Sm120CompiledKernel
-    # Native SM 120 sensitivity-floor kernels (zero external kernel framework)
+    # KV quantization & sparse attention kernels (NVFP4 or BF16 mode)
+    kv_quant_nvfp4: Sm120CompiledKernel | None
+    nvfp4_sparse_attn_i8: Sm120CompiledKernel | None
+    sparse_attn_bf16: Sm120CompiledKernel | None
+    # Native SM 120 mHC Sinkhorn
     hc_sinkhorn: Sm120CompiledKernel
-    sparse_attn: Sm120CompiledKernel
 
 
 @dataclass
 class _SharedAttentionState:
-    compress_kv: torch.Tensor | None = None
+    compress_kv: torch.Tensor | _Nvfp4KvCache | None = None
     index_k: torch.Tensor | None = None
     topk_idxs: torch.Tensor | None = None
     candidates: torch.Tensor | None = None
@@ -576,9 +710,9 @@ class _LayerWeightsAndCache:
     engram: _EngramLayerWeights | None
     compressor: _CompressorState | None
     indexer: _IndexerState | None
-    # KV caches
-    window_kv_cache: torch.Tensor  # [B, window_size, 512] bf16
-    compress_kv_cache: torch.Tensor | None  # [B, max_seq_len // ratio, 512] bf16
+    # KV caches (NVFP4 packed or BF16)
+    window_kv_cache: torch.Tensor | _Nvfp4KvCache
+    compress_kv_cache: torch.Tensor | _Nvfp4KvCache | None
     freqs_cis: torch.Tensor  # [max_seq_len, 32] complex64
 
     def reset_cache(self) -> None:
@@ -661,6 +795,14 @@ class DeepSeekV41Flash1214Runner:
         devices: Sequence[int | str | torch.device] = (0, 1),
         weight_mode: WeightMode = "mxfp4_native",
         sub4_bits: int = 2,
+        sub4_codec: Sub4CodecName | None = None,
+        use_fwht64: bool | None = None,
+        layer0_mode: Layer0Mode = "mxfp4_native",
+        sub4_sparse_k: int = 2,
+        kv_cache_mode: KvCacheMode = "nvfp4",
+        use_dspark: bool = False,
+        dspark_confidence_threshold: float | None = None,
+        dspark_ram_offload: bool = False,
         vram_expert_gb: float = 18.0,
         ram_expert_gb: float = 16.0,
         engram_io_backend: EngramIoBackendKind = "io_uring",
@@ -676,6 +818,12 @@ class DeepSeekV41Flash1214Runner:
             raise ValueError(f"Unsupported weight_mode={weight_mode!r}; expected 'mxfp4_native' or 'sm120_sub4'")
         if sub4_bits not in (2, 3):
             raise ValueError(f"Unsupported sub4_bits={sub4_bits}; expected 2 or 3")
+        if sub4_codec is not None and sub4_codec not in _ALL_SUB4_CODECS:
+            raise ValueError(f"Unsupported sub4_codec={sub4_codec!r}; expected one of {_ALL_SUB4_CODECS}")
+        if layer0_mode not in ("mxfp4_native", "lut3b", "same"):
+            raise ValueError(f"Unsupported layer0_mode={layer0_mode!r}; expected 'mxfp4_native', 'lut3b', or 'same'")
+        if kv_cache_mode not in ("nvfp4", "bf16"):
+            raise ValueError(f"Unsupported kv_cache_mode={kv_cache_mode!r}; expected 'nvfp4' or 'bf16'")
         if engram_io_backend not in ("io_uring", "pread", "mmap"):
             raise ValueError(f"Unsupported engram_io_backend={engram_io_backend!r}")
         if moe_io_backend not in ("io_uring", "pread"):
@@ -696,11 +844,34 @@ class DeepSeekV41Flash1214Runner:
         self.cfg = DeepSeekV41Flash1214Config.from_checkpoint(self.checkpoint_dir)
         self.weight_mode: WeightMode = weight_mode
         self.sub4_bits = int(sub4_bits)
+        self.resolved_sub4_codec: Sub4CodecName | None = (
+            (sub4_codec if sub4_codec is not None else ("lut3b" if self.sub4_bits == 3 else "lut2b"))
+            if self.weight_mode == "sm120_sub4"
+            else None
+        )
+        if self.weight_mode == "sm120_sub4":
+            self.use_fwht64: bool = (
+                bool(use_fwht64)
+                if use_fwht64 is not None
+                else (self.resolved_sub4_codec in _PHASE3_ROTATED_CODECS)
+            )
+            self.layer0_mode: Layer0Mode = layer0_mode
+        else:
+            self.use_fwht64 = False
+            self.layer0_mode = "mxfp4_native"
+        self.sub4_sparse_k = int(sub4_sparse_k)
+        self.kv_cache_mode: KvCacheMode = kv_cache_mode
+        self.use_dspark = bool(use_dspark)
+        self.dspark_confidence_threshold = dspark_confidence_threshold
+        self.dspark_ram_offload = bool(dspark_ram_offload)
         self.max_seq_len = int(max_seq_len)
         self.max_batch_size = int(max_batch_size)
         self.load_embed_head = bool(load_embed_head)
         self._closed = False
         self._prng_state: int = 0x12345678
+
+        if self.use_dspark and not self.load_embed_head:
+            raise ValueError("use_dspark=True requires load_embed_head=True")
 
         tok_path = self.checkpoint_dir / "tokenizer.json"
         if not tok_path.is_file():
@@ -723,6 +894,7 @@ class DeepSeekV41Flash1214Runner:
         self.embed_weight: torch.Tensor | None = None
         self.final_norm_weight: torch.Tensor | None = None
         self.head_weight_bf16: torch.Tensor | None = None
+        self.dspark: Any | None = None
         self._shared_attn = _SharedAttentionState()
         self.non_expert_bytes_loaded: int = 0
         self.load_seconds: float = 0.0
@@ -759,23 +931,51 @@ class DeepSeekV41Flash1214Runner:
                 for dev, dev_layers in self.device_to_layers.items():
                     if not dev_layers:
                         continue
-                    cache = Safetensors1214MoECache.open(
-                        self.checkpoint_dir,
-                        layers=dev_layers,
-                        device=dev,
-                        vram_budget_bytes=vram_bytes,
-                        ram_budget_bytes=ram_bytes,
-                        weight_mode=self.weight_mode,
-                        sub4_bits=self.sub4_bits,
-                        io_backend=moe_io_backend,
-                        aot_cache_dir=aot_cache_dir,
-                        min_vram_slots=self.cfg.n_activated_experts,
-                        mxfp4_weight_dtype="uint8",
+                    dev_protected = (
+                        tuple(l for l in (0,) if l in dev_layers)
+                        if (self.weight_mode == "sm120_sub4" and self.layer0_mode != "same")
+                        else ()
                     )
+                    open_kwargs: dict[str, Any] = {
+                        "layers": dev_layers,
+                        "device": dev,
+                        "vram_budget_bytes": vram_bytes,
+                        "ram_budget_bytes": ram_bytes,
+                        "weight_mode": self.weight_mode,
+                        "sub4_bits": self.sub4_bits,
+                        "io_backend": moe_io_backend,
+                        "aot_cache_dir": aot_cache_dir,
+                        "min_vram_slots": self.cfg.n_activated_experts,
+                        "mxfp4_weight_dtype": "uint8",
+                    }
+                    if self.weight_mode == "sm120_sub4":
+                        open_kwargs["sub4_codec"] = self.resolved_sub4_codec
+                        open_kwargs["use_fwht64"] = self.use_fwht64
+                        open_kwargs["layer0_mode"] = self.layer0_mode if dev_protected else "same"
+                        open_kwargs["protected_layers"] = dev_protected
+                        open_kwargs["sub4_sparse_k"] = self.sub4_sparse_k
+                    cache = Safetensors1214MoECache.open(self.checkpoint_dir, **open_kwargs)
                     self.moe_caches[dev] = cache
 
                 # 4. JIT-compile & strictly PTX-audit all SM 120 Tier-1/Tier-2/Floor kernels per GPU.
                 self._compile_and_audit_kernels()
+
+                # 5. Optional DSpark speculative draft/verify engine (mtp.0..2).
+                if self.use_dspark:
+                    assert self.embed_weight is not None and self.head_weight_bf16 is not None
+                    from deepseek_v41_dspark import DSparkSpeculativeEngine
+
+                    self.dspark = DSparkSpeculativeEngine.from_checkpoint(
+                        self.checkpoint_dir,
+                        device=self.devices[-1],
+                        embed_weight=self.embed_weight,
+                        head_weight=self.head_weight_bf16,
+                        kv_cache_mode=self.kv_cache_mode,
+                        ram_offload_mtp_experts=self.dspark_ram_offload,
+                        max_seq_len=self.max_seq_len,
+                        max_batch_size=self.max_batch_size,
+                    )
+                    self._merge_dspark_ptx_audit()
         except Exception:
             self.close()
             raise
@@ -786,16 +986,40 @@ class DeepSeekV41Flash1214Runner:
         self._prng_state = (self._prng_state + 0x9E3779B9) & 0xFFFFFFFF
         return self._prng_state
 
+    def _merge_dspark_ptx_audit(self) -> None:
+        if self.dspark is None or not hasattr(self.dspark, "ptx_audit_report"):
+            return
+        rep = self.dspark.ptx_audit_report()
+        if not isinstance(rep, dict):
+            return
+        d_i2f = int(rep.get("total_i2f_ptx", 0))
+        d_f2i = int(rep.get("total_f2i_ptx", 0))
+        d_bf16 = int(rep.get("total_f32_to_bf16_on_i8_wire", 0))
+        if d_i2f > 0 or d_f2i > 0 or d_bf16 > 0:
+            raise RuntimeError(
+                f"DSpark SM 120 zero-float-dequant PTX audit FAILED: "
+                f"i2f={d_i2f}, f2i={d_f2i}, f32_to_bf16_on_i8_wire={d_bf16}"
+            )
+        self.zero_float_dequant_audit["dspark_kernels_audited"] = int(rep.get("kernels_audited", 0))
+        self.zero_float_dequant_audit["kernels_audited"] = (
+            int(self.zero_float_dequant_audit["kernels_audited"]) + int(rep.get("kernels_audited", 0))
+        )
+
     def _compile_and_audit_kernels(self) -> None:
         cfg = self.cfg
         jit_cache = get_default_sm120_jit_cache()
 
         sub4_codec_expr: Any = None
+        protected_codec_expr: Any = None
+        any_protected_mxfp4 = False
         if self.weight_mode == "sm120_sub4":
             for cache in self.moe_caches.values():
-                if cache.sub4_codec_expr is not None:
+                if sub4_codec_expr is None and cache.sub4_codec_expr is not None:
                     sub4_codec_expr = cache.sub4_codec_expr
-                    break
+                if protected_codec_expr is None and getattr(cache, "protected_codec_expr", None) is not None:
+                    protected_codec_expr = cache.protected_codec_expr
+                if getattr(cache, "protected_layers", ()) and getattr(cache, "layer0_mode", "same") == "mxfp4_native":
+                    any_protected_mxfp4 = True
             if sub4_codec_expr is None:
                 sub4_codec_expr = StreamLutCode(
                     bits_per_index=self.sub4_bits,
@@ -822,12 +1046,28 @@ class DeepSeekV41Flash1214Runner:
             groups=1,
             kernel_name="ds1214_mxfp8_raw_to_bf16",
         )
-        src_mxfp8_wo_a = emit_sm120_mxfp8_gemm_cuda(
-            act_mode="bf16",
-            out_mode="i8",
-            groups=cfg.o_groups,
-            kernel_name=f"ds1214_mxfp8_wo_a_g{cfg.o_groups}_bf16_to_i8",
+        src_mxfp8_wo_a_i8: Sm120JitKernelSource | None = (
+            emit_sm120_mxfp8_gemm_cuda(
+                act_mode="i8",
+                out_mode="i8",
+                groups=cfg.o_groups,
+                kernel_name=f"ds1214_mxfp8_wo_a_g{cfg.o_groups}_i8_to_i8",
+            )
+            if self.kv_cache_mode == "nvfp4"
+            else None
         )
+        src_mxfp8_wo_a_bf16: Sm120JitKernelSource | None = (
+            emit_sm120_mxfp8_gemm_cuda(
+                act_mode="bf16",
+                out_mode="i8",
+                groups=cfg.o_groups,
+                kernel_name=f"ds1214_mxfp8_wo_a_g{cfg.o_groups}_bf16_to_i8",
+            )
+            if self.kv_cache_mode == "bf16"
+            else None
+        )
+
+        need_mxfp4_kernel = (self.weight_mode == "mxfp4_native") or any_protected_mxfp4
         src_mxfp4_i8_i8: Sm120JitKernelSource | None = (
             emit_sm120_mxfp4_gemm_cuda(
                 act_mode="i8",
@@ -835,18 +1075,32 @@ class DeepSeekV41Flash1214Runner:
                 groups=1,
                 kernel_name="ds1214_mxfp4_i8_to_i8",
             )
-            if self.weight_mode == "mxfp4_native"
+            if need_mxfp4_kernel
             else None
         )
+        codec_tag = self.resolved_sub4_codec or f"{self.sub4_bits}b"
+        fwht_tag = "_fwht64" if self.use_fwht64 else ""
         src_sub4_i8_i8: Sm120JitKernelSource | None = (
             emit_sm120_sub4_i8_gemm_cuda(
                 sub4_codec_expr,
                 out_mode="i8",
-                kernel_name=f"ds1214_sub4_{self.sub4_bits}b_i8_to_i8",
+                fwht64_act=self.use_fwht64,
+                kernel_name=f"ds1214_sub4_{codec_tag}{fwht_tag}_i8_to_i8",
             )
             if self.weight_mode == "sm120_sub4"
             else None
         )
+        src_sub4_prot_i8_i8: Sm120JitKernelSource | None = (
+            emit_sm120_sub4_i8_gemm_cuda(
+                protected_codec_expr,
+                out_mode="i8",
+                fwht64_act=self.use_fwht64,
+                kernel_name=f"ds1214_sub4_prot_{self.layer0_mode}{fwht_tag}_i8_to_i8",
+            )
+            if (self.weight_mode == "sm120_sub4" and protected_codec_expr is not None)
+            else None
+        )
+
         src_rmsnorm_bf16_dim = emit_sm120_swar_i8_rmsnorm_wire_cuda(
             cfg.dim,
             cfg.norm_eps,
@@ -883,9 +1137,30 @@ class DeepSeekV41Flash1214Runner:
             eps=cfg.hc_eps,
             kernel_name=f"ds1214_hc_sinkhorn_m{cfg.hc_mult}_i{cfg.hc_sinkhorn_iters}",
         )
-        src_sparse_attn = emit_sm120_sparse_attn_cuda(
-            head_dim=cfg.head_dim,
-            kernel_name=f"ds1214_sparse_attn_d{cfg.head_dim}",
+        src_kv_quant_nvfp4: Sm120JitKernelSource | None = (
+            emit_sm120_kv_quant_nvfp4_cuda(
+                head_dim=cfg.head_dim,
+                kernel_name=f"ds1214_kv_quant_nvfp4_d{cfg.head_dim}",
+            )
+            if self.kv_cache_mode == "nvfp4"
+            else None
+        )
+        src_nvfp4_sparse_attn_i8: Sm120JitKernelSource | None = (
+            emit_sm120_nvfp4_sparse_attn_cuda(
+                head_dim=cfg.head_dim,
+                out_mode="i8",
+                kernel_name=f"ds1214_nvfp4_sparse_attn_i8_d{cfg.head_dim}",
+            )
+            if self.kv_cache_mode == "nvfp4"
+            else None
+        )
+        src_sparse_attn_bf16: Sm120JitKernelSource | None = (
+            emit_sm120_sparse_attn_cuda(
+                head_dim=cfg.head_dim,
+                kernel_name=f"ds1214_sparse_attn_d{cfg.head_dim}",
+            )
+            if self.kv_cache_mode == "bf16"
+            else None
         )
 
         audited_entries: list[dict[str, Any]] = []
@@ -898,23 +1173,26 @@ class DeepSeekV41Flash1214Runner:
                 k_mxfp8_i8_i8 = _c(src_mxfp8_i8_i8)
                 k_mxfp8_i8_bf16 = _c(src_mxfp8_i8_bf16)
                 k_mxfp8_raw_bf16 = _c(src_mxfp8_raw_bf16)
-                k_mxfp8_wo_a = _c(src_mxfp8_wo_a)
+                k_mxfp8_wo_a_i8 = _c(src_mxfp8_wo_a_i8) if src_mxfp8_wo_a_i8 is not None else None
+                k_mxfp8_wo_a_bf16 = _c(src_mxfp8_wo_a_bf16) if src_mxfp8_wo_a_bf16 is not None else None
                 k_mxfp4_i8_i8 = _c(src_mxfp4_i8_i8) if src_mxfp4_i8_i8 is not None else None
                 k_sub4_i8_i8 = _c(src_sub4_i8_i8) if src_sub4_i8_i8 is not None else None
+                k_sub4_prot = _c(src_sub4_prot_i8_i8) if src_sub4_prot_i8_i8 is not None else None
                 k_rmsnorm_bf16 = _c(src_rmsnorm_bf16_dim)
                 k_rmsnorm_i8_q = _c(src_rmsnorm_i8_q)
                 k_swiglu = _c(src_swiglu)
                 k_res_add = _c(src_res_add)
                 k_wsum_bf16 = _c(src_wsum_bf16)
                 k_gumbel = _c(src_gumbel)
+                k_kv_quant = _c(src_kv_quant_nvfp4) if src_kv_quant_nvfp4 is not None else None
+                k_nvfp4_sa = _c(src_nvfp4_sparse_attn_i8) if src_nvfp4_sparse_attn_i8 is not None else None
+                k_bf16_sa = _c(src_sparse_attn_bf16) if src_sparse_attn_bf16 is not None else None
                 k_hc_sinkhorn = _c(src_hc_sinkhorn)
-                k_sparse_attn = _c(src_sparse_attn)
 
                 audit_targets: list[tuple[str, Sm120CompiledKernel, bool]] = [
                     ("mxfp8_i8_to_i8", k_mxfp8_i8_i8, True),
                     ("mxfp8_i8_to_bf16", k_mxfp8_i8_bf16, False),
                     ("mxfp8_raw_to_bf16", k_mxfp8_raw_bf16, False),
-                    ("mxfp8_wo_a_bf16_to_i8", k_mxfp8_wo_a, True),
                     ("swar_i8_rmsnorm_bf16", k_rmsnorm_bf16, True),
                     ("swar_i8_rmsnorm_i8", k_rmsnorm_i8_q, True),
                     ("swar_i8_swiglu", k_swiglu, True),
@@ -922,10 +1200,20 @@ class DeepSeekV41Flash1214Runner:
                     ("swar_i8_weighted_sum_k", k_wsum_bf16, True),
                     ("swar_i8_gumbel_max", k_gumbel, True),
                 ]
+                if k_mxfp8_wo_a_i8 is not None:
+                    audit_targets.append(("mxfp8_wo_a_i8_to_i8", k_mxfp8_wo_a_i8, True))
+                if k_mxfp8_wo_a_bf16 is not None:
+                    audit_targets.append(("mxfp8_wo_a_bf16_to_i8", k_mxfp8_wo_a_bf16, True))
+                if k_kv_quant is not None:
+                    audit_targets.append(("kv_quant_nvfp4", k_kv_quant, True))
+                if k_nvfp4_sa is not None:
+                    audit_targets.append(("nvfp4_sparse_attn_i8", k_nvfp4_sa, True))
                 if k_mxfp4_i8_i8 is not None:
                     audit_targets.append(("mxfp4_i8_to_i8", k_mxfp4_i8_i8, True))
                 if k_sub4_i8_i8 is not None:
-                    audit_targets.append((f"sub4_{self.sub4_bits}b_i8_to_i8", k_sub4_i8_i8, True))
+                    audit_targets.append((f"sub4_{codec_tag}{fwht_tag}_i8_to_i8", k_sub4_i8_i8, True))
+                if k_sub4_prot is not None:
+                    audit_targets.append((f"sub4_prot_{self.layer0_mode}{fwht_tag}_i8_to_i8", k_sub4_prot, True))
 
                 for label, compiled_k, is_i8_wire in audit_targets:
                     audited_entries.append(
@@ -940,20 +1228,25 @@ class DeepSeekV41Flash1214Runner:
                 self._kernels[dev] = _DeviceKernelSuite(
                     device=dev,
                     workspace=Sm120WireGemmWorkspace(),
+                    attn_workspace=_Nvfp4AttnWorkspace(dev),
                     mxfp8_i8_to_i8=k_mxfp8_i8_i8,
                     mxfp8_i8_to_bf16=k_mxfp8_i8_bf16,
                     mxfp8_raw_to_bf16=k_mxfp8_raw_bf16,
-                    mxfp8_wo_a_bf16_to_i8=k_mxfp8_wo_a,
+                    mxfp8_wo_a_i8_to_i8=k_mxfp8_wo_a_i8,
+                    mxfp8_wo_a_bf16_to_i8=k_mxfp8_wo_a_bf16,
                     mxfp4_i8_to_i8=k_mxfp4_i8_i8,
                     sub4_i8_to_i8=k_sub4_i8_i8,
+                    sub4_protected_i8_to_i8=k_sub4_prot,
                     swar_rmsnorm_bf16_dim=k_rmsnorm_bf16,
                     swar_rmsnorm_i8_q=k_rmsnorm_i8_q,
                     swar_swiglu=k_swiglu,
                     swar_residual_add=k_res_add,
                     swar_weighted_sum_k_bf16=k_wsum_bf16,
                     swar_gumbel_max=k_gumbel,
+                    kv_quant_nvfp4=k_kv_quant,
+                    nvfp4_sparse_attn_i8=k_nvfp4_sa,
+                    sparse_attn_bf16=k_bf16_sa,
                     hc_sinkhorn=k_hc_sinkhorn,
-                    sparse_attn=k_sparse_attn,
                 )
 
         tilelang_imported = any(
@@ -969,12 +1262,30 @@ class DeepSeekV41Flash1214Runner:
             "tilelang_imported": tilelang_imported,
             "engram_output_mode": "mxfp8_raw",
             "wo_a_mxfp8_native": True,
+            "kv_cache_mode": self.kv_cache_mode,
+            "phase3_codec": self.resolved_sub4_codec,
+            "use_fwht64": self.use_fwht64,
+            "layer0_mode": self.layer0_mode,
+            "dspark_enabled": self.use_dspark,
             "kernels_audited": len(audited_entries),
             "total_i2f_ptx": total_i2f,
             "total_f2i_ptx": total_f2i,
             "total_f32_to_bf16_on_i8_wire": total_bf16_i8,
             "audited_kernels": audited_entries,
         }
+
+    def _alloc_kv_cache(self, max_len: int, dev: torch.device) -> torch.Tensor | _Nvfp4KvCache:
+        if self.kv_cache_mode == "nvfp4":
+            return _Nvfp4KvCache(
+                fp4=torch.zeros((self.max_batch_size, max_len, self.cfg.head_dim // 2), dtype=torch.uint8, device=dev),
+                sf=torch.zeros(
+                    (self.max_batch_size, max_len, self.cfg.head_dim // NVFP4_SCALE_BLOCK),
+                    dtype=torch.uint8,
+                    device=dev,
+                ),
+                gscale=torch.zeros((self.max_batch_size, max_len), dtype=torch.float32, device=dev),
+            )
+        return torch.zeros((self.max_batch_size, max_len, self.cfg.head_dim), dtype=torch.bfloat16, device=dev)
 
     def _required_non_expert_keys(self) -> list[str]:
         keys: list[str] = []
@@ -1213,17 +1524,9 @@ class DeepSeekV41Flash1214Runner:
                     k_cache=k_cache,
                 )
 
-            window_kv_cache = torch.zeros(
-                (self.max_batch_size, cfg.window_size, cfg.head_dim),
-                dtype=torch.bfloat16,
-                device=dev,
-            )
+            window_kv_cache = self._alloc_kv_cache(cfg.window_size, dev)
             compress_kv_cache = (
-                torch.zeros(
-                    (self.max_batch_size, self.max_seq_len // ratio, cfg.head_dim),
-                    dtype=torch.bfloat16,
-                    device=dev,
-                )
+                self._alloc_kv_cache(self.max_seq_len // ratio, dev)
                 if is_kv_src
                 else None
             )
@@ -1282,6 +1585,35 @@ class DeepSeekV41Flash1214Runner:
                 lw.reset_cache()
             if self.engram_prefetcher is not None:
                 self.engram_prefetcher.reset_hash_cache()
+            if self.dspark is not None:
+                self.dspark.reset_caches()
+                if hasattr(self.dspark, "reset_stats"):
+                    self.dspark.reset_stats()
+
+    def _quant_kv_nvfp4(self, device: torch.device, kv_bf16: torch.Tensor) -> _Nvfp4KvCache:
+        """Quantize ``[B, L, D]`` BF16 KV into packed ``NVFP4`` (``E2M1x2`` + ``UE4M3``/16 + ``gscale``)."""
+        bsz, seqlen, dim = int(kv_bf16.size(0)), int(kv_bf16.size(1)), int(kv_bf16.size(2))
+        rows = bsz * seqlen
+        kv_2d = kv_bf16.contiguous().view(rows, dim)
+        fp4 = torch.empty((bsz, seqlen, dim // 2), dtype=torch.uint8, device=device)
+        sf = torch.empty((bsz, seqlen, dim // NVFP4_SCALE_BLOCK), dtype=torch.uint8, device=device)
+        gscale = torch.empty((bsz, seqlen), dtype=torch.float32, device=device)
+        if rows > 0:
+            ks = self._kernels[device]
+            assert ks.kv_quant_nvfp4 is not None
+            stream_ptr = torch.cuda.current_stream(device).cuda_stream
+            ks.kv_quant_nvfp4.launch(
+                (rows, 1, 1),
+                [
+                    kv_2d.data_ptr(),
+                    fp4.data_ptr(),
+                    sf.data_ptr(),
+                    gscale.data_ptr(),
+                    rows,
+                ],
+                stream=stream_ptr,
+            )
+        return _Nvfp4KvCache(fp4=fp4, sf=sf, gscale=gscale)
 
     def _swar_rmsnorm_bf16_to_i8(
         self,
@@ -1481,7 +1813,67 @@ class DeepSeekV41Flash1214Runner:
             workspace=ks.workspace,
         )
 
-    def _sparse_attn_sm120(
+    def _nvfp4_sparse_attn_i8(
+        self,
+        q: torch.Tensor,
+        kv_nvfp4: _Nvfp4KvCache,
+        attn_sink: torch.Tensor,
+        topk_idxs: torch.Tensor,
+        freqs_cis: torch.Tensor,
+        softmax_scale: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """NVFP4 KV sparse attention with ``Q5.2 -> FP8 E5M2`` Softmax + fused inverse RoPE -> ``INT8`` wire."""
+        q_c = q.contiguous()
+        bsz, m_len, n_heads, head_dim = q_c.size()
+        m_tot = int(bsz) * int(m_len)
+        o_i8 = torch.empty((bsz, m_len, n_heads, head_dim), dtype=torch.int8, device=q_c.device)
+        o_sc = torch.empty((m_tot,), dtype=torch.float32, device=q_c.device)
+        if topk_idxs.size(-1) == 0 or m_tot == 0:
+            o_i8.zero_()
+            o_sc.zero_()
+            return o_i8, o_sc
+        fp4_c = kv_nvfp4.fp4.contiguous()
+        sf_c = kv_nvfp4.sf.contiguous()
+        gs_c = kv_nvfp4.gscale.contiguous()
+        sink_c = attn_sink.contiguous()
+        idx_c = topk_idxs.contiguous()
+        rope_c = torch.view_as_real(freqs_cis).reshape(int(m_len), int(self.cfg.rope_head_dim)).contiguous()
+        n_kv = int(fp4_c.size(1))
+        topk = int(idx_c.size(-1))
+        ks = self._kernels[q_c.device]
+        assert ks.nvfp4_sparse_attn_i8 is not None
+        tmp_f32, tmp_amax, tmp_done = ks.attn_workspace.ensure(m_tot, int(n_heads) * int(head_dim))
+        with torch.cuda.device(q_c.device):
+            stream_ptr = torch.cuda.current_stream(q_c.device).cuda_stream
+            ks.nvfp4_sparse_attn_i8.launch(
+                (int(n_heads), int(m_len), int(bsz)),
+                [
+                    q_c.data_ptr(),
+                    fp4_c.data_ptr(),
+                    sf_c.data_ptr(),
+                    gs_c.data_ptr(),
+                    sink_c.data_ptr(),
+                    idx_c.data_ptr(),
+                    rope_c.data_ptr(),
+                    o_i8.data_ptr(),
+                    o_sc.data_ptr(),
+                    tmp_f32.data_ptr(),
+                    tmp_amax.data_ptr(),
+                    tmp_done.data_ptr(),
+                    int(bsz),
+                    int(m_len),
+                    int(n_heads),
+                    n_kv,
+                    topk,
+                    int(self.cfg.rope_head_dim),
+                    float(softmax_scale),
+                    self._next_seed(),
+                ],
+                stream=stream_ptr,
+            )
+        return o_i8, o_sc
+
+    def _sparse_attn_bf16(
         self,
         q: torch.Tensor,
         kv: torch.Tensor,
@@ -1489,7 +1881,7 @@ class DeepSeekV41Flash1214Runner:
         topk_idxs: torch.Tensor,
         softmax_scale: float,
     ) -> torch.Tensor:
-        """Native SM 120 CUDA sparse attention with ``attn_sink`` (all 64 heads in one launch)."""
+        """Native SM 120 CUDA BF16 sparse attention with ``attn_sink`` (all 64 heads in one launch)."""
         if topk_idxs.size(-1) == 0:
             return torch.zeros_like(q)
         q_c = q.contiguous()
@@ -1501,9 +1893,10 @@ class DeepSeekV41Flash1214Runner:
         topk = int(idx_c.size(-1))
         out = torch.empty_like(q_c)
         ks = self._kernels[q_c.device]
+        assert ks.sparse_attn_bf16 is not None
         with torch.cuda.device(q_c.device):
             stream_ptr = torch.cuda.current_stream(q_c.device).cuda_stream
-            ks.sparse_attn.launch(
+            ks.sparse_attn_bf16.launch(
                 (int(n_heads), int(m_len), int(bsz)),
                 [
                     q_c.data_ptr(),
@@ -1605,7 +1998,14 @@ class DeepSeekV41Flash1214Runner:
         gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(1e-6).sqrt(), dot))
         return (hf + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(h.dtype)
 
-    def _run_compressor(self, comp: _CompressorState, x: torch.Tensor, start_pos: int) -> torch.Tensor | None:
+    def _run_compressor(
+        self,
+        lw: _LayerWeightsAndCache,
+        comp: _CompressorState,
+        x: torch.Tensor,
+        start_pos: int,
+        spec_snapshot: _SpecVerifySnapshot | None = None,
+    ) -> torch.Tensor | None:
         bsz, seqlen, _ = x.size()
         ratio = comp.compress_ratio
         dtype = x.dtype
@@ -1625,16 +2025,36 @@ class DeepSeekV41Flash1214Runner:
             kv = kv.unflatten(1, (-1, ratio))
             score = score.unflatten(1, (-1, ratio))
             kv = (kv * score.softmax(dim=2)).sum(dim=2)
-        else:
+            if not should_compress:
+                return None
+            return _rms_norm(kv.to(dtype), comp.norm_w, self.cfg.norm_eps)
+        if seqlen == 1 and spec_snapshot is None:
             should_compress = (start_pos + 1) % ratio == 0
             slot = start_pos % ratio
             comp.kv_state[:bsz, slot] = kv.squeeze(1)
             comp.score_state[:bsz, slot] = score.squeeze(1)
-            if should_compress:
-                kv = (comp.kv_state[:bsz] * comp.score_state[:bsz].softmax(dim=1)).sum(dim=1, keepdim=True)
-        if not should_compress:
+            if not should_compress:
+                return None
+            out_kv = (comp.kv_state[:bsz] * comp.score_state[:bsz].softmax(dim=1)).sum(dim=1, keepdim=True)
+            return _rms_norm(out_kv.to(dtype), comp.norm_w, self.cfg.norm_eps)
+        # Multi-token incremental verify (or snapshotted step): record per-step compressor states for exact rollback.
+        step_states: list[tuple[torch.Tensor, torch.Tensor]] = []
+        emitted: list[torch.Tensor] = []
+        for i in range(seqlen):
+            pos_i = start_pos + i
+            slot = pos_i % ratio
+            comp.kv_state[:bsz, slot] = kv[:, i]
+            comp.score_state[:bsz, slot] = score[:, i]
+            if (pos_i + 1) % ratio == 0:
+                emitted.append((comp.kv_state[:bsz] * comp.score_state[:bsz].softmax(dim=1)).sum(dim=1, keepdim=True))
+            if spec_snapshot is not None:
+                step_states.append((comp.kv_state[:bsz].clone(), comp.score_state[:bsz].clone()))
+        if spec_snapshot is not None:
+            spec_snapshot.compressor_states[lw.layer_id] = step_states
+        if not emitted:
             return None
-        return _rms_norm(kv.to(dtype), comp.norm_w, self.cfg.norm_eps)
+        out_kv = torch.cat(emitted, dim=1)
+        return _rms_norm(out_kv.to(dtype), comp.norm_w, self.cfg.norm_eps)
 
     def _run_indexer(
         self,
@@ -1655,14 +2075,12 @@ class DeepSeekV41Flash1214Runner:
         with torch.cuda.device(dev):
             if idx_mod.owns_k and latent is not None:
                 assert idx_mod.wk_w is not None and idx_mod.k_norm_w is not None and idx_mod.k_cache is not None
-                freqs = (
-                    freqs_cis[: seqlen - seqlen % ratio : ratio]
-                    if start_pos == 0
-                    else freqs_cis[start_pos + 1 - ratio].unsqueeze(0)
-                )
+                c_start = start_pos // ratio
+                n_lat = int(latent.size(1))
+                freqs = freqs_cis[c_start * ratio : (c_start + n_lat) * ratio : ratio]
                 k = _rms_norm(F.linear(latent, idx_mod.wk_w), idx_mod.k_norm_w, self.cfg.norm_eps)
                 _apply_rotary_emb(k[..., -rd:], freqs)
-                idx_mod.k_cache[:bsz, start_pos // ratio : start_pos // ratio + k.size(1)] = k
+                idx_mod.k_cache[:bsz, c_start : c_start + n_lat] = k
             if idx_mod.owns_k:
                 self._shared_attn.index_k = idx_mod.k_cache
 
@@ -1683,12 +2101,12 @@ class DeepSeekV41Flash1214Runner:
             index_score = torch.einsum("bshd,btd->bsht", q, index_k)
             index_score = (index_score.relu_() * weights.unsqueeze(-1)).sum(dim=2)
 
-            if start_pos == 0:
+            if seqlen > 1:
                 compress_lens: torch.Tensor | int = (
-                    torch.arange(1, seqlen + 1, device=dev) // ratio
+                    torch.arange(start_pos + 1, end_pos + 1, device=dev) // ratio
                 ).unsqueeze(-1)
                 index_score.masked_fill_(
-                    torch.arange(seqlen // ratio, device=dev) >= compress_lens, -torch.inf
+                    torch.arange(end_pos // ratio, device=dev) >= compress_lens, -torch.inf
                 )
             else:
                 compress_lens = end_pos // ratio
@@ -1712,6 +2130,174 @@ class DeepSeekV41Flash1214Runner:
             idxs = index_score.topk(topk, dim=-1, sorted=False).indices.sort(dim=-1).values
             return torch.where(idxs < compress_lens, idxs + offset, -1).int()
 
+    def _update_window_kv_cache_bf16(
+        self,
+        lw: _LayerWeightsAndCache,
+        kv: torch.Tensor,
+        bsz: int,
+        seqlen: int,
+        start_pos: int,
+        spec_snapshot: _SpecVerifySnapshot | None,
+    ) -> torch.Tensor:
+        win = self.cfg.window_size
+        cache = lw.window_kv_cache
+        assert isinstance(cache, torch.Tensor)
+        if start_pos == 0:
+            if seqlen <= win:
+                cache[:bsz, :seqlen] = kv
+            else:
+                cutoff = seqlen % win
+                cache[:bsz, cutoff:win], cache[:bsz, :cutoff] = kv[:, -win:].split(
+                    [win - cutoff, cutoff], dim=1
+                )
+            return kv
+        if seqlen == 1:
+            slot = start_pos % win
+            if spec_snapshot is not None:
+                spec_snapshot.window_slots[lw.layer_id] = ([slot], cache[:bsz, slot : slot + 1].clone())
+            cache[:bsz, slot] = kv.squeeze(1)
+            return cache[:bsz]
+        # Multi-token incremental verify: build chronological [prev_window, new_kv] before ring write.
+        if start_pos < win:
+            window_kv = torch.cat([cache[:bsz, :start_pos], kv], dim=1)
+        else:
+            oldest = start_pos % win
+            prev = torch.cat([cache[:bsz, oldest:win], cache[:bsz, :oldest]], dim=1)
+            window_kv = torch.cat([prev, kv], dim=1)
+        slots = [(start_pos + i) % win for i in range(seqlen)]
+        if spec_snapshot is not None:
+            saved = torch.stack([cache[:bsz, s].clone() for s in slots], dim=1)
+            spec_snapshot.window_slots[lw.layer_id] = (slots, saved)
+        for i, s in enumerate(slots):
+            cache[:bsz, s] = kv[:, i]
+        return window_kv
+
+    def _update_window_kv_cache_nvfp4(
+        self,
+        lw: _LayerWeightsAndCache,
+        kv_q: _Nvfp4KvCache,
+        bsz: int,
+        seqlen: int,
+        start_pos: int,
+        spec_snapshot: _SpecVerifySnapshot | None,
+    ) -> _Nvfp4KvCache:
+        win = self.cfg.window_size
+        cache = lw.window_kv_cache
+        assert isinstance(cache, _Nvfp4KvCache)
+        if start_pos == 0:
+            if seqlen <= win:
+                cache.fp4[:bsz, :seqlen] = kv_q.fp4
+                cache.sf[:bsz, :seqlen] = kv_q.sf
+                cache.gscale[:bsz, :seqlen] = kv_q.gscale
+            else:
+                cutoff = seqlen % win
+                for dst, src in (
+                    (cache.fp4, kv_q.fp4),
+                    (cache.sf, kv_q.sf),
+                    (cache.gscale, kv_q.gscale),
+                ):
+                    dst[:bsz, cutoff:win], dst[:bsz, :cutoff] = src[:, -win:].split(
+                        [win - cutoff, cutoff], dim=1
+                    )
+            return kv_q
+        if seqlen == 1:
+            slot = start_pos % win
+            if spec_snapshot is not None:
+                saved = _Nvfp4KvCache(
+                    fp4=cache.fp4[:bsz, slot : slot + 1].clone(),
+                    sf=cache.sf[:bsz, slot : slot + 1].clone(),
+                    gscale=cache.gscale[:bsz, slot : slot + 1].clone(),
+                )
+                spec_snapshot.window_slots[lw.layer_id] = ([slot], saved)
+            cache.fp4[:bsz, slot] = kv_q.fp4.squeeze(1)
+            cache.sf[:bsz, slot] = kv_q.sf.squeeze(1)
+            cache.gscale[:bsz, slot] = kv_q.gscale.squeeze(1)
+            return cache.slice_batch_len(bsz, win)
+        # Multi-token incremental verify: build chronological [prev_window, new_kv] before ring write.
+        if start_pos < win:
+            prev = cache.slice_batch_len(bsz, start_pos)
+            window_kv = _Nvfp4KvCache.cat_seq((prev, kv_q))
+        else:
+            oldest = start_pos % win
+            prev = _Nvfp4KvCache(
+                fp4=torch.cat([cache.fp4[:bsz, oldest:win], cache.fp4[:bsz, :oldest]], dim=1),
+                sf=torch.cat([cache.sf[:bsz, oldest:win], cache.sf[:bsz, :oldest]], dim=1),
+                gscale=torch.cat([cache.gscale[:bsz, oldest:win], cache.gscale[:bsz, :oldest]], dim=1),
+            )
+            window_kv = _Nvfp4KvCache.cat_seq((prev, kv_q))
+        slots = [(start_pos + i) % win for i in range(seqlen)]
+        if spec_snapshot is not None:
+            saved = _Nvfp4KvCache(
+                fp4=torch.stack([cache.fp4[:bsz, s].clone() for s in slots], dim=1),
+                sf=torch.stack([cache.sf[:bsz, s].clone() for s in slots], dim=1),
+                gscale=torch.stack([cache.gscale[:bsz, s].clone() for s in slots], dim=1),
+            )
+            spec_snapshot.window_slots[lw.layer_id] = (slots, saved)
+        for i, s in enumerate(slots):
+            cache.fp4[:bsz, s] = kv_q.fp4[:, i]
+            cache.sf[:bsz, s] = kv_q.sf[:, i]
+            cache.gscale[:bsz, s] = kv_q.gscale[:, i]
+        return window_kv
+
+    def _rollback_spec_snapshot(
+        self,
+        snap: _SpecVerifySnapshot,
+        *,
+        start_pos: int,
+        seqlen: int,
+        accepted_len: int,
+        bsz: int,
+    ) -> None:
+        """Restore rejected draft-token KV / Compressor / Indexer / Engram slots bit-for-bit."""
+        if accepted_len >= seqlen:
+            return
+        new_pos = start_pos + accepted_len
+        with allow_compiler_frontend("deepseek_v41_flash_rollback"):
+            for lid, (slots, saved) in snap.window_slots.items():
+                lw = self.layers[lid]
+                with torch.cuda.device(lw.device):
+                    if isinstance(lw.window_kv_cache, _Nvfp4KvCache):
+                        assert isinstance(saved, _Nvfp4KvCache)
+                        for i in range(accepted_len, seqlen):
+                            s = slots[i]
+                            lw.window_kv_cache.fp4[:bsz, s] = saved.fp4[:, i]
+                            lw.window_kv_cache.sf[:bsz, s] = saved.sf[:, i]
+                            lw.window_kv_cache.gscale[:bsz, s] = saved.gscale[:, i]
+                    else:
+                        assert isinstance(saved, torch.Tensor)
+                        for i in range(accepted_len, seqlen):
+                            lw.window_kv_cache[:bsz, slots[i]] = saved[:, i]
+
+            for lid, step_states in snap.compressor_states.items():
+                lw = self.layers[lid]
+                assert lw.compressor is not None
+                assert lw.compressor.kv_state is not None and lw.compressor.score_state is not None
+                with torch.cuda.device(lw.device):
+                    rest_kv, rest_sc = step_states[accepted_len - 1]
+                    lw.compressor.kv_state[:bsz].copy_(rest_kv)
+                    lw.compressor.score_state[:bsz].copy_(rest_sc)
+
+            for lw in self.layers.values():
+                if lw.compress_ratio <= 0:
+                    continue
+                c_keep = new_pos // lw.compress_ratio
+                c_end = (start_pos + seqlen) // lw.compress_ratio
+                if c_end > c_keep:
+                    with torch.cuda.device(lw.device):
+                        if lw.compress_kv_cache is not None:
+                            if isinstance(lw.compress_kv_cache, _Nvfp4KvCache):
+                                lw.compress_kv_cache.fp4[:bsz, c_keep:c_end].zero_()
+                                lw.compress_kv_cache.sf[:bsz, c_keep:c_end].zero_()
+                                lw.compress_kv_cache.gscale[:bsz, c_keep:c_end].zero_()
+                            else:
+                                lw.compress_kv_cache[:bsz, c_keep:c_end].zero_()
+                        if lw.indexer is not None and lw.indexer.k_cache is not None:
+                            lw.indexer.k_cache[:bsz, c_keep:c_end].zero_()
+
+            if self.engram_prefetcher is not None:
+                hasher = self.engram_prefetcher.hasher
+                hasher.cache[:bsz, new_pos : start_pos + seqlen] = hasher.pad_id
+
     def _run_attention(
         self,
         lw: _LayerWeightsAndCache,
@@ -1719,6 +2305,7 @@ class DeepSeekV41Flash1214Runner:
         x_sc: torch.Tensor,
         x_pre_bf16: torch.Tensor,
         start_pos: int,
+        spec_snapshot: _SpecVerifySnapshot | None = None,
     ) -> torch.Tensor:
         cfg = self.cfg
         bsz, seqlen, _ = x_pre_bf16.size()
@@ -1738,31 +2325,32 @@ class DeepSeekV41Flash1214Runner:
             )
             _apply_rotary_emb(q[..., -rd:], freqs_cis)
 
-            # Sliding-window KV: wkv (i8->bf16) -> kv_norm -> RoPE.
+            # Sliding-window KV: wkv (i8->bf16) -> kv_norm -> RoPE -> NVFP4 or BF16 cache.
             kv_pre = self._mxfp8_i8_to_bf16(dev, x_i8, x_sc, lw.wkv_w, lw.wkv_s).view(
                 bsz, seqlen, cfg.head_dim
             )
             kv = _rms_norm(kv_pre, lw.kv_norm_w, cfg.norm_eps)
             _apply_rotary_emb(kv[..., -rd:], freqs_cis)
-            if start_pos == 0:
-                if seqlen <= win:
-                    lw.window_kv_cache[:bsz, :seqlen] = kv
-                else:
-                    cutoff = seqlen % win
-                    lw.window_kv_cache[:bsz, cutoff:win], lw.window_kv_cache[:bsz, :cutoff] = kv[:, -win:].split(
-                        [win - cutoff, cutoff], dim=1
-                    )
-                window_kv = kv
+
+            if self.kv_cache_mode == "nvfp4":
+                kv_q = self._quant_kv_nvfp4(dev, kv)
+                window_kv: torch.Tensor | _Nvfp4KvCache = self._update_window_kv_cache_nvfp4(
+                    lw, kv_q, bsz, seqlen, start_pos, spec_snapshot
+                )
+                window_kv_len = window_kv.seq_len
             else:
-                lw.window_kv_cache[:bsz, start_pos % win] = kv.squeeze(1)
-                window_kv = lw.window_kv_cache[:bsz]
+                window_kv = self._update_window_kv_cache_bf16(
+                    lw, kv, bsz, seqlen, start_pos, spec_snapshot
+                )
+                window_kv_len = int(window_kv.size(1))
+
             topk_idxs = _get_window_topk_idxs(win, bsz, seqlen, start_pos, dev)
 
             # Optional compressed KV + Indexer (BF16 sensitivity-floor compressor/weights_proj).
             if lw.compress_ratio > 0:
                 ratio = lw.compress_ratio
                 compress_len = (start_pos + seqlen) // ratio
-                offset = int(window_kv.size(1))
+                offset = window_kv_len
                 x_norm_bf16 = (
                     _rms_norm(x_pre_bf16, lw.attn_norm_w, cfg.norm_eps)
                     if (lw.is_kv_source or (lw.is_index_source and compress_len > 0))
@@ -1771,7 +2359,7 @@ class DeepSeekV41Flash1214Runner:
                 latent: torch.Tensor | None = None
                 if lw.is_kv_source:
                     assert lw.compressor is not None and lw.compress_kv_cache is not None and x_norm_bf16 is not None
-                    latent = self._run_compressor(lw.compressor, x_norm_bf16, start_pos)
+                    latent = self._run_compressor(lw, lw.compressor, x_norm_bf16, start_pos, spec_snapshot)
                     self._shared_attn.compress_kv = lw.compress_kv_cache
 
                 if lw.is_index_source:
@@ -1799,41 +2387,77 @@ class DeepSeekV41Flash1214Runner:
 
                 if latent is not None:
                     assert lw.compress_kv_cache is not None
-                    c_freqs = (
-                        lw.freqs_cis[: seqlen - seqlen % ratio : ratio]
-                        if start_pos == 0
-                        else lw.freqs_cis[start_pos + 1 - ratio].unsqueeze(0)
-                    )
+                    c_start = start_pos // ratio
+                    n_lat = int(latent.size(1))
+                    c_freqs = lw.freqs_cis[c_start * ratio : (c_start + n_lat) * ratio : ratio]
                     _apply_rotary_emb(latent[..., -rd:], c_freqs)
-                    lw.compress_kv_cache[:bsz, start_pos // ratio : start_pos // ratio + latent.size(1)] = latent
+                    if self.kv_cache_mode == "nvfp4":
+                        assert isinstance(lw.compress_kv_cache, _Nvfp4KvCache)
+                        lat_q = self._quant_kv_nvfp4(dev, latent)
+                        lw.compress_kv_cache.fp4[:bsz, c_start : c_start + n_lat] = lat_q.fp4
+                        lw.compress_kv_cache.sf[:bsz, c_start : c_start + n_lat] = lat_q.sf
+                        lw.compress_kv_cache.gscale[:bsz, c_start : c_start + n_lat] = lat_q.gscale
+                    else:
+                        assert isinstance(lw.compress_kv_cache, torch.Tensor)
+                        lw.compress_kv_cache[:bsz, c_start : c_start + n_lat] = latent
 
                 assert self._shared_attn.compress_kv is not None
                 comp_kv_full = self._shared_attn.compress_kv
-                if comp_kv_full.device != dev:
-                    comp_kv_full = comp_kv_full.to(device=dev, non_blocking=True)
-                    self._shared_attn.compress_kv = comp_kv_full
-                compress_kv = comp_kv_full[:bsz, :compress_len]
-                kv_cat = torch.cat([window_kv, compress_kv], dim=1)
+                if self.kv_cache_mode == "nvfp4":
+                    assert isinstance(comp_kv_full, _Nvfp4KvCache) and isinstance(window_kv, _Nvfp4KvCache)
+                    if comp_kv_full.device != dev:
+                        comp_kv_full = comp_kv_full.to_device(dev)
+                        self._shared_attn.compress_kv = comp_kv_full
+                    compress_kv = comp_kv_full.slice_batch_len(bsz, compress_len)
+                    kv_cat: torch.Tensor | _Nvfp4KvCache = (
+                        _Nvfp4KvCache.cat_seq((window_kv, compress_kv)) if compress_len > 0 else window_kv
+                    )
+                else:
+                    assert isinstance(comp_kv_full, torch.Tensor) and isinstance(window_kv, torch.Tensor)
+                    if comp_kv_full.device != dev:
+                        comp_kv_full = comp_kv_full.to(device=dev, non_blocking=True)
+                        self._shared_attn.compress_kv = comp_kv_full
+                    compress_kv_t = comp_kv_full[:bsz, :compress_len]
+                    kv_cat = torch.cat([window_kv, compress_kv_t], dim=1) if compress_len > 0 else window_kv
                 topk_idxs = torch.cat([topk_idxs, compress_idxs], dim=-1)
             else:
                 kv_cat = window_kv
 
-            o = self._sparse_attn_sm120(q, kv_cat, lw.attn_sink, topk_idxs, cfg.head_dim ** -0.5)
-            _apply_rotary_emb(o[..., -rd:], freqs_cis, True)
-
-            # Native grouped MXFP8 wo_a (groups=8, bf16->i8) -> wo_b (i8->bf16).
-            o_grouped = o.contiguous().view(m_tok, cfg.o_groups, -1)
-            oa_i8, oa_sc = run_sm120_mxfp8_gemm(
-                ks.mxfp8_wo_a_bf16_to_i8,
-                act_mode="bf16",
-                out_mode="i8",
-                a=o_grouped,
-                w_fp8=lw.wo_a_w,
-                w_scale=lw.wo_a_s,
-                groups=cfg.o_groups,
-                prng_seed=self._next_seed(),
-                workspace=ks.workspace,
-            )
+            if self.kv_cache_mode == "nvfp4":
+                assert isinstance(kv_cat, _Nvfp4KvCache) and ks.mxfp8_wo_a_i8_to_i8 is not None
+                # Zero-BF16-bounce path: NVFP4 sparse attn + fused inverse RoPE -> INT8 wire -> grouped wo_a(i8->i8) -> wo_b!
+                o_i8, o_sc = self._nvfp4_sparse_attn_i8(
+                    q, kv_cat, lw.attn_sink, topk_idxs, freqs_cis, cfg.head_dim ** -0.5
+                )
+                o_i8_grouped = o_i8.contiguous().view(m_tok, cfg.o_groups, -1)
+                oa_i8, oa_sc = run_sm120_mxfp8_gemm(
+                    ks.mxfp8_wo_a_i8_to_i8,
+                    act_mode="i8",
+                    out_mode="i8",
+                    a=o_i8_grouped,
+                    a_scale=o_sc,
+                    w_fp8=lw.wo_a_w,
+                    w_scale=lw.wo_a_s,
+                    groups=cfg.o_groups,
+                    prng_seed=self._next_seed(),
+                    workspace=ks.workspace,
+                )
+            else:
+                assert isinstance(kv_cat, torch.Tensor) and ks.mxfp8_wo_a_bf16_to_i8 is not None
+                o = self._sparse_attn_bf16(q, kv_cat, lw.attn_sink, topk_idxs, cfg.head_dim ** -0.5)
+                _apply_rotary_emb(o[..., -rd:], freqs_cis, True)
+                o_grouped = o.contiguous().view(m_tok, cfg.o_groups, -1)
+                oa_i8, oa_sc = run_sm120_mxfp8_gemm(
+                    ks.mxfp8_wo_a_bf16_to_i8,
+                    act_mode="bf16",
+                    out_mode="i8",
+                    a=o_grouped,
+                    w_fp8=lw.wo_a_w,
+                    w_scale=lw.wo_a_s,
+                    groups=cfg.o_groups,
+                    prng_seed=self._next_seed(),
+                    workspace=ks.workspace,
+                )
             out_2d = self._mxfp8_i8_to_bf16(dev, oa_i8, oa_sc, lw.wo_b_w, lw.wo_b_s)
             return out_2d.view(bsz, seqlen, cfg.dim)
 
@@ -1899,14 +2523,13 @@ class DeepSeekV41Flash1214Runner:
                 for c0 in range(0, len(active_eids), max_batch_experts):
                     batch_eids = active_eids[c0 : c0 + max_batch_experts]
                     views = moe_cache.get_experts(lw.layer_id, batch_eids, compute_stream=compute_stream)
-                    if self.weight_mode == "mxfp4_native":
-                        assert ks.mxfp4_i8_to_i8 is not None
-                        k_fp4 = ks.mxfp4_i8_to_i8
-                        for eid, view in zip(batch_eids, views):
-                            assert isinstance(view, ExpertMxfp4Views)
-                            tok_idx, top_slot = torch.where(indices == eid)
-                            x_e_i8 = x_i8[tok_idx].contiguous()
-                            x_e_sc = x_sc[tok_idx].contiguous()
+                    for eid, view in zip(batch_eids, views):
+                        tok_idx, top_slot = torch.where(indices == eid)
+                        x_e_i8 = x_i8[tok_idx].contiguous()
+                        x_e_sc = x_sc[tok_idx].contiguous()
+                        if isinstance(view, ExpertMxfp4Views):
+                            assert ks.mxfp4_i8_to_i8 is not None
+                            k_fp4 = ks.mxfp4_i8_to_i8
                             gate_q, gate_sc = run_sm120_mxfp4_gemm(
                                 k_fp4,
                                 act_mode="i8",
@@ -1944,16 +2567,15 @@ class DeepSeekV41Flash1214Runner:
                                 prng_seed=self._next_seed(),
                                 workspace=ks.workspace,
                             )
-                            moe_out_q[tok_idx, top_slot] = out_q
-                            moe_out_sc[tok_idx, top_slot] = out_sc
-                    else:
-                        assert ks.sub4_i8_to_i8 is not None
-                        k_sub4 = ks.sub4_i8_to_i8
-                        for eid, view in zip(batch_eids, views):
+                        else:
                             assert isinstance(view, ExpertSub4Views)
-                            tok_idx, top_slot = torch.where(indices == eid)
-                            x_e_i8 = x_i8[tok_idx].contiguous()
-                            x_e_sc = x_sc[tok_idx].contiguous()
+                            is_prot = bool(getattr(view, "is_protected", False))
+                            k_sub4 = (
+                                ks.sub4_protected_i8_to_i8
+                                if (is_prot and ks.sub4_protected_i8_to_i8 is not None)
+                                else ks.sub4_i8_to_i8
+                            )
+                            assert k_sub4 is not None
                             gate_q, gate_sc = run_sm120_sub4_i8_gemm(
                                 k_sub4,
                                 out_mode="i8",
@@ -1988,8 +2610,8 @@ class DeepSeekV41Flash1214Runner:
                                 prng_seed=self._next_seed(),
                                 workspace=ks.workspace,
                             )
-                            moe_out_q[tok_idx, top_slot] = out_q
-                            moe_out_sc[tok_idx, top_slot] = out_sc
+                        moe_out_q[tok_idx, top_slot] = out_q
+                        moe_out_sc[tok_idx, top_slot] = out_sc
                     moe_cache.mark_compute_submitted(compute_stream)
 
             # Shared expert on INT8 wire -> slot cfg.n_activated_experts.
@@ -2008,6 +2630,7 @@ class DeepSeekV41Flash1214Runner:
         start_pos: int,
         pre_mix: torch.Tensor,
         engram_handle: EngramSafetensors1214PrefetchHandle | None = None,
+        spec_snapshot: _SpecVerifySnapshot | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Execute a single DeepSeek-V4.1-Flash-1214 block (plus mxfp8_raw Engram on layers 1 & 14)."""
         lw = self.layers[layer_id]
@@ -2031,14 +2654,14 @@ class DeepSeekV41Flash1214Runner:
                         )
                     h = self._run_engram(lw, h, lookup_raw[0], lookup_raw[1])
 
-                # Attention sub-block (4x_i8 SWAR attn_norm -> INT8 wire -> native SM 120 MXFP8 & sparse_attn)
+                # Attention sub-block (4x_i8 SWAR attn_norm -> INT8 wire -> native SM 120 MXFP8 & NVFP4 sparse_attn)
                 residual = h
                 attn_pre, attn_post, attn_comb = self._hc_mixes(
                     h, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base
                 )
                 x_pre = self._hc_pre(h, pre_mix)
                 x_i8, x_sc = self._swar_rmsnorm_bf16_to_i8(lw.device, x_pre, lw.attn_norm_w)
-                x_attn = self._run_attention(lw, x_i8, x_sc, x_pre, start_pos)
+                x_attn = self._run_attention(lw, x_i8, x_sc, x_pre, start_pos, spec_snapshot=spec_snapshot)
                 h = self._hc_post(x_attn, residual, attn_post, attn_comb)
 
                 # FFN (MoE) sub-block (4x_i8 SWAR ffn_norm -> INT8 wire -> SWAR SwiGLU -> SWAR weighted_sum_k)
@@ -2052,10 +2675,10 @@ class DeepSeekV41Flash1214Runner:
                 h = self._hc_post(x_moe, residual, ffn_post, ffn_comb)
                 return h, ffn_pre
 
-    def _compute_head_logits_fp32(self, h_last: torch.Tensor) -> torch.Tensor:
+    def _compute_head_logits_fp32(self, h_2d: torch.Tensor) -> torch.Tensor:
         """Exact FP32 logits matching ``ParallelHead`` without permanent FP32 copy of ``head.weight``."""
         assert self.head_weight_bf16 is not None
-        x_f32 = h_last.float()
+        x_f32 = h_2d.float()
         vocab_size = int(self.head_weight_bf16.size(0))
         out = torch.empty((int(x_f32.size(0)), vocab_size), device=x_f32.device, dtype=torch.float32)
         for v0 in range(0, vocab_size, HEAD_LOGITS_VOCAB_CHUNK):
@@ -2095,16 +2718,29 @@ class DeepSeekV41Flash1214Runner:
         return out_ids.to(torch.long)
 
     @torch.inference_mode()
-    def forward_step(self, input_ids: torch.Tensor, start_pos: int = 0) -> torch.Tensor:
-        """Run all active layers on ``input_ids: [B, L]`` and return last-token FP32 logits ``[B, vocab]``."""
+    def _forward_step_full(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        start_pos: int = 0,
+        return_all_logits: bool = False,
+        capture_dspark_hidden: bool = False,
+        spec_snapshot: _SpecVerifySnapshot | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run all active layers on ``input_ids: [B, L]`` and optionally capture DSpark hidden states."""
         if not self.load_embed_head or self.embed_weight is None or self.final_norm_weight is None:
             raise RuntimeError("forward_step requires load_embed_head=True")
         if input_ids.ndim == 1:
             input_ids = input_ids.unsqueeze(0)
-        if start_pos + int(input_ids.size(1)) > self.max_seq_len:
+        bsz, seqlen = int(input_ids.size(0)), int(input_ids.size(1))
+        if start_pos + seqlen > self.max_seq_len:
             raise ValueError(
-                f"Sequence length {start_pos + int(input_ids.size(1))} exceeds max_seq_len={self.max_seq_len}"
+                f"Sequence length {start_pos + seqlen} exceeds max_seq_len={self.max_seq_len}"
             )
+
+        target_set = set(self.cfg.dspark_target_layer_ids) if capture_dspark_hidden else set()
+        captured_by_layer: dict[int, torch.Tensor] = {}
+        last_dev = self.devices[-1]
 
         with allow_compiler_frontend("deepseek_v41_flash_run_step"), _default_dtype(torch.bfloat16):
             engram_handle: EngramSafetensors1214PrefetchHandle | None = None
@@ -2117,16 +2753,28 @@ class DeepSeekV41Flash1214Runner:
                 h = F.embedding(ids_gpu, self.embed_weight)
                 h = h.unsqueeze(2).repeat(1, 1, self.cfg.hc_mult, 1)
                 pre_mix = torch.zeros(
-                    (int(h.size(0)), int(h.size(1)), self.cfg.hc_mult),
+                    (bsz, seqlen, self.cfg.hc_mult),
                     dtype=torch.float32,
                     device=first_dev,
                 )
                 pre_mix[:, :, 0] = 1.0
 
             for layer_id in self.active_layers:
-                h, pre_mix = self.run_layer(layer_id, h, start_pos, pre_mix, engram_handle=engram_handle)
+                if layer_id in target_set:
+                    with torch.cuda.device(h.device):
+                        h_mean = h.float().mean(dim=2).to(dtype=torch.bfloat16)
+                    if h_mean.device != last_dev:
+                        h_mean = h_mean.to(device=last_dev, non_blocking=True)
+                    captured_by_layer[layer_id] = h_mean
+                h, pre_mix = self.run_layer(
+                    layer_id,
+                    h,
+                    start_pos,
+                    pre_mix,
+                    engram_handle=engram_handle,
+                    spec_snapshot=spec_snapshot,
+                )
 
-            last_dev = self.devices[-1]
             if h.device != last_dev:
                 h = h.to(device=last_dev, non_blocking=True)
             if pre_mix.device != last_dev:
@@ -2134,7 +2782,25 @@ class DeepSeekV41Flash1214Runner:
             with torch.cuda.device(last_dev):
                 h = self._hc_pre(h, pre_mix)
                 h = _rms_norm(h, self.final_norm_weight, self.cfg.norm_eps)
-                return self._compute_head_logits_fp32(h[:, -1])
+                if return_all_logits:
+                    logits = self._compute_head_logits_fp32(h.view(bsz * seqlen, self.cfg.dim)).view(
+                        bsz, seqlen, self.cfg.vocab_size
+                    )
+                else:
+                    logits = self._compute_head_logits_fp32(h[:, -1])
+                main_hidden: torch.Tensor | None = None
+                if capture_dspark_hidden:
+                    main_hidden = torch.cat(
+                        [captured_by_layer[lid] for lid in self.cfg.dspark_target_layer_ids],
+                        dim=-1,
+                    ).contiguous()
+                return logits, main_hidden
+
+    @torch.inference_mode()
+    def forward_step(self, input_ids: torch.Tensor, start_pos: int = 0) -> torch.Tensor:
+        """Run all active layers on ``input_ids: [B, L]`` and return last-token FP32 logits ``[B, vocab]``."""
+        logits, _ = self._forward_step_full(input_ids, start_pos=start_pos)
+        return logits
 
     def encode_prompt(
         self,
@@ -2166,9 +2832,11 @@ class DeepSeekV41Flash1214Runner:
         if max_new_tokens < 0:
             raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
         prompt_ids = self.encode_prompt(prompt, chat=chat, thinking_mode=thinking_mode)
-        if len(prompt_ids) + max_new_tokens > self.max_seq_len:
+        extra_dspark_room = self.cfg.dspark_block_size if self.use_dspark else 0
+        if len(prompt_ids) + max_new_tokens + extra_dspark_room > self.max_seq_len:
             raise ValueError(
-                f"prompt_len ({len(prompt_ids)}) + max_new_tokens ({max_new_tokens}) exceeds max_seq_len ({self.max_seq_len})"
+                f"prompt_len ({len(prompt_ids)}) + max_new_tokens ({max_new_tokens}) "
+                f"+ extra ({extra_dspark_room}) exceeds max_seq_len ({self.max_seq_len})"
             )
 
         self.reset_caches()
@@ -2178,8 +2846,17 @@ class DeepSeekV41Flash1214Runner:
         with allow_compiler_frontend("deepseek_v41_flash_generate"), _default_dtype(torch.bfloat16):
             t_pre0 = time.perf_counter()
             prompt_tensor = torch.tensor([prompt_ids], dtype=torch.long)
-            logits = self.forward_step(prompt_tensor, start_pos=0)
+            logits, main_hidden_pre = self._forward_step_full(
+                prompt_tensor,
+                start_pos=0,
+                return_all_logits=False,
+                capture_dspark_hidden=self.use_dspark,
+            )
             next_tok = int(self._sample_next_token(logits, temperature).item())
+            if self.use_dspark:
+                assert self.dspark is not None and main_hidden_pre is not None
+                if int(main_hidden_pre.size(1)) > 1:
+                    self.dspark.seed_prefill(main_hidden_pre[:, :-1, :].contiguous())
             for dev in self.devices:
                 torch.cuda.synchronize(dev)
             prefill_ms = (time.perf_counter() - t_pre0) * 1000.0
@@ -2187,7 +2864,11 @@ class DeepSeekV41Flash1214Runner:
             generated_ids: list[int] = []
             stopped_on_eos = False
             decode_ms_list: list[float] = []
+            decode_tokens_emitted = 0
             cur_pos = len(prompt_ids)
+            last_hidden_step: torch.Tensor | None = (
+                main_hidden_pre[:, -1:, :] if main_hidden_pre is not None else None
+            )
 
             if max_new_tokens > 0:
                 if next_tok == self.cfg.eos_token_id:
@@ -2197,33 +2878,100 @@ class DeepSeekV41Flash1214Runner:
                     if stream_callback is not None:
                         stream_callback(self.tokenizer.decode([next_tok], skip_special_tokens=False))
 
-                while len(generated_ids) < max_new_tokens and not stopped_on_eos:
-                    t_dec0 = time.perf_counter()
-                    step_ids = torch.tensor([[generated_ids[-1]]], dtype=torch.long)
-                    logits = self.forward_step(step_ids, start_pos=cur_pos)
-                    next_tok = int(self._sample_next_token(logits, temperature).item())
-                    for dev in self.devices:
-                        torch.cuda.synchronize(dev)
-                    decode_ms_list.append((time.perf_counter() - t_dec0) * 1000.0)
-                    cur_pos += 1
-                    if next_tok == self.cfg.eos_token_id:
-                        stopped_on_eos = True
-                        break
-                    generated_ids.append(next_tok)
-                    if stream_callback is not None:
-                        stream_callback(self.tokenizer.decode([next_tok], skip_special_tokens=False))
+                if self.use_dspark:
+                    assert self.dspark is not None
+                    while len(generated_ids) < max_new_tokens and not stopped_on_eos:
+                        assert last_hidden_step is not None
+                        t_dec0 = time.perf_counter()
+                        draft = self.dspark.draft_step(
+                            last_hidden_step,
+                            generated_ids[-1],
+                            start_pos=cur_pos - 1,
+                            temperature=temperature,
+                            confidence_threshold=self.dspark_confidence_threshold,
+                        )
+                        snap = _SpecVerifySnapshot(window_slots={}, compressor_states={})
+                        ver_logits, main_hidden_ver = self._forward_step_full(
+                            draft.draft_token_ids,
+                            start_pos=cur_pos,
+                            return_all_logits=True,
+                            capture_dspark_hidden=True,
+                            spec_snapshot=snap,
+                        )
+                        assert main_hidden_ver is not None
+                        ver = self.dspark.verify_draft_and_select(
+                            draft.draft_token_ids,
+                            ver_logits,
+                            draft_logits=draft.draft_logits,
+                            temperature=temperature,
+                        )
+                        n_acc = int(ver.accepted_draft_count)
+                        n_verify_in = int(draft.draft_token_ids.size(1))
+                        self._rollback_spec_snapshot(
+                            snap,
+                            start_pos=cur_pos,
+                            seqlen=n_verify_in,
+                            accepted_len=n_acc + 1,
+                            bsz=1,
+                        )
+                        if n_acc > 0:
+                            self.dspark.advance_kv_cache(main_hidden_ver[:, :n_acc, :], start_pos=cur_pos)
+                        last_hidden_step = main_hidden_ver[:, n_acc : n_acc + 1, :]
+                        cur_pos += int(ver.num_emitted)
+                        for dev in self.devices:
+                            torch.cuda.synchronize(dev)
+                        step_ms = (time.perf_counter() - t_dec0) * 1000.0
+                        decode_ms_list.append(step_ms)
+
+                        emitted_row = ver.emitted_token_ids[0].tolist()
+                        for tok_i in emitted_row:
+                            tok = int(tok_i)
+                            if tok == self.cfg.eos_token_id:
+                                stopped_on_eos = True
+                                break
+                            generated_ids.append(tok)
+                            decode_tokens_emitted += 1
+                            if stream_callback is not None:
+                                stream_callback(self.tokenizer.decode([tok], skip_special_tokens=False))
+                            if len(generated_ids) >= max_new_tokens:
+                                break
+                else:
+                    while len(generated_ids) < max_new_tokens and not stopped_on_eos:
+                        t_dec0 = time.perf_counter()
+                        step_ids = torch.tensor([[generated_ids[-1]]], dtype=torch.long)
+                        logits = self.forward_step(step_ids, start_pos=cur_pos)
+                        next_tok = int(self._sample_next_token(logits, temperature).item())
+                        for dev in self.devices:
+                            torch.cuda.synchronize(dev)
+                        decode_ms_list.append((time.perf_counter() - t_dec0) * 1000.0)
+                        cur_pos += 1
+                        if next_tok == self.cfg.eos_token_id:
+                            stopped_on_eos = True
+                            break
+                        generated_ids.append(next_tok)
+                        decode_tokens_emitted += 1
+                        if stream_callback is not None:
+                            stream_callback(self.tokenizer.decode([next_tok], skip_special_tokens=False))
 
         generated_text = self.tokenizer.decode(generated_ids, skip_special_tokens=False)
         prefill_tok_s = (len(prompt_ids) / (prefill_ms / 1000.0)) if prefill_ms > 0.0 else 0.0
         decode_total_ms = sum(decode_ms_list)
-        decode_ms_per_tok = (decode_total_ms / len(decode_ms_list)) if decode_ms_list else 0.0
-        decode_tok_s = (len(decode_ms_list) / (decode_total_ms / 1000.0)) if decode_total_ms > 0.0 else 0.0
+        decode_tok_count = decode_tokens_emitted if decode_tokens_emitted > 0 else len(decode_ms_list)
+        decode_ms_per_tok = (decode_total_ms / decode_tok_count) if decode_tok_count > 0 else 0.0
+        decode_tok_s = (decode_tok_count / (decode_total_ms / 1000.0)) if decode_total_ms > 0.0 else 0.0
 
         engram_stats = (
             self.engram_prefetcher.stats(sync_h2d=True) if self.engram_prefetcher is not None else None
         )
         moe_stats_per_gpu = {str(dev): cache.stats() for dev, cache in self.moe_caches.items()}
         moe_agg = _aggregate_moe_stats(moe_stats_per_gpu)
+
+        dspark_stats_dict: dict[str, Any] | None = None
+        if self.dspark is not None:
+            st_attr = getattr(self.dspark, "stats", None)
+            st_obj = st_attr() if callable(st_attr) else st_attr
+            if st_obj is not None:
+                dspark_stats_dict = st_obj.to_dict() if hasattr(st_obj, "to_dict") else dict(st_obj)
 
         audit_summary = {
             **self.zero_float_dequant_audit,
@@ -2244,16 +2992,23 @@ class DeepSeekV41Flash1214Runner:
             "stopped_on_eos": stopped_on_eos,
             "weight_mode": self.weight_mode,
             "sub4_bits": self.sub4_bits if self.weight_mode == "sm120_sub4" else None,
+            "sub4_codec": self.resolved_sub4_codec,
+            "use_fwht64": self.use_fwht64,
+            "layer0_mode": self.layer0_mode,
+            "kv_cache_mode": self.kv_cache_mode,
+            "dspark_enabled": self.use_dspark,
             "devices": [str(d) for d in self.devices],
             "load_seconds": round(self.load_seconds, 3),
             "non_expert_gb": round(self.non_expert_bytes_loaded / 1e9, 3),
             "prefill_ms": round(prefill_ms, 2),
             "prefill_tok_s": round(prefill_tok_s, 2),
             "decode_steps": len(decode_ms_list),
+            "decode_tokens_emitted": decode_tokens_emitted,
             "decode_total_ms": round(decode_total_ms, 2),
             "decode_ms_per_tok": round(decode_ms_per_tok, 2),
             "decode_tok_s": round(decode_tok_s, 3),
             "zero_float_dequant_audit": audit_summary,
+            "dspark_stats": dspark_stats_dict,
             "engram_stats": _engram_stats_to_dict(engram_stats),
             "moe_stats_total": moe_agg,
             "moe_stats_per_gpu": {k: v.to_dict() for k, v in moe_stats_per_gpu.items()},
@@ -2263,6 +3018,12 @@ class DeepSeekV41Flash1214Runner:
         if self._closed:
             return
         self._closed = True
+        if self.dspark is not None:
+            try:
+                self.dspark.close()
+            except Exception:
+                pass
+            self.dspark = None
         for cache in self.moe_caches.values():
             try:
                 cache.close()
@@ -2351,11 +3112,13 @@ def _print_report(result: dict[str, Any]) -> None:
     print("DeepSeek-V4.1-Flash-1214 SM 120 Zero-Float-Dequant Run Summary")
     print("=" * 78)
     mode_str = (
-        f"{result['weight_mode']} (sub4_bits={result['sub4_bits']})"
+        f"{result['weight_mode']} (codec={result['sub4_codec']}, fwht64={result['use_fwht64']}, "
+        f"layer0={result['layer0_mode']})"
         if result["weight_mode"] == "sm120_sub4"
         else result["weight_mode"]
     )
     print(f"Weight Mode   : {mode_str}")
+    print(f"KV / DSpark   : kv_cache_mode={result['kv_cache_mode']}, dspark={result['dspark_enabled']}")
     print(f"Devices       : {', '.join(result['devices'])}")
     print(f"Load Time     : {result['load_seconds']:.3f} s (non-expert={result['non_expert_gb']:.3f} GB)")
     print(f"Prompt ({result['prompt_tokens']} tok, {result['thinking_mode']}): {result['prompt']!r}")
@@ -2368,7 +3131,8 @@ def _print_report(result: dict[str, Any]) -> None:
     )
     print(
         f"Decode        : {result['decode_ms_per_tok']:.2f} ms/tok "
-        f"({result['decode_tok_s']:.3f} tok/s over {result['decode_steps']} decode steps)"
+        f"({result['decode_tok_s']:.3f} tok/s over {result['decode_steps']} steps / "
+        f"{result['decode_tokens_emitted']} tokens)"
     )
     za = result.get("zero_float_dequant_audit")
     if za is not None:
@@ -2377,10 +3141,22 @@ def _print_report(result: dict[str, Any]) -> None:
             f"tilelang_imported={str(za['tilelang_imported']).lower()}, "
             f"engram_output_mode={za['engram_output_mode']!r}, "
             f"wo_a_mxfp8_native={str(za['wo_a_mxfp8_native']).lower()}, "
+            f"kv_cache_mode={za['kv_cache_mode']!r}, "
+            f"phase3_codec={za['phase3_codec']!r}, "
             f"kernels_audited={za['kernels_audited']}, "
             f"total_i2f_ptx={za['total_i2f_ptx']}, "
             f"total_f2i_ptx={za['total_f2i_ptx']}, "
             f"total_f32_to_bf16_on_i8_wire={za['total_f32_to_bf16_on_i8_wire']}"
+        )
+    ds = result.get("dspark_stats")
+    if ds is not None:
+        print(
+            f"DSpark MTP    : steps={ds.get('total_draft_steps', 0)}, "
+            f"accepted={ds.get('total_accepted_draft_tokens', 0)}/{ds.get('total_drafted_tokens', 0)} "
+            f"(accept_rate={float(ds.get('acceptance_rate', 0.0)):.3f}, "
+            f"tok/verify={float(ds.get('avg_tokens_per_verify_step', 1.0)):.2f}), "
+            f"draft_ms={float(ds.get('draft_ms_total', 0.0)):.1f}, "
+            f"verify_ms={float(ds.get('verify_ms_total', 0.0)):.1f}"
         )
     eg = result["engram_stats"]
     if eg is not None:
@@ -2454,7 +3230,57 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         choices=(2, 3),
         default=2,
-        help="Bitwidth for --weight-mode sm120_sub4 (2 -> 2.25 bpw, 3 -> 3.25 bpw).",
+        help="Fallback bitwidth for --weight-mode sm120_sub4 when --sub4-codec is unset (2 -> lut2b, 3 -> lut3b).",
+    )
+    p.add_argument(
+        "--sub4-codec",
+        type=str,
+        choices=_ALL_SUB4_CODECS,
+        default=None,
+        help="Phase-3 sub-4-bit MoE expert codec.",
+    )
+    p.add_argument(
+        "--fwht64",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable fused in-register Rademacher FWHT64 rotation for sm120_sub4.",
+    )
+    p.add_argument(
+        "--layer0-mode",
+        type=str,
+        choices=("mxfp4_native", "lut3b", "same"),
+        default="mxfp4_native",
+        help="Layer-0 sensitivity floor in sm120_sub4 mode (default: mxfp4_native).",
+    )
+    p.add_argument(
+        "--sub4-sparse-k",
+        type=int,
+        default=2,
+        help="Outliers per 64-elem block for *_sparse_outlier Phase-3 codecs (default: 2).",
+    )
+    p.add_argument(
+        "--kv-cache-mode",
+        type=str,
+        choices=("nvfp4", "bf16"),
+        default="nvfp4",
+        help="KV cache storage & sparse attention execution mode (default: nvfp4).",
+    )
+    p.add_argument(
+        "--dspark",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable lossless DSpark speculative draft/verify decoding (mtp.0..2, block_size=5).",
+    )
+    p.add_argument(
+        "--dspark-confidence-threshold",
+        type=float,
+        default=None,
+        help="Optional DSpark confidence threshold for truncating draft blocks.",
+    )
+    p.add_argument(
+        "--dspark-ram-offload",
+        action="store_true",
+        help="Keep DSpark mtp.{0,1,2} 128-expert tables in pinned DDR5 (< 1.0 GB VRAM).",
     )
     p.add_argument(
         "--devices",
@@ -2530,6 +3356,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         devices=devices,
         weight_mode=args.weight_mode,
         sub4_bits=args.sub4_bits,
+        sub4_codec=args.sub4_codec,
+        use_fwht64=args.fwht64,
+        layer0_mode=args.layer0_mode,
+        sub4_sparse_k=args.sub4_sparse_k,
+        kv_cache_mode=args.kv_cache_mode,
+        use_dspark=bool(args.dspark),
+        dspark_confidence_threshold=args.dspark_confidence_threshold,
+        dspark_ram_offload=bool(args.dspark_ram_offload),
         vram_expert_gb=args.vram_expert_gb,
         ram_expert_gb=args.ram_expert_gb,
         engram_io_backend=args.engram_io_backend,
