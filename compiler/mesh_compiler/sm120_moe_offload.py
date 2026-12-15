@@ -1801,6 +1801,9 @@ _FP4_E2M1_LUT_VALS: tuple[float, ...] = (
 _RE_1214_EXPERT_TENSOR = re.compile(
     r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.(w1|w3|w2)\.(weight|scale)$"
 )
+_RE_1214_MTP_EXPERT_TENSOR = re.compile(
+    r"^mtp\.(\d+)\.ffn\.experts\.(\d+)\.(w1|w3|w2)\.(weight|scale)$"
+)
 _EXPERT_1214_TENSOR_FIELDS: tuple[str, ...] = (
     "w1.weight",
     "w1.scale",
@@ -1816,6 +1819,21 @@ _AOT_SUB4_VERSION: int = 1
 # codec_digest(16s), w1_nbytes(I), w2_nbytes(I), pad(8x)
 _AOT_SUB4_HEADER_STRUCT = struct.Struct("<8sIIQQ16sII8x")
 assert _AOT_SUB4_HEADER_STRUCT.size == 64
+
+DEFAULT_AOT_CACHE_DIR: Path = Path("/mnt/data/deepseek_v41_aot_sub4")
+_AOT_PAGE_ALIGN: int = 4096
+_AOT_FLAT_MAGIC: bytes = b"M1214FB\x00"
+_AOT_FLAT_VERSION: int = 2
+_AOT_FLAT_FORMAT: str = "sm120_aot_flat_v2"
+_AOT_FLAT_KIND_MAIN: int = 0
+_AOT_FLAT_KIND_MTP: int = 1
+_AOT_FLAT_WM_MXFP4: int = 0
+_AOT_FLAT_WM_SUB4: int = 1
+# 68-byte prefix inside a 4096-byte page-aligned file header:
+# magic(8s), version(I), kind(I), layer_id(I), num_experts(I), weight_mode_code(I),
+# slot_bytes(Q), record_stride_bytes(Q), data_offset_bytes(Q), codec_digest(16s)
+_AOT_FLAT_HDR_STRUCT = struct.Struct("<8sIIIIIQQQ16s")
+assert _AOT_FLAT_HDR_STRUCT.size == 68
 
 
 def _pread_exact_fd(fd: int, nbytes: int, offset: int, path: Path) -> bytes:
@@ -2790,6 +2808,202 @@ class _Sub4SlotLayout:
     codec_digest_hex: str
 
 
+def _mxfp4_layout_digest(lay: _Mxfp4SlotLayout) -> tuple[bytes, str]:
+    payload = json.dumps(
+        {
+            "fmt": "mxfp4_v2",
+            "tensor_offsets": list(lay.tensor_offsets),
+            "tensor_nbytes": list(lay.tensor_nbytes),
+            "tensor_shapes": [list(s) for s in lay.tensor_shapes],
+            "w1_shape": list(lay.w1_shape),
+            "w3_shape": list(lay.w3_shape),
+            "w2_shape": list(lay.w2_shape),
+            "payload_bytes": int(lay.payload_bytes),
+            "slot_bytes": int(lay.slot_bytes),
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    dig = hashlib.sha256(payload).digest()
+    return dig[:16], dig.hex()
+
+
+def _probe_sub4_slot_layout(
+    mxfp4_layout: _Mxfp4SlotLayout,
+    expr: CodecExpr,
+    *,
+    codec_name: str,
+    uses_fwht64: bool,
+    device: torch.device,
+    fwht64_mat: torch.Tensor | None = None,
+) -> _Sub4SlotLayout:
+    w1_sh = mxfp4_layout.w1_shape
+    w3_sh = mxfp4_layout.w3_shape
+    w2_sh = mxfp4_layout.w2_shape
+    dev = require_sm120_cuda(device)
+    eff_mat = (
+        fwht64_mat
+        if fwht64_mat is not None
+        else (
+            _get_fwht64_matrix(dev, int(RAD_FWHT64_BASIS.rad_sign_mask), inverse=False)
+            if uses_fwht64
+            else None
+        )
+    )
+    with torch.cuda.device(dev), allow_compiler_frontend("sm120_moe_offload.probe_sub4"):
+        d1 = torch.full(w1_sh, 0.01, dtype=torch.float32, device=dev)
+        b1, so1 = pack_phase3_sub4_tensor(d1, expr, align_bytes=_ALIGN_BYTES, fwht64_mat=eff_mat)
+        nb1 = int(b1.numel())
+        del d1, b1
+
+        if w3_sh == w1_sh:
+            nb3, so3 = nb1, so1
+        else:
+            d3 = torch.full(w3_sh, 0.01, dtype=torch.float32, device=dev)
+            b3, so3 = pack_phase3_sub4_tensor(d3, expr, align_bytes=_ALIGN_BYTES, fwht64_mat=eff_mat)
+            nb3 = int(b3.numel())
+            del d3, b3
+
+        d2 = torch.full(w2_sh, 0.01, dtype=torch.float32, device=dev)
+        b2, so2 = pack_phase3_sub4_tensor(d2, expr, align_bytes=_ALIGN_BYTES, fwht64_mat=eff_mat)
+        nb2 = int(b2.numel())
+        del d2, b2
+
+    off_w1 = 0
+    off_w3 = _align_up(off_w1 + nb1)
+    off_w2 = _align_up(off_w3 + nb3)
+    slot_bytes = _align_up(off_w2 + nb2)
+    payload_unaligned = (
+        sum(int(sl) for _, _, sl in so1)
+        + sum(int(sl) for _, _, sl in so3)
+        + sum(int(sl) for _, _, sl in so2)
+    )
+    total_elems = (w1_sh[0] * w1_sh[1]) + (w3_sh[0] * w3_sh[1]) + (w2_sh[0] * w2_sh[1])
+    realized_bpe = (8.0 * float(payload_unaligned)) / float(max(1, total_elems))
+
+    _, ortho_steps = _unwrap_ortho_chain(expr)
+    fp_payload = json.dumps(
+        {
+            "fmt": "sub4_v2",
+            "sub4_codec_name": codec_name,
+            "uses_fwht64": bool(uses_fwht64),
+            "ortho_steps": [[int(m), bool(inv)] for m, inv in ortho_steps],
+            "codec": repr(expr),
+            "trit5_sparse_scale_mul": _TRIT5_SPARSE_SCALE_MUL,
+            "lut2b_sparse_levels": list(_LUT2B_SPARSE_LEVELS),
+            "swar_tans_freqs": list(_SWAR_TANS_FREQS),
+            "stream_i8_levels": {str(k): list(v) for k, v in sorted(STREAM_I8_LEVELS.items())},
+            "shapes": [list(w1_sh), list(w3_sh), list(w2_sh)],
+            "offsets": {
+                "w1": [list(t) for t in so1],
+                "w3": [list(t) for t in so3],
+                "w2": [list(t) for t in so2],
+            },
+            "slot_bytes": slot_bytes,
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    digest_full = hashlib.sha256(fp_payload).digest()
+    return _Sub4SlotLayout(
+        codec_expr=expr,
+        sub4_codec_name=codec_name,
+        uses_fwht64=bool(uses_fwht64),
+        proj_offsets={"w1": off_w1, "w3": off_w3, "w2": off_w2},
+        proj_nbytes={"w1": nb1, "w3": nb3, "w2": nb2},
+        proj_stream_offsets={"w1": tuple(so1), "w3": tuple(so3), "w2": tuple(so2)},
+        w1_shape=w1_sh,
+        w3_shape=w3_sh,
+        w2_shape=w2_sh,
+        payload_bytes_unaligned=payload_unaligned,
+        realized_bpe=realized_bpe,
+        slot_bytes=slot_bytes,
+        codec_digest=digest_full[:16],
+        codec_digest_hex=digest_full.hex(),
+    )
+
+
+def pack_aot_flat_layer_header(
+    *,
+    kind: int,
+    layer_id: int,
+    num_experts: int,
+    weight_mode: MoEWeightMode,
+    slot_bytes: int,
+    record_stride_bytes: int,
+    data_offset_bytes: int,
+    codec_digest: bytes,
+) -> bytes:
+    """Build a 4096-byte page-aligned binary header for a flat AOT layer file."""
+    if len(codec_digest) != 16:
+        raise ValueError(f"codec_digest must be 16 bytes, got {len(codec_digest)}")
+    if data_offset_bytes < _AOT_PAGE_ALIGN or (data_offset_bytes % _AOT_PAGE_ALIGN) != 0:
+        raise ValueError(f"data_offset_bytes must be a positive multiple of {_AOT_PAGE_ALIGN}, got {data_offset_bytes}")
+    if record_stride_bytes < slot_bytes or (record_stride_bytes % _AOT_PAGE_ALIGN) != 0:
+        raise ValueError(
+            f"record_stride_bytes={record_stride_bytes} must be >= slot_bytes={slot_bytes} "
+            f"and divisible by {_AOT_PAGE_ALIGN}"
+        )
+    wm_code = _AOT_FLAT_WM_MXFP4 if weight_mode == "mxfp4_native" else _AOT_FLAT_WM_SUB4
+    prefix = _AOT_FLAT_HDR_STRUCT.pack(
+        _AOT_FLAT_MAGIC,
+        _AOT_FLAT_VERSION,
+        int(kind),
+        int(layer_id),
+        int(num_experts),
+        int(wm_code),
+        int(slot_bytes),
+        int(record_stride_bytes),
+        int(data_offset_bytes),
+        bytes(codec_digest),
+    )
+    return prefix + bytes(data_offset_bytes - len(prefix))
+
+
+def _validate_aot_flat_header_fd(
+    fd: int,
+    path: Path,
+    *,
+    expected_kind: int,
+    expected_layer: int,
+    expected_num_experts: int,
+    expected_weight_mode: MoEWeightMode,
+    expected_slot_bytes: int,
+    expected_record_stride: int,
+    expected_data_offset: int,
+    expected_codec_digest: bytes,
+) -> int:
+    fsize = int(os.fstat(fd).st_size)
+    min_size = int(expected_data_offset) + int(expected_num_experts) * int(expected_record_stride)
+    if fsize < min_size:
+        raise ValueError(
+            f"Truncated flat AOT file {path}: file_size={fsize} < expected {min_size}"
+        )
+    hdr_raw = _pread_exact_fd(fd, _AOT_FLAT_HDR_STRUCT.size, 0, path)
+    magic, ver, kind, lid, nexp, wm_code, sb, rstride, doff, dig = _AOT_FLAT_HDR_STRUCT.unpack(hdr_raw)
+    exp_wm_code = _AOT_FLAT_WM_MXFP4 if expected_weight_mode == "mxfp4_native" else _AOT_FLAT_WM_SUB4
+    if (
+        magic != _AOT_FLAT_MAGIC
+        or ver != _AOT_FLAT_VERSION
+        or kind != expected_kind
+        or lid != expected_layer
+        or nexp != expected_num_experts
+        or wm_code != exp_wm_code
+        or sb != expected_slot_bytes
+        or rstride != expected_record_stride
+        or doff != expected_data_offset
+        or dig != expected_codec_digest
+    ):
+        raise ValueError(
+            f"Corrupted or mismatched flat AOT header in {path}: "
+            f"got (magic={magic!r}, ver={ver}, kind={kind}, layer={lid}, nexp={nexp}, wm={wm_code}, "
+            f"slot={sb}, stride={rstride}, doff={doff}, digest={dig.hex()}), "
+            f"expected (magic={_AOT_FLAT_MAGIC!r}, ver={_AOT_FLAT_VERSION}, kind={expected_kind}, "
+            f"layer={expected_layer}, nexp={expected_num_experts}, wm={exp_wm_code}, "
+            f"slot={expected_slot_bytes}, stride={expected_record_stride}, doff={expected_data_offset}, "
+            f"digest={expected_codec_digest.hex()})"
+        )
+    return fsize
+
+
 class _Safetensors1214ExpertIndex:
     """Zero-copy safetensors routed-expert indexer reading ONLY shard 8B+JSON headers once."""
 
@@ -2803,6 +3017,7 @@ class _Safetensors1214ExpertIndex:
         shard_fds: list[int],
         entries: dict[tuple[int, int], tuple[tuple[int, int, int, int], ...]],
         mxfp4_layout: _Mxfp4SlotLayout,
+        key_prefix: Literal["layers", "mtp"] = "layers",
     ) -> None:
         self.checkpoint_dir = checkpoint_dir
         self.layers = layers
@@ -2812,6 +3027,7 @@ class _Safetensors1214ExpertIndex:
         # (layer, expert_id) -> 6 tuples of (shard_idx, fd, abs_data_offset, nbytes)
         self.entries = entries
         self.mxfp4_layout = mxfp4_layout
+        self.key_prefix: Literal["layers", "mtp"] = key_prefix
         self._closed = False
 
     @classmethod
@@ -2820,7 +3036,11 @@ class _Safetensors1214ExpertIndex:
         checkpoint_dir: str | Path,
         *,
         layers: Sequence[int] | None = None,
+        key_prefix: Literal["layers", "mtp"] = "layers",
     ) -> _Safetensors1214ExpertIndex:
+        if key_prefix not in ("layers", "mtp"):
+            raise ValueError(f"key_prefix must be 'layers' or 'mtp', got {key_prefix!r}")
+        rx_tensor = _RE_1214_EXPERT_TENSOR if key_prefix == "layers" else _RE_1214_MTP_EXPERT_TENSOR
         root = Path(checkpoint_dir).expanduser().resolve()
         if not root.is_dir():
             raise FileNotFoundError(f"DeepSeek-V4.1-Flash-1214 checkpoint directory not found: {root}")
@@ -2843,14 +3063,15 @@ class _Safetensors1214ExpertIndex:
             try:
                 cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
                 tc = cfg_obj.get("text_config", cfg_obj) if isinstance(cfg_obj, dict) else {}
-                if isinstance(tc, dict) and "n_routed_experts" in tc:
-                    expected_n_experts = int(tc["n_routed_experts"])
+                cfg_exp_key = "n_routed_experts" if key_prefix == "layers" else "dspark_n_routed_experts"
+                if isinstance(tc, dict) and cfg_exp_key in tc:
+                    expected_n_experts = int(tc[cfg_exp_key])
             except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
                 raise ValueError(f"Failed to parse {cfg_path}: {exc}") from exc
 
         discovered: dict[int, dict[int, dict[str, str]]] = {}
         for tkey, shard_rel in weight_map.items():
-            m = _RE_1214_EXPERT_TENSOR.match(str(tkey))
+            m = rx_tensor.match(str(tkey))
             if m is None:
                 continue
             li, ei = int(m.group(1)), int(m.group(2))
@@ -2860,7 +3081,7 @@ class _Safetensors1214ExpertIndex:
             discovered.setdefault(li, {}).setdefault(ei, {})[field_nm] = shard_rel
 
         if not discovered:
-            raise ValueError(f"No routed MoE expert tensors found in {index_path}")
+            raise ValueError(f"No routed MoE expert tensors (prefix={key_prefix!r}) found in {index_path}")
 
         if layers is None:
             active_layers = tuple(sorted(discovered.keys()))
@@ -2954,7 +3175,7 @@ class _Safetensors1214ExpertIndex:
                     shapes_list: list[tuple[int, int]] = []
                     nbytes_list: list[int] = []
                     for f_idx, field_nm in enumerate(_EXPERT_1214_TENSOR_FIELDS):
-                        tkey = f"layers.{li}.ffn.experts.{ei}.{field_nm}"
+                        tkey = f"{key_prefix}.{li}.ffn.experts.{ei}.{field_nm}"
                         srel = fmap[field_nm]
                         s_idx = shard_idx_by_rel[srel]
                         fd = shard_fds[s_idx]
@@ -3066,6 +3287,7 @@ class _Safetensors1214ExpertIndex:
             shard_fds=shard_fds,
             entries=entries,
             mxfp4_layout=mxfp4_layout,
+            key_prefix=key_prefix,
         )
 
     @property
@@ -3088,6 +3310,544 @@ class _Safetensors1214ExpertIndex:
             self.close()
         except Exception:
             pass
+
+
+@dataclass(frozen=True)
+class _AotLayerFile:
+    layer_id: int
+    kind: int
+    path: Path
+    fd: int
+    weight_mode: MoEWeightMode
+    codec_name: str
+    uses_fwht64: bool
+    sparse_k: int
+    num_experts: int
+    slot_bytes: int
+    record_stride_bytes: int
+    data_offset_bytes: int
+    file_size_bytes: int
+    codec_digest: bytes
+    codec_digest_hex: str
+    realized_bpe: float
+    expert_spans: tuple[tuple[int, int], ...]  # eid -> (file_offset, size)
+
+
+def load_aot_manifest(aot_cache_dir: str | Path) -> dict[str, Any]:
+    """Load and structurally validate ``manifest.json`` from a flat AOT sub-4 directory."""
+    root = Path(aot_cache_dir).expanduser().resolve()
+    mpath = root / "manifest.json"
+    if not mpath.is_file():
+        raise FileNotFoundError(f"Missing AOT manifest.json in {root}")
+    try:
+        obj = json.loads(mpath.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Failed to parse AOT manifest {mpath}: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise ValueError(f"AOT manifest {mpath} must be a JSON object")
+    if obj.get("format") != _AOT_FLAT_FORMAT or int(obj.get("version", -1)) != _AOT_FLAT_VERSION:
+        raise ValueError(
+            f"Unsupported AOT manifest format/version in {mpath}: "
+            f"format={obj.get('format')!r}, version={obj.get('version')!r} "
+            f"(expected format={_AOT_FLAT_FORMAT!r}, version={_AOT_FLAT_VERSION})"
+        )
+    if not isinstance(obj.get("layers"), dict):
+        raise ValueError(f"AOT manifest {mpath} missing 'layers' object")
+    return obj
+
+
+class AotFlatExpertArchive:
+    """CPU-side reader for page-aligned per-layer flat binary AOT sub-4 / MXFP4 expert archives.
+
+    Used directly by both ``Safetensors1214MoECache`` (zero-quantization ``io_uring``/``pread``
+    direct into pinned DDR5) and Wave 2 ``RemoteSafetensorsWeightServer`` (streaming pre-packed
+    sub-4 expert blobs over dual-rail TCP to ``ws-1`` without re-packing).
+    """
+
+    def __init__(
+        self,
+        *,
+        root_dir: Path,
+        manifest_path: Path,
+        manifest: dict[str, Any],
+        layer_files: dict[int, _AotLayerFile],
+        mtp_files: dict[int, _AotLayerFile],
+    ) -> None:
+        self.root_dir = root_dir
+        self.manifest_path = manifest_path
+        self._manifest = manifest
+        self._layers = layer_files
+        self._mtp_layers = mtp_files
+        self._closed = False
+
+    @classmethod
+    def open(
+        cls,
+        aot_cache_dir: str | Path,
+        *,
+        layers: Sequence[int] | None = None,
+        include_mtp: bool = False,
+    ) -> AotFlatExpertArchive:
+        root = Path(aot_cache_dir).expanduser().resolve()
+        mpath = root / "manifest.json"
+        manifest = load_aot_manifest(root)
+
+        allowed_layers = {int(l) for l in layers} if layers is not None else None
+        opened_fds: list[int] = []
+        layer_files: dict[int, _AotLayerFile] = {}
+        mtp_files: dict[int, _AotLayerFile] = {}
+
+        def _open_section(
+            raw_map: Mapping[str, Any],
+            *,
+            kind: int,
+            filter_ids: set[int] | None,
+            dst: dict[int, _AotLayerFile],
+        ) -> None:
+            for k_str, entry in raw_map.items():
+                lid = int(k_str)
+                if filter_ids is not None and lid not in filter_ids:
+                    continue
+                if not isinstance(entry, dict):
+                    raise ValueError(f"Invalid manifest entry for layer {lid} in {mpath}")
+                rel_file = str(entry.get("file", ""))
+                if not rel_file:
+                    raise ValueError(f"Missing 'file' for layer {lid} in {mpath}")
+                fpath = (root / rel_file).resolve()
+                if not fpath.is_file():
+                    raise FileNotFoundError(f"Missing flat AOT binary file {fpath} referenced by {mpath}")
+                wm = str(entry.get("weight_mode", ""))
+                if wm not in ("mxfp4_native", "sm120_sub4"):
+                    raise ValueError(f"Invalid weight_mode={wm!r} for layer {lid} in {mpath}")
+                nexp = int(entry["num_experts"])
+                slot_b = int(entry["slot_bytes"])
+                rstride = int(entry["record_stride_bytes"])
+                doff = int(entry["data_offset_bytes"])
+                dig_hex = str(entry["codec_digest_hex"])
+                dig_bytes = bytes.fromhex(dig_hex)[:16]
+                if len(dig_bytes) != 16:
+                    raise ValueError(f"Invalid codec_digest_hex={dig_hex!r} for layer {lid} in {mpath}")
+
+                fd = os.open(str(fpath), os.O_RDONLY)
+                opened_fds.append(fd)
+                fsize = _validate_aot_flat_header_fd(
+                    fd,
+                    fpath,
+                    expected_kind=kind,
+                    expected_layer=lid,
+                    expected_num_experts=nexp,
+                    expected_weight_mode=wm,  # type: ignore[arg-type]
+                    expected_slot_bytes=slot_b,
+                    expected_record_stride=rstride,
+                    expected_data_offset=doff,
+                    expected_codec_digest=dig_bytes,
+                )
+
+                raw_exps = entry.get("experts")
+                if isinstance(raw_exps, list) and len(raw_exps) == nexp:
+                    spans_list: list[tuple[int, int]] = [(0, 0)] * nexp
+                    seen = [False] * nexp
+                    for rec in raw_exps:
+                        eid = int(rec["expert_id"])
+                        eoff = int(rec["offset"])
+                        esz = int(rec["size"])
+                        if not (0 <= eid < nexp) or seen[eid]:
+                            raise ValueError(f"Invalid or duplicate expert_id={eid} in {mpath} layer {lid}")
+                        if eoff < doff or esz != slot_b or eoff + esz > fsize:
+                            raise ValueError(
+                                f"Out-of-bounds expert span (eid={eid}, off={eoff}, size={esz}) in {fpath}"
+                            )
+                        spans_list[eid] = (eoff, esz)
+                        seen[eid] = True
+                    spans = tuple(spans_list)
+                else:
+                    spans = tuple((doff + e * rstride, slot_b) for e in range(nexp))
+
+                dst[lid] = _AotLayerFile(
+                    layer_id=lid,
+                    kind=kind,
+                    path=fpath,
+                    fd=fd,
+                    weight_mode=wm,  # type: ignore[arg-type]
+                    codec_name=str(entry.get("codec", wm)),
+                    uses_fwht64=bool(entry.get("fwht64", False)),
+                    sparse_k=int(entry.get("sparse_k", 0)),
+                    num_experts=nexp,
+                    slot_bytes=slot_b,
+                    record_stride_bytes=rstride,
+                    data_offset_bytes=doff,
+                    file_size_bytes=fsize,
+                    codec_digest=dig_bytes,
+                    codec_digest_hex=dig_hex,
+                    realized_bpe=float(entry.get("realized_bpe", 0.0)),
+                    expert_spans=spans,
+                )
+
+        try:
+            _open_section(manifest["layers"], kind=_AOT_FLAT_KIND_MAIN, filter_ids=allowed_layers, dst=layer_files)
+            if include_mtp and isinstance(manifest.get("mtp_layers"), dict):
+                _open_section(manifest["mtp_layers"], kind=_AOT_FLAT_KIND_MTP, filter_ids=None, dst=mtp_files)
+        except Exception:
+            for fd in opened_fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+
+        return cls(
+            root_dir=root,
+            manifest_path=mpath,
+            manifest=manifest,
+            layer_files=layer_files,
+            mtp_files=mtp_files,
+        )
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("AotFlatExpertArchive has been closed")
+
+    @property
+    def manifest(self) -> dict[str, Any]:
+        return self._manifest
+
+    @property
+    def codec(self) -> str:
+        return str(self._manifest.get("codec", self._manifest.get("sub4_codec", "")))
+
+    @property
+    def sub4_sparse_k(self) -> int:
+        return int(self._manifest.get("sub4_sparse_k", 0))
+
+    @property
+    def fwht64(self) -> bool:
+        return bool(self._manifest.get("fwht64", False))
+
+    @property
+    def layer0_mode(self) -> str:
+        return str(self._manifest.get("layer0_mode", "same"))
+
+    @property
+    def protected_layers(self) -> tuple[int, ...]:
+        raw = self._manifest.get("protected_layers") or ()
+        return tuple(int(l) for l in raw)
+
+    @property
+    def layers(self) -> tuple[int, ...]:
+        return tuple(sorted(self._layers.keys()))
+
+    @property
+    def mtp_layers(self) -> tuple[int, ...]:
+        return tuple(sorted(self._mtp_layers.keys()))
+
+    def has_layer(self, layer: int) -> bool:
+        return int(layer) in self._layers
+
+    def has_expert(self, layer: int, eid: int) -> bool:
+        lf = self._layers.get(int(layer))
+        return lf is not None and (0 <= int(eid) < lf.num_experts)
+
+    def has_mtp_layer(self, stage: int) -> bool:
+        return int(stage) in self._mtp_layers
+
+    def has_mtp_expert(self, stage: int, eid: int) -> bool:
+        lf = self._mtp_layers.get(int(stage))
+        return lf is not None and (0 <= int(eid) < lf.num_experts)
+
+    def layer_info(self, layer: int) -> _AotLayerFile:
+        self._check_open()
+        li = int(layer)
+        lf = self._layers.get(li)
+        if lf is None:
+            raise KeyError(f"Layer {li} not present in AOT archive {self.root_dir} (available: {self.layers})")
+        return lf
+
+    def layer_meta(self, layer: int) -> dict[str, Any]:
+        lf = self.layer_info(layer)
+        return {
+            "layer": lf.layer_id,
+            "file": lf.path.name,
+            "weight_mode": lf.weight_mode,
+            "codec": lf.codec_name,
+            "fwht64": lf.uses_fwht64,
+            "sparse_k": lf.sparse_k,
+            "num_experts": lf.num_experts,
+            "slot_bytes": lf.slot_bytes,
+            "record_stride_bytes": lf.record_stride_bytes,
+            "data_offset_bytes": lf.data_offset_bytes,
+            "codec_digest_hex": lf.codec_digest_hex,
+            "realized_bpe": lf.realized_bpe,
+        }
+
+    def expert_file_span(self, layer: int, eid: int) -> tuple[int, int, int]:
+        """Return ``(fd, file_offset, slot_bytes)`` for zero-copy ``io_uring``/``pread``."""
+        lf = self.layer_info(layer)
+        ei = int(eid)
+        if not (0 <= ei < lf.num_experts):
+            raise KeyError(f"Expert (layer={lf.layer_id}, eid={ei}) out of range [0, {lf.num_experts})")
+        off, sz = lf.expert_spans[ei]
+        return (lf.fd, off, sz)
+
+    def mtp_expert_file_span(self, stage: int, eid: int) -> tuple[int, int, int]:
+        self._check_open()
+        si = int(stage)
+        lf = self._mtp_layers.get(si)
+        if lf is None:
+            raise KeyError(f"MTP stage {si} not present in AOT archive {self.root_dir} (available: {self.mtp_layers})")
+        ei = int(eid)
+        if not (0 <= ei < lf.num_experts):
+            raise KeyError(f"MTP expert (stage={si}, eid={ei}) out of range [0, {lf.num_experts})")
+        off, sz = lf.expert_spans[ei]
+        return (lf.fd, off, sz)
+
+    def _read_from_lf(self, lf: _AotLayerFile, eid: int, *, offset: int = 0, nbytes: int | None = None) -> bytes:
+        ei = int(eid)
+        if not (0 <= ei < lf.num_experts):
+            raise KeyError(f"Expert (layer={lf.layer_id}, eid={ei}) out of range [0, {lf.num_experts})")
+        base_off, slot_sz = lf.expert_spans[ei]
+        rel_off = int(offset)
+        read_len = (slot_sz - rel_off) if nbytes is None else int(nbytes)
+        if rel_off < 0 or read_len < 0 or rel_off + read_len > slot_sz:
+            raise ValueError(
+                f"Invalid byte slice [{rel_off}, {rel_off + read_len}) for expert "
+                f"(layer={lf.layer_id}, eid={ei}, slot_bytes={slot_sz})"
+            )
+        if read_len == 0:
+            return b""
+        return _pread_exact_fd(lf.fd, read_len, base_off + rel_off, lf.path)
+
+    def read_aot_expert_bytes(
+        self,
+        layer: int,
+        eid: int,
+        *,
+        offset: int = 0,
+        nbytes: int | None = None,
+    ) -> bytes:
+        """Read pre-packed flat AOT expert bytes (full slot or slice) for Wave 2 weight streaming."""
+        lf = self.layer_info(layer)
+        return self._read_from_lf(lf, eid, offset=offset, nbytes=nbytes)
+
+    def read_aot_mtp_expert_bytes(
+        self,
+        stage: int,
+        eid: int,
+        *,
+        offset: int = 0,
+        nbytes: int | None = None,
+    ) -> bytes:
+        """Read pre-packed flat AOT MTP expert bytes (full slot or slice)."""
+        self._check_open()
+        si = int(stage)
+        lf = self._mtp_layers.get(si)
+        if lf is None:
+            raise KeyError(f"MTP stage {si} not present in AOT archive {self.root_dir}")
+        return self._read_from_lf(lf, eid, offset=offset, nbytes=nbytes)
+
+    def read_aot_expert_into(
+        self,
+        layer: int,
+        eid: int,
+        dst_ptr: int,
+        *,
+        offset: int = 0,
+        nbytes: int | None = None,
+        io_backend: _MoEIoUringBackend | _MoEPreadBackend | None = None,
+    ) -> int:
+        """Read pre-packed AOT expert bytes directly into host memory at ``dst_ptr`` (zero copy)."""
+        lf = self.layer_info(layer)
+        ei = int(eid)
+        if not (0 <= ei < lf.num_experts):
+            raise KeyError(f"Expert (layer={lf.layer_id}, eid={ei}) out of range [0, {lf.num_experts})")
+        base_off, slot_sz = lf.expert_spans[ei]
+        rel_off = int(offset)
+        read_len = (slot_sz - rel_off) if nbytes is None else int(nbytes)
+        if rel_off < 0 or read_len < 0 or rel_off + read_len > slot_sz:
+            raise ValueError(
+                f"Invalid byte slice [{rel_off}, {rel_off + read_len}) for expert "
+                f"(layer={lf.layer_id}, eid={ei}, slot_bytes={slot_sz})"
+            )
+        if read_len == 0:
+            return 0
+        if io_backend is not None:
+            io_backend.read_batch([(lf.fd, base_off + rel_off, read_len, 0)], int(dst_ptr))
+        else:
+            raw = _pread_exact_fd(lf.fd, read_len, base_off + rel_off, lf.path)
+            ctypes.memmove(int(dst_ptr), raw, read_len)
+        return read_len
+
+    def export_meta_dict(self) -> dict[str, Any]:
+        """Return compact JSON-serializable manifest metadata for ``RemoteSafetensorsWeightServer``."""
+        self._check_open()
+        return {
+            "format": _AOT_FLAT_FORMAT,
+            "version": _AOT_FLAT_VERSION,
+            "codec": self.codec,
+            "sub4_sparse_k": self.sub4_sparse_k,
+            "fwht64": self.fwht64,
+            "layer0_mode": self.layer0_mode,
+            "protected_layers": list(self.protected_layers),
+            "mxfp4_layout": self._manifest.get("mxfp4_layout"),
+            "sub4_layout": self._manifest.get("sub4_layout"),
+            "protected_sub4_layout": self._manifest.get("protected_sub4_layout"),
+            "layers": {str(l): self.layer_meta(l) for l in self.layers},
+            "mtp_layers": {
+                str(s): {
+                    "stage": lf.layer_id,
+                    "file": lf.path.name,
+                    "weight_mode": lf.weight_mode,
+                    "codec": lf.codec_name,
+                    "fwht64": lf.uses_fwht64,
+                    "sparse_k": lf.sparse_k,
+                    "num_experts": lf.num_experts,
+                    "slot_bytes": lf.slot_bytes,
+                    "record_stride_bytes": lf.record_stride_bytes,
+                    "data_offset_bytes": lf.data_offset_bytes,
+                    "codec_digest_hex": lf.codec_digest_hex,
+                    "realized_bpe": lf.realized_bpe,
+                }
+                for s, lf in sorted(self._mtp_layers.items())
+            },
+        }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for d in (self._layers, self._mtp_layers):
+            for lf in d.values():
+                try:
+                    os.close(lf.fd)
+                except OSError:
+                    pass
+            d.clear()
+
+    def __enter__(self) -> AotFlatExpertArchive:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def read_aot_expert_bytes(
+    source: str | Path | AotFlatExpertArchive | Safetensors1214MoECache,
+    layer: int,
+    eid: int,
+    *,
+    offset: int = 0,
+    nbytes: int | None = None,
+) -> bytes:
+    """Read pre-packed AOT expert bytes from a path, ``AotFlatExpertArchive``, or ``Safetensors1214MoECache``."""
+    if isinstance(source, AotFlatExpertArchive):
+        return source.read_aot_expert_bytes(layer, eid, offset=offset, nbytes=nbytes)
+    if isinstance(source, Safetensors1214MoECache):
+        return source.read_aot_expert_bytes(layer, eid, offset=offset, nbytes=nbytes)
+    with AotFlatExpertArchive.open(source, layers=(int(layer),)) as arch:
+        return arch.read_aot_expert_bytes(layer, eid, offset=offset, nbytes=nbytes)
+
+
+@dataclass(frozen=True)
+class GpuMoESlabInfo:
+    """Zero-copy GPU VRAM slab pointers, byte strides, and ``expert_to_slot`` table for grouped indirect MoE."""
+
+    layer: int
+    weight_mode: MoEWeightMode
+    num_vram_slots: int
+    slot_stride_bytes: int
+    vram_arena: torch.Tensor
+    vram_base_ptr: int
+    expert_to_slot: torch.Tensor  # [n_routed_experts] int32 on GPU (-1 = absent, 0..num_vram_slots-1 = slot)
+    w1_shape: tuple[int, int]
+    w3_shape: tuple[int, int]
+    w2_shape: tuple[int, int]
+    w1_base_ptr: int
+    w3_base_ptr: int
+    w2_base_ptr: int
+    w1_scale_base_ptr: int
+    w3_scale_base_ptr: int
+    w2_scale_base_ptr: int
+    # MXFP4 exact byte offsets inside a slot (0 for sm120_sub4)
+    w1_weight_offset: int = 0
+    w1_scale_offset: int = 0
+    w3_weight_offset: int = 0
+    w3_scale_offset: int = 0
+    w2_weight_offset: int = 0
+    w2_scale_offset: int = 0
+    # Sub-4 exact projection offsets, stream offsets, and per-stream base pointers
+    w1_blob_offset: int = 0
+    w3_blob_offset: int = 0
+    w2_blob_offset: int = 0
+    w1_stream_offsets: tuple[tuple[str, int, int], ...] = ()
+    w3_stream_offsets: tuple[tuple[str, int, int], ...] = ()
+    w2_stream_offsets: tuple[tuple[str, int, int], ...] = ()
+    w1_stream_ptrs: Mapping[str, int] | None = None
+    w3_stream_ptrs: Mapping[str, int] | None = None
+    w2_stream_ptrs: Mapping[str, int] | None = None
+    codec_expr: CodecExpr | None = None
+    sub4_codec_name: str | None = None
+    uses_fwht64: bool = False
+    is_protected: bool = False
+
+
+@dataclass(frozen=True)
+class GpuMoERoutingResult:
+    """Result of ``Safetensors1214MoECache.ensure_experts_for_gpu_routing(...)``."""
+
+    slab: GpuMoESlabInfo
+    all_hit_vram: bool
+    had_cpu_sync: bool
+    staged_expert_ids: tuple[int, ...] = ()
+    all_range_resident: bool = False
+
+    @property
+    def expert_to_slot(self) -> torch.Tensor:
+        return self.slab.expert_to_slot
+
+    @property
+    def vram_arena(self) -> torch.Tensor:
+        return self.slab.vram_arena
+
+    @property
+    def vram_base_ptr(self) -> int:
+        return self.slab.vram_base_ptr
+
+    @property
+    def slot_stride_bytes(self) -> int:
+        return self.slab.slot_stride_bytes
+
+    @property
+    def weight_mode(self) -> MoEWeightMode:
+        return self.slab.weight_mode
+
+    @property
+    def w1_base_ptr(self) -> int:
+        return self.slab.w1_base_ptr
+
+    @property
+    def w3_base_ptr(self) -> int:
+        return self.slab.w3_base_ptr
+
+    @property
+    def w2_base_ptr(self) -> int:
+        return self.slab.w2_base_ptr
+
+    @property
+    def w1_scale_base_ptr(self) -> int:
+        return self.slab.w1_scale_base_ptr
+
+    @property
+    def w3_scale_base_ptr(self) -> int:
+        return self.slab.w3_scale_base_ptr
+
+    @property
+    def w2_scale_base_ptr(self) -> int:
+        return self.slab.w2_scale_base_ptr
 
 
 @dataclass(frozen=True)
@@ -3288,6 +4048,10 @@ class Safetensors1214MoECacheStats:
         tot = self.total_requests
         return (float(self.ssd_misses) / float(tot)) if tot > 0 else 0.0
 
+    @property
+    def sub4_quant_s(self) -> float:
+        return float(self.sub4_quant_ms) / 1000.0
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "vram_hits": self.vram_hits,
@@ -3313,6 +4077,7 @@ class Safetensors1214MoECacheStats:
             "aot_cache_hits": self.aot_cache_hits,
             "aot_cache_writes": self.aot_cache_writes,
             "sub4_quant_ms": self.sub4_quant_ms,
+            "sub4_quant_s": self.sub4_quant_s,
             "prefetch_vram_hits": self.prefetch_vram_hits,
             "prefetch_ram_hits": self.prefetch_ram_hits,
             "prefetch_ssd_misses": self.prefetch_ssd_misses,
@@ -3605,19 +4370,76 @@ class Safetensors1214MoECache:
                 self._num_ram_slots = 0
 
             self._aot_dir: Path | None = None
-            if aot_cache_dir is not None and self.weight_mode == "sm120_sub4" and active_bulk_layers:
-                assert self._sub4_layout is not None
-                codec_tag = re.sub(r"[^a-zA-Z0-9_.-]+", "_", self._sub4_layout.sub4_codec_name or "custom")
-                fwht_tag = "fwht64" if self._sub4_layout.uses_fwht64 else "nofwht"
-                self._aot_dir = (
-                    Path(aot_cache_dir).expanduser().resolve()
-                    / f"sub4_{codec_tag}_{fwht_tag}_{self._sub4_layout.codec_digest_hex[:16]}"
-                )
-                self._aot_dir.mkdir(parents=True, exist_ok=True)
+            self._flat_aot: AotFlatExpertArchive | None = None
+            self._mxfp4_digest, self._mxfp4_digest_hex = _mxfp4_layout_digest(self._mxfp4_layout)
+            if aot_cache_dir is not None and active_bulk_layers:
+                aot_root = Path(aot_cache_dir).expanduser().resolve()
+                manifest_path = aot_root / "manifest.json"
+                if manifest_path.is_file():
+                    flat_arch = AotFlatExpertArchive.open(aot_root, layers=active_bulk_layers)
+                    try:
+                        exp_digest = (
+                            self._sub4_layout.codec_digest
+                            if self.weight_mode == "sm120_sub4"
+                            else self._mxfp4_digest
+                        )
+                        assert exp_digest is not None
+                        for lid in flat_arch.layers:
+                            lf = flat_arch.layer_info(lid)
+                            if lf.weight_mode != self.weight_mode:
+                                raise ValueError(
+                                    f"Flat AOT manifest mismatch at {aot_root} layer {lid}: "
+                                    f"manifest has weight_mode={lf.weight_mode!r}, requested {self.weight_mode!r}"
+                                )
+                            if lf.num_experts != self._index.num_experts:
+                                raise ValueError(
+                                    f"Flat AOT manifest mismatch at {aot_root} layer {lid}: "
+                                    f"num_experts={lf.num_experts}, expected {self._index.num_experts}"
+                                )
+                            if lf.slot_bytes != self._slot_bytes or lf.codec_digest != exp_digest:
+                                raise ValueError(
+                                    f"Flat AOT manifest codec/layout mismatch at {aot_root} layer {lid}: "
+                                    f"manifest=(codec={lf.codec_name!r}, fwht64={lf.uses_fwht64}, "
+                                    f"sparse_k={lf.sparse_k}, slot_bytes={lf.slot_bytes}, "
+                                    f"digest={lf.codec_digest.hex()}), requested=(weight_mode={self.weight_mode!r}, "
+                                    f"codec={self._sub4_codec_name!r}, fwht64={self._uses_fwht64}, "
+                                    f"slot_bytes={self._slot_bytes}, digest={exp_digest.hex()})"
+                                )
+                        if not flat_arch.layers and self.weight_mode == "sm120_sub4":
+                            assert self._sub4_layout is not None
+                            m_sub4 = flat_arch.manifest.get("sub4_layout")
+                            if isinstance(m_sub4, dict):
+                                m_dig = str(m_sub4.get("codec_digest_hex", ""))[:32]
+                                if m_dig and m_dig != self._sub4_layout.codec_digest.hex():
+                                    raise ValueError(
+                                        f"Flat AOT manifest codec mismatch at {aot_root}: "
+                                        f"manifest codec={flat_arch.codec!r} fwht64={flat_arch.fwht64} "
+                                        f"sparse_k={flat_arch.sub4_sparse_k} does not match requested "
+                                        f"codec={self._sub4_codec_name!r} fwht64={self._uses_fwht64}"
+                                    )
+                    except Exception:
+                        flat_arch.close()
+                        raise
+                    self._flat_aot = flat_arch
+                elif self.weight_mode == "sm120_sub4":
+                    assert self._sub4_layout is not None
+                    codec_tag = re.sub(r"[^a-zA-Z0-9_.-]+", "_", self._sub4_layout.sub4_codec_name or "custom")
+                    fwht_tag = "fwht64" if self._sub4_layout.uses_fwht64 else "nofwht"
+                    self._aot_dir = (
+                        aot_root / f"sub4_{codec_tag}_{fwht_tag}_{self._sub4_layout.codec_digest_hex[:16]}"
+                    )
+                    self._aot_dir.mkdir(parents=True, exist_ok=True)
 
             # Pre-allocate single contiguous VRAM arena and single page-locked pinned DDR5 slab.
             self._vram_mxfp4_slices: list[tuple[torch.Tensor, ...]] = []
             self._vram_sub4_slices: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor]]] = []
+            self._active_bulk_layers: tuple[int, ...] = tuple(active_bulk_layers)
+            self._slot_table_n_layers: int = (max(self._index.layers) + 1) if self._index.layers else 0
+            self._expert_to_slot_gpu: torch.Tensor | None = None
+            self._expert_to_slot_gpu_ptr: int = 0
+            self._expert_to_slot_row_elems: int = int(self._index.num_experts)
+            self._slab_info_cache: dict[int, GpuMoESlabInfo] = {}
+            self._routing_idx_pin: torch.Tensor | None = None
             if self._num_vram_slots > 0:
                 with torch.cuda.device(self.device), allow_compiler_frontend("sm120_moe_offload.alloc_arenas"):
                     self._vram_arena: torch.Tensor = torch.empty(
@@ -3625,6 +4447,13 @@ class Safetensors1214MoECache:
                         dtype=torch.uint8,
                         device=self.device,
                     )
+                    self._expert_to_slot_gpu = torch.full(
+                        (self._slot_table_n_layers, self._index.num_experts),
+                        -1,
+                        dtype=torch.int32,
+                        device=self.device,
+                    )
+                    self._expert_to_slot_gpu_ptr = int(self._expert_to_slot_gpu.data_ptr())
                 self._ram_arena_flat: torch.Tensor = _alloc_pinned_u8(self._num_ram_slots * self._slot_bytes)
                 with allow_compiler_frontend("sm120_moe_offload.ram_view"):
                     self._ram_arena: torch.Tensor = self._ram_arena_flat.view(self._num_ram_slots, self._slot_bytes)
@@ -3646,6 +4475,32 @@ class Safetensors1214MoECache:
                                 dt = self._mxfp4_scale_torch_dtype if (idx_t % 2 == 1) else self._mxfp4_weight_torch_dtype
                                 ts.append(row[off : off + nb].view(dt).view(sh))
                             self._vram_mxfp4_slices.append(tuple(ts))
+                        for li in self._active_bulk_layers:
+                            self._slab_info_cache[li] = GpuMoESlabInfo(
+                                layer=li,
+                                weight_mode="mxfp4_native",
+                                num_vram_slots=self._num_vram_slots,
+                                slot_stride_bytes=self._slot_bytes,
+                                vram_arena=self._vram_arena,
+                                vram_base_ptr=self._vram_base_ptr,
+                                expert_to_slot=self._expert_to_slot_gpu[li],
+                                w1_shape=lay.w1_shape,
+                                w3_shape=lay.w3_shape,
+                                w2_shape=lay.w2_shape,
+                                w1_base_ptr=self._vram_base_ptr + lay.tensor_offsets[0],
+                                w3_base_ptr=self._vram_base_ptr + lay.tensor_offsets[2],
+                                w2_base_ptr=self._vram_base_ptr + lay.tensor_offsets[4],
+                                w1_scale_base_ptr=self._vram_base_ptr + lay.tensor_offsets[1],
+                                w3_scale_base_ptr=self._vram_base_ptr + lay.tensor_offsets[3],
+                                w2_scale_base_ptr=self._vram_base_ptr + lay.tensor_offsets[5],
+                                w1_weight_offset=lay.tensor_offsets[0],
+                                w1_scale_offset=lay.tensor_offsets[1],
+                                w3_weight_offset=lay.tensor_offsets[2],
+                                w3_scale_offset=lay.tensor_offsets[3],
+                                w2_weight_offset=lay.tensor_offsets[4],
+                                w2_scale_offset=lay.tensor_offsets[5],
+                                is_protected=bool(self._is_protected_child),
+                            )
                     else:
                         assert self._sub4_layout is not None
                         slay = self._sub4_layout
@@ -3664,6 +4519,50 @@ class Safetensors1214MoECache:
                                 }
                             self._vram_sub4_slices.append(
                                 (blobs["w1"], blobs["w3"], blobs["w2"], smaps["w1"], smaps["w3"], smaps["w2"])
+                            )
+                        w1_sp = {
+                            sn: self._vram_base_ptr + slay.proj_offsets["w1"] + so
+                            for sn, so, _sl in slay.proj_stream_offsets["w1"]
+                        }
+                        w3_sp = {
+                            sn: self._vram_base_ptr + slay.proj_offsets["w3"] + so
+                            for sn, so, _sl in slay.proj_stream_offsets["w3"]
+                        }
+                        w2_sp = {
+                            sn: self._vram_base_ptr + slay.proj_offsets["w2"] + so
+                            for sn, so, _sl in slay.proj_stream_offsets["w2"]
+                        }
+                        for li in self._active_bulk_layers:
+                            self._slab_info_cache[li] = GpuMoESlabInfo(
+                                layer=li,
+                                weight_mode="sm120_sub4",
+                                num_vram_slots=self._num_vram_slots,
+                                slot_stride_bytes=self._slot_bytes,
+                                vram_arena=self._vram_arena,
+                                vram_base_ptr=self._vram_base_ptr,
+                                expert_to_slot=self._expert_to_slot_gpu[li],
+                                w1_shape=slay.w1_shape,
+                                w3_shape=slay.w3_shape,
+                                w2_shape=slay.w2_shape,
+                                w1_base_ptr=self._vram_base_ptr + slay.proj_offsets["w1"],
+                                w3_base_ptr=self._vram_base_ptr + slay.proj_offsets["w3"],
+                                w2_base_ptr=self._vram_base_ptr + slay.proj_offsets["w2"],
+                                w1_scale_base_ptr=w1_sp.get("bulk_scale", w1_sp.get("scale", 0)),
+                                w3_scale_base_ptr=w3_sp.get("bulk_scale", w3_sp.get("scale", 0)),
+                                w2_scale_base_ptr=w2_sp.get("bulk_scale", w2_sp.get("scale", 0)),
+                                w1_blob_offset=slay.proj_offsets["w1"],
+                                w3_blob_offset=slay.proj_offsets["w3"],
+                                w2_blob_offset=slay.proj_offsets["w2"],
+                                w1_stream_offsets=slay.proj_stream_offsets["w1"],
+                                w3_stream_offsets=slay.proj_stream_offsets["w3"],
+                                w2_stream_offsets=slay.proj_stream_offsets["w2"],
+                                w1_stream_ptrs=w1_sp,
+                                w3_stream_ptrs=w3_sp,
+                                w2_stream_ptrs=w2_sp,
+                                codec_expr=slay.codec_expr,
+                                sub4_codec_name=slay.sub4_codec_name,
+                                uses_fwht64=slay.uses_fwht64,
+                                is_protected=bool(self._is_protected_child),
                             )
             else:
                 self._vram_base_ptr = 0
@@ -3687,6 +4586,10 @@ class Safetensors1214MoECache:
                     torch.cuda.Event(enable_timing=False) for _ in range(self._num_ram_slots)
                 ]
                 self._ram_d2h_pending: list[bool] = [False] * self._num_ram_slots
+                self._layer_h2d_events: dict[int, torch.cuda.Event] = {
+                    li: torch.cuda.Event(enable_timing=False) for li in self._active_bulk_layers
+                }
+                self._layer_h2d_pending: dict[int, bool] = {li: False for li in self._active_bulk_layers}
                 self._pending_h2d_timings: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
                 self._free_timing_events: list[torch.cuda.Event] = []
 
@@ -3702,8 +4605,15 @@ class Safetensors1214MoECache:
                 d2h_fn.restype = ctypes.c_int
                 self._cu_memcpy_dtoh_async = d2h_fn
 
+                mset32_fn = drv.lib.cuMemsetD32Async
+                mset32_fn.argtypes = [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_size_t, ctypes.c_void_p]
+                mset32_fn.restype = ctypes.c_int
+                self._cu_memset_d32_async = mset32_fn
+
             self._vram_slots: list[_TierSlotState] = [_TierSlotState(s) for s in range(self._num_vram_slots)]
             self._vram_key_to_slot: dict[tuple[int, int], int] = {}
+            self._vram_resident_by_layer: dict[int, set[int]] = {li: set() for li in self._active_bulk_layers}
+            self._range_all_resident_cache: dict[tuple[int, int, int], bool] = {}
             self._ram_slots: list[_TierSlotState] = [_TierSlotState(s) for s in range(self._num_ram_slots)]
             self._ram_key_to_slot: dict[tuple[int, int], int] = {}
             self._tick: int = 0
@@ -3729,6 +4639,9 @@ class Safetensors1214MoECache:
             self._prefetch_ram_hits: int = 0
             self._prefetch_ssd_misses: int = 0
         except Exception:
+            if getattr(self, "_flat_aot", None) is not None:
+                self._flat_aot.close()  # type: ignore[union-attr]
+                self._flat_aot = None
             if self._protected_cache is not None:
                 self._protected_cache.close()
                 self._protected_cache = None
@@ -3796,78 +4709,13 @@ class Safetensors1214MoECache:
         codec_name: str,
         uses_fwht64: bool,
     ) -> _Sub4SlotLayout:
-        w1_sh = self._mxfp4_layout.w1_shape
-        w3_sh = self._mxfp4_layout.w3_shape
-        w2_sh = self._mxfp4_layout.w2_shape
-        with torch.cuda.device(self.device), allow_compiler_frontend("sm120_moe_offload.probe_sub4"):
-            d1 = torch.full(w1_sh, 0.01, dtype=torch.float32, device=self.device)
-            b1, so1 = pack_phase3_sub4_tensor(d1, expr, align_bytes=_ALIGN_BYTES, fwht64_mat=self._fwht64_mat_gpu)
-            nb1 = int(b1.numel())
-            del d1, b1
-
-            if w3_sh == w1_sh:
-                nb3, so3 = nb1, so1
-            else:
-                d3 = torch.full(w3_sh, 0.01, dtype=torch.float32, device=self.device)
-                b3, so3 = pack_phase3_sub4_tensor(d3, expr, align_bytes=_ALIGN_BYTES, fwht64_mat=self._fwht64_mat_gpu)
-                nb3 = int(b3.numel())
-                del d3, b3
-
-            d2 = torch.full(w2_sh, 0.01, dtype=torch.float32, device=self.device)
-            b2, so2 = pack_phase3_sub4_tensor(d2, expr, align_bytes=_ALIGN_BYTES, fwht64_mat=self._fwht64_mat_gpu)
-            nb2 = int(b2.numel())
-            del d2, b2
-
-        off_w1 = 0
-        off_w3 = _align_up(off_w1 + nb1)
-        off_w2 = _align_up(off_w3 + nb3)
-        slot_bytes = _align_up(off_w2 + nb2)
-        payload_unaligned = (
-            sum(int(sl) for _, _, sl in so1)
-            + sum(int(sl) for _, _, sl in so3)
-            + sum(int(sl) for _, _, sl in so2)
-        )
-        total_elems = (w1_sh[0] * w1_sh[1]) + (w3_sh[0] * w3_sh[1]) + (w2_sh[0] * w2_sh[1])
-        realized_bpe = (8.0 * float(payload_unaligned)) / float(max(1, total_elems))
-
-        _, ortho_steps = _unwrap_ortho_chain(expr)
-        fp_payload = json.dumps(
-            {
-                "fmt": "sub4_v2",
-                "sub4_codec_name": codec_name,
-                "uses_fwht64": bool(uses_fwht64),
-                "ortho_steps": [[int(m), bool(inv)] for m, inv in ortho_steps],
-                "codec": repr(expr),
-                "trit5_sparse_scale_mul": _TRIT5_SPARSE_SCALE_MUL,
-                "lut2b_sparse_levels": list(_LUT2B_SPARSE_LEVELS),
-                "swar_tans_freqs": list(_SWAR_TANS_FREQS),
-                "stream_i8_levels": {str(k): list(v) for k, v in sorted(STREAM_I8_LEVELS.items())},
-                "shapes": [list(w1_sh), list(w3_sh), list(w2_sh)],
-                "offsets": {
-                    "w1": [list(t) for t in so1],
-                    "w3": [list(t) for t in so3],
-                    "w2": [list(t) for t in so2],
-                },
-                "slot_bytes": slot_bytes,
-            },
-            sort_keys=True,
-        ).encode("utf-8")
-        digest_full = hashlib.sha256(fp_payload).digest()
-        return _Sub4SlotLayout(
-            codec_expr=expr,
-            sub4_codec_name=codec_name,
-            uses_fwht64=bool(uses_fwht64),
-            proj_offsets={"w1": off_w1, "w3": off_w3, "w2": off_w2},
-            proj_nbytes={"w1": nb1, "w3": nb3, "w2": nb2},
-            proj_stream_offsets={"w1": tuple(so1), "w3": tuple(so3), "w2": tuple(so2)},
-            w1_shape=w1_sh,
-            w3_shape=w3_sh,
-            w2_shape=w2_sh,
-            payload_bytes_unaligned=payload_unaligned,
-            realized_bpe=realized_bpe,
-            slot_bytes=slot_bytes,
-            codec_digest=digest_full[:16],
-            codec_digest_hex=digest_full.hex(),
+        return _probe_sub4_slot_layout(
+            self._mxfp4_layout,
+            expr,
+            codec_name=codec_name,
+            uses_fwht64=uses_fwht64,
+            device=self.device,
+            fwht64_mat=self._fwht64_mat_gpu,
         )
 
     def _check_open(self) -> None:
@@ -3963,6 +4811,147 @@ class Safetensors1214MoECache:
             return None
         return dict(self._sub4_layout.proj_stream_offsets)
 
+    @property
+    def flat_aot_archive(self) -> AotFlatExpertArchive | None:
+        if self._flat_aot is not None:
+            return self._flat_aot
+        if self._protected_cache is not None:
+            return self._protected_cache.flat_aot_archive
+        return None
+
+    @property
+    def has_flat_aot(self) -> bool:
+        return self.flat_aot_archive is not None
+
+    @property
+    def aot_manifest(self) -> dict[str, Any] | None:
+        arch = self.flat_aot_archive
+        return arch.manifest if arch is not None else None
+
+    def read_aot_expert_bytes(
+        self,
+        layer: int,
+        eid: int,
+        *,
+        offset: int = 0,
+        nbytes: int | None = None,
+    ) -> bytes:
+        """Read pre-packed flat AOT expert bytes for ``(layer, eid)`` (or slice for Wave 2 weight streaming)."""
+        self._check_open()
+        li, ei = int(layer), int(eid)
+        if self._protected_cache is not None and li in self._protected_layer_set:
+            return self._protected_cache.read_aot_expert_bytes(li, ei, offset=offset, nbytes=nbytes)
+        if self._flat_aot is None:
+            raise FileNotFoundError(
+                f"No flat AOT archive attached to Safetensors1214MoECache for layer {li}"
+            )
+        return self._flat_aot.read_aot_expert_bytes(li, ei, offset=offset, nbytes=nbytes)
+
+    @property
+    def expert_to_slot_gpu(self) -> torch.Tensor:
+        """Persistent GPU-resident ``[n_layers, n_routed_experts] int32`` VRAM slot table (``-1`` = absent)."""
+        self._check_open()
+        if self._expert_to_slot_gpu is not None:
+            return self._expert_to_slot_gpu
+        if self._protected_cache is not None:
+            return self._protected_cache.expert_to_slot_gpu
+        raise RuntimeError("Safetensors1214MoECache has no allocated VRAM slot table")
+
+    def get_gpu_slot_table(self, layer: int) -> torch.Tensor:
+        """Return persistent GPU ``[n_routed_experts] int32`` slot lookup table for ``layer`` (zero sync)."""
+        self._check_open()
+        li = int(layer)
+        if li not in self._index.layers:
+            raise KeyError(f"Layer {li} is not indexed by Safetensors1214MoECache (layers={self._index.layers})")
+        if self._protected_cache is not None and li in self._protected_layer_set:
+            return self._protected_cache.get_gpu_slot_table(li)
+        return self._slab_info_cache[li].expert_to_slot
+
+    def get_gpu_slab_info(self, layer: int) -> GpuMoESlabInfo:
+        """Return contiguous GPU VRAM slab base pointers, byte stride, and ``expert_to_slot`` for ``layer``."""
+        self._check_open()
+        li = int(layer)
+        if li not in self._index.layers:
+            raise KeyError(f"Layer {li} is not indexed by Safetensors1214MoECache (layers={self._index.layers})")
+        if self._protected_cache is not None and li in self._protected_layer_set:
+            return self._protected_cache.get_gpu_slab_info(li)
+        return self._slab_info_cache[li]
+
+    def is_layer_all_vram_resident(
+        self,
+        layer: int,
+        *,
+        rank_expert_start: int = 0,
+        rank_expert_end: int | None = None,
+    ) -> bool:
+        """O(1) CPU check whether all experts in ``[rank_expert_start, rank_expert_end)`` are VRAM-resident."""
+        self._check_open()
+        li = int(layer)
+        if li not in self._index.layers:
+            raise KeyError(f"Layer {li} is not indexed by Safetensors1214MoECache (layers={self._index.layers})")
+        if self._protected_cache is not None and li in self._protected_layer_set:
+            return self._protected_cache.is_layer_all_vram_resident(
+                li,
+                rank_expert_start=rank_expert_start,
+                rank_expert_end=rank_expert_end,
+            )
+        lo = int(rank_expert_start)
+        hi = self._index.num_experts if rank_expert_end is None else int(rank_expert_end)
+        if lo < 0 or hi < lo or hi > self._index.num_experts:
+            raise ValueError(
+                f"Invalid expert range [{lo}, {hi}) for num_experts={self._index.num_experts}"
+            )
+        if lo == hi:
+            return True
+        ckey = (li, lo, hi)
+        cached = self._range_all_resident_cache.get(ckey)
+        if cached is not None:
+            return cached
+        res_set = self._vram_resident_by_layer.get(li)
+        if res_set is None or len(res_set) < (hi - lo):
+            ok = False
+        elif lo == 0 and hi == self._index.num_experts:
+            ok = len(res_set) == self._index.num_experts
+        else:
+            ok = all(e in res_set for e in range(lo, hi))
+        self._range_all_resident_cache[ckey] = ok
+        return ok
+
+    def _invalidate_layer_residency_cache(self, layer: int) -> None:
+        if not self._range_all_resident_cache:
+            return
+        to_del = [k for k in self._range_all_resident_cache if k[0] == layer]
+        for k in to_del:
+            del self._range_all_resident_cache[k]
+
+    def _gpu_slot_table_set_async(self, layer: int, expert_id: int, slot_id: int) -> None:
+        """Update GPU ``expert_to_slot[layer, expert_id]`` asynchronously on ``self.h2d_stream`` (zero sync)."""
+        li, ei, si = int(layer), int(expert_id), int(slot_id)
+        res_set = self._vram_resident_by_layer.get(li)
+        if res_set is not None:
+            if si >= 0:
+                res_set.add(ei)
+            else:
+                res_set.discard(ei)
+            self._invalidate_layer_residency_cache(li)
+        if self._expert_to_slot_gpu_ptr == 0:
+            return
+        dst_ptr = self._expert_to_slot_gpu_ptr + (li * self._expert_to_slot_row_elems + ei) * 4
+        rc = self._cu_memset_d32_async(
+            int(dst_ptr),
+            int(si) & 0xFFFFFFFF,
+            1,
+            ctypes.c_void_p(int(self.h2d_stream.cuda_stream)),
+        )
+        if rc != CUDA_SUCCESS:
+            raise RuntimeError(
+                f"cuMemsetD32Async failed updating expert_to_slot[{li}, {ei}]={si} (CUresult={rc})"
+            )
+        ev = self._layer_h2d_events.get(li)
+        if ev is not None:
+            ev.record(self.h2d_stream)
+            self._layer_h2d_pending[li] = True
+
     def _vram_slot_ptr(self, v_slot: int) -> int:
         return self._vram_base_ptr + int(v_slot) * self._slot_bytes
 
@@ -4054,6 +5043,30 @@ class Safetensors1214MoECache:
                 best_sid = st.slot_id
         return None if best_sid < 0 else best_sid
 
+    def _select_ram_victim(
+        self,
+        *,
+        exclude_slots: set[int] | frozenset[int] = frozenset(),
+    ) -> int | None:
+        """Select a RAM victim slot: empty first, then VRAM-duplicate slots, then coldest RAM-only slot."""
+        for st in self._ram_slots:
+            if st.slot_id in exclude_slots or st.pinned:
+                continue
+            if st.key is None:
+                return st.slot_id
+        best_sid = -1
+        best_rank: tuple[int, int, int, int, int] | None = None
+        for st in self._ram_slots:
+            if st.slot_id in exclude_slots or st.pinned:
+                continue
+            # Prefer evicting RAM copies that are already resident in VRAM (0 net expert loss).
+            not_in_vram = 0 if (st.key is not None and st.key in self._vram_key_to_slot) else 1
+            rank = (not_in_vram, 1 if st.is_protected else 0, st.access_count, st.last_tick, st.slot_id)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_sid = st.slot_id
+        return None if best_sid < 0 else best_sid
+
     def _wait_ram_slot_cpu_writable(self, r_slot: int) -> None:
         if self._ram_h2d_pending[r_slot]:
             self._ram_h2d_events[r_slot].synchronize()
@@ -4070,19 +5083,20 @@ class Safetensors1214MoECache:
         self._evictions += 1
         del self._vram_key_to_slot[old_key]
         st.key = None
+        if self._vram_compute_pending[v_slot]:
+            self.h2d_stream.wait_event(self._vram_compute_events[v_slot])
+            self._vram_compute_pending[v_slot] = False
+        self._gpu_slot_table_set_async(old_key[0], old_key[1], -1)
         # Demote evicted VRAM slot to RAM ONLY if not already resident in RAM.
         if old_key in self._ram_key_to_slot:
             return
-        demote_r = self._select_tier_victim(self._ram_slots, exclude_slots=pinned_ram_slots)
+        demote_r = self._select_ram_victim(exclude_slots=pinned_ram_slots)
         if demote_r is None:
             return
         rst = self._ram_slots[demote_r]
         if rst.key is not None:
             del self._ram_key_to_slot[rst.key]
             self._ram_evictions += 1
-        if self._vram_compute_pending[v_slot]:
-            self.h2d_stream.wait_event(self._vram_compute_events[v_slot])
-            self._vram_compute_pending[v_slot] = False
         self._memcpy_dtoh_async(self._ram_slot_ptr(demote_r), self._vram_slot_ptr(v_slot), self._slot_bytes)
         self._ram_d2h_events[demote_r].record(self.h2d_stream)
         self._ram_d2h_pending[demote_r] = True
@@ -4099,6 +5113,7 @@ class Safetensors1214MoECache:
             self.h2d_stream.wait_event(self._vram_compute_events[v_slot])
             self._vram_compute_pending[v_slot] = False
         self._memcpy_htod_async(self._vram_slot_ptr(v_slot), self._ram_slot_ptr(r_slot), self._slot_bytes)
+        self._gpu_slot_table_set_async(key[0], key[1], v_slot)
         self._vram_h2d_events[v_slot].record(self.h2d_stream)
         self._vram_h2d_ready[v_slot] = True
         self._ram_h2d_events[r_slot].record(self.h2d_stream)
@@ -4195,7 +5210,7 @@ class Safetensors1214MoECache:
             pinned_r: set[int] = set()
             try:
                 for ei, v_slot in chunk:
-                    r_slot = self._select_tier_victim(self._ram_slots, exclude_slots=pinned_r)
+                    r_slot = self._select_ram_victim(exclude_slots=pinned_r)
                     assert r_slot is not None
                     rst = self._ram_slots[r_slot]
                     if rst.key is not None:
@@ -4209,18 +5224,26 @@ class Safetensors1214MoECache:
 
                 io_reqs: list[tuple[int, int, int, int]] = []
                 batch_bytes = 0
+                aot_hits_batch = 0
                 for ei, _v_slot, r_slot in assigned_ram:
-                    recs = self._index.entries[(layer, ei)]
                     r_base_off = r_slot * self._slot_bytes
-                    for idx_t in range(6):
-                        _s_idx, fd, abs_off, nb = recs[idx_t]
-                        io_reqs.append((fd, abs_off, nb, r_base_off + lay.tensor_offsets[idx_t]))
-                        batch_bytes += nb
+                    if self._flat_aot is not None and self._flat_aot.has_expert(layer, ei):
+                        fd, f_off, sz = self._flat_aot.expert_file_span(layer, ei)
+                        io_reqs.append((fd, f_off, sz, r_base_off))
+                        batch_bytes += sz
+                        aot_hits_batch += 1
+                    else:
+                        recs = self._index.entries[(layer, ei)]
+                        for idx_t in range(6):
+                            _s_idx, fd, abs_off, nb = recs[idx_t]
+                            io_reqs.append((fd, abs_off, nb, r_base_off + lay.tensor_offsets[idx_t]))
+                            batch_bytes += nb
 
                 t0 = time.perf_counter()
                 self._io.read_batch(io_reqs, self._ram_base_ptr)
                 self._ssd_read_ms += (time.perf_counter() - t0) * 1000.0
                 self._ssd_read_bytes += batch_bytes
+                self._aot_cache_hits += aot_hits_batch
 
                 for ei, v_slot, r_slot in assigned_ram:
                     key = (layer, ei)
@@ -4248,13 +5271,18 @@ class Safetensors1214MoECache:
         slay = self._sub4_layout
         mlay = self._mxfp4_layout
 
-        aot_hits: list[tuple[int, int, int]] = []  # (ei, v_slot, fd)
-        aot_misses: list[tuple[int, int]] = []     # (ei, v_slot)
+        # (ei, v_slot, fd, file_offset, read_len, close_fd_after)
+        aot_hits: list[tuple[int, int, int, int, int, bool]] = []
+        aot_misses: list[tuple[int, int]] = []
         try:
             for ei, v_slot in misses:
+                if self._flat_aot is not None and self._flat_aot.has_expert(layer, ei):
+                    fd, f_off, sz = self._flat_aot.expert_file_span(layer, ei)
+                    aot_hits.append((ei, v_slot, fd, f_off, sz, False))
+                    continue
                 fd = self._try_open_valid_aot(layer, ei)
                 if fd is not None:
-                    aot_hits.append((ei, v_slot, fd))
+                    aot_hits.append((ei, v_slot, fd, _AOT_SUB4_HEADER_STRUCT.size, self._slot_bytes, True))
                 else:
                     aot_misses.append((ei, v_slot))
 
@@ -4263,11 +5291,11 @@ class Safetensors1214MoECache:
                 chunk_cap = max(1, self._num_ram_slots)
                 for base in range(0, len(aot_hits), chunk_cap):
                     chunk = aot_hits[base : base + chunk_cap]
-                    assigned_ram: list[tuple[int, int, int, int]] = []  # (ei, v_slot, r_slot, fd)
+                    assigned_ram: list[tuple[int, int, int, int, int, int]] = []  # (ei, v_slot, r_slot, fd, off, sz)
                     pinned_r: set[int] = set()
                     try:
-                        for ei, v_slot, fd in chunk:
-                            r_slot = self._select_tier_victim(self._ram_slots, exclude_slots=pinned_r)
+                        for ei, v_slot, fd, f_off, sz, _close_fd in chunk:
+                            r_slot = self._select_ram_victim(exclude_slots=pinned_r)
                             assert r_slot is not None
                             rst = self._ram_slots[r_slot]
                             if rst.key is not None:
@@ -4277,19 +5305,19 @@ class Safetensors1214MoECache:
                             rst.pinned = True
                             pinned_r.add(r_slot)
                             self._wait_ram_slot_cpu_writable(r_slot)
-                            assigned_ram.append((ei, v_slot, r_slot, fd))
+                            assigned_ram.append((ei, v_slot, r_slot, fd, f_off, sz))
 
                         io_reqs = [
-                            (fd, _AOT_SUB4_HEADER_STRUCT.size, self._slot_bytes, r_slot * self._slot_bytes)
-                            for _ei, _vs, r_slot, fd in assigned_ram
+                            (fd, f_off, sz, r_slot * self._slot_bytes)
+                            for _ei, _vs, r_slot, fd, f_off, sz in assigned_ram
                         ]
                         t0 = time.perf_counter()
                         self._io.read_batch(io_reqs, self._ram_base_ptr)
                         self._ssd_read_ms += (time.perf_counter() - t0) * 1000.0
-                        self._ssd_read_bytes += len(assigned_ram) * self._slot_bytes
+                        self._ssd_read_bytes += sum(sz for _ei, _vs, _rs, _fd, _off, sz in assigned_ram)
                         self._aot_cache_hits += len(assigned_ram)
 
-                        for ei, v_slot, r_slot, _fd in assigned_ram:
+                        for ei, v_slot, r_slot, _fd, _off, _sz in assigned_ram:
                             key = (layer, ei)
                             rst = self._ram_slots[r_slot]
                             rst.key = key
@@ -4304,11 +5332,12 @@ class Safetensors1214MoECache:
                         for r_slot in pinned_r:
                             self._ram_slots[r_slot].pinned = False
         finally:
-            for _ei, _vs, fd in aot_hits:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+            for _ei, _vs, fd, _off, _sz, close_fd in aot_hits:
+                if close_fd:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
         # 2. On-the-fly SSD MXFP4 -> GPU SM 120 <4-bit quantize & pack -> VRAM + DDR5 + optional AOT SSD.
         if not aot_misses:
@@ -4339,7 +5368,7 @@ class Safetensors1214MoECache:
             self._ssd_read_ms += (time.perf_counter() - t0) * 1000.0
             self._ssd_read_bytes += mlay.payload_bytes
 
-            r_slot = self._select_tier_victim(self._ram_slots)
+            r_slot = self._select_ram_victim()
             assert r_slot is not None
             rst = self._ram_slots[r_slot]
             if rst.key is not None:
@@ -4386,6 +5415,7 @@ class Safetensors1214MoECache:
                 self._sub4_quant_ms += (time.perf_counter() - tq0) * 1000.0
                 self._pcie_h2d_bytes += mlay.payload_bytes
 
+                self._gpu_slot_table_set_async(layer, ei, v_slot)
                 self._vram_h2d_events[v_slot].record(self.h2d_stream)
                 self._vram_h2d_ready[v_slot] = True
 
@@ -4653,6 +5683,649 @@ class Safetensors1214MoECache:
                 else:
                     self._load_sub4_cold_misses(li, ssd_to_stage, pin_vram=False)
 
+    def prefetch_layer_async(
+        self,
+        next_layer: int,
+        likely_eids: Sequence[int],
+        *,
+        allow_ssd: bool = False,
+    ) -> tuple[int, ...]:
+        """Non-blocking next-layer PCIe H2D promotion on ``self.h2d_stream`` behind current compute.
+
+        When ``allow_ssd=False`` (default), promotes only Pinned-DDR5-resident experts so the
+        calling thread NEVER stalls on USB NVMe reads. Updates GPU ``expert_to_slot`` strictly
+        in-order on ``self.h2d_stream``.
+        """
+        li, req_ids, unique_ids = self._validate_request(next_layer, likely_eids)
+        if not req_ids:
+            return ()
+        if self._protected_cache is not None and li in self._protected_layer_set:
+            return self._protected_cache.prefetch_layer_async(li, req_ids, allow_ssd=allow_ssd)
+        if self._num_vram_slots <= 0:
+            return tuple(-1 for _ in req_ids)
+
+        with torch.cuda.device(self.device):
+            protected_v: set[int] = {st.slot_id for st in self._vram_slots if st.pinned}
+            for ei in unique_ids:
+                if (vs := self._vram_key_to_slot.get((li, ei))) is not None:
+                    protected_v.add(vs)
+
+            ram_to_stage: list[tuple[int, int]] = []
+            ssd_to_stage: list[tuple[int, int]] = []
+            for ei in unique_ids:
+                key = (li, ei)
+                if key in self._vram_key_to_slot:
+                    self._prefetch_vram_hits += 1
+                    continue
+                if key in self._ram_key_to_slot:
+                    v_slot = self._select_tier_victim(self._vram_slots, exclude_slots=protected_v)
+                    if v_slot is None:
+                        break
+                    protected_v.add(v_slot)
+                    self._prefetch_ram_hits += 1
+                    ram_to_stage.append((ei, v_slot))
+                elif allow_ssd:
+                    v_slot = self._select_tier_victim(self._vram_slots, exclude_slots=protected_v)
+                    if v_slot is None:
+                        break
+                    protected_v.add(v_slot)
+                    self._prefetch_ssd_misses += 1
+                    ssd_to_stage.append((ei, v_slot))
+
+            if ram_to_stage:
+                pinned_ram: set[int] = set()
+                try:
+                    for ei, _vs in ram_to_stage:
+                        r_slot = self._ram_key_to_slot[(li, ei)]
+                        self._ram_slots[r_slot].pinned = True
+                        pinned_ram.add(r_slot)
+                    for ei, v_slot in ram_to_stage:
+                        key = (li, ei)
+                        r_slot = self._ram_key_to_slot[key]
+                        self._evict_vram_slot(v_slot, pinned_ram_slots=pinned_ram)
+                        self._issue_ram_to_vram_h2d(v_slot, r_slot, key, pin_vram=False)
+                finally:
+                    for r_slot in pinned_ram:
+                        self._ram_slots[r_slot].pinned = False
+
+            if ssd_to_stage:
+                if self.weight_mode == "mxfp4_native":
+                    self._load_mxfp4_cold_misses(li, ssd_to_stage, pin_vram=False)
+                else:
+                    self._load_sub4_cold_misses(li, ssd_to_stage, pin_vram=False)
+
+            return tuple(self._vram_key_to_slot.get((li, ei), -1) for ei in req_ids)
+
+    def _preload_read_direct_batch(
+        self,
+        keys: Sequence[tuple[int, int]],
+        dst_slots: Sequence[int],
+        dst_base_ptr: int,
+    ) -> tuple[int, int]:
+        """Batch-read pre-packed flat AOT / MXFP4 experts directly into pinned slots at ``dst_base_ptr``."""
+        assert self._io is not None
+        io_reqs: list[tuple[int, int, int, int]] = []
+        opened_legacy_fds: list[int] = []
+        batch_bytes = 0
+        aot_hits = 0
+        mlay = self._mxfp4_layout
+        try:
+            for (li, ei), slot_idx in zip(keys, dst_slots):
+                slot_off = int(slot_idx) * self._slot_bytes
+                if self._flat_aot is not None and self._flat_aot.has_expert(li, ei):
+                    fd, f_off, sz = self._flat_aot.expert_file_span(li, ei)
+                    io_reqs.append((fd, f_off, sz, slot_off))
+                    batch_bytes += sz
+                    aot_hits += 1
+                elif self.weight_mode == "mxfp4_native":
+                    recs = self._index.entries[(li, ei)]
+                    for idx_t in range(6):
+                        _s_idx, fd, abs_off, nb = recs[idx_t]
+                        io_reqs.append((fd, abs_off, nb, slot_off + mlay.tensor_offsets[idx_t]))
+                        batch_bytes += nb
+                else:
+                    fd = self._try_open_valid_aot(li, ei)
+                    if fd is None:
+                        raise RuntimeError(
+                            f"Internal error: _preload_read_direct_batch called on non-AOT sub4 expert {(li, ei)}"
+                        )
+                    opened_legacy_fds.append(fd)
+                    io_reqs.append((fd, _AOT_SUB4_HEADER_STRUCT.size, self._slot_bytes, slot_off))
+                    batch_bytes += self._slot_bytes
+                    aot_hits += 1
+
+            t0 = time.perf_counter()
+            self._io.read_batch(io_reqs, int(dst_base_ptr))
+            self._ssd_read_ms += (time.perf_counter() - t0) * 1000.0
+            self._ssd_read_bytes += batch_bytes
+            self._aot_cache_hits += aot_hits
+            return batch_bytes, aot_hits
+        finally:
+            for fd in opened_legacy_fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _preload_is_direct_readable(self, layer: int, eid: int) -> bool:
+        if self.weight_mode == "mxfp4_native":
+            return True
+        if self._flat_aot is not None and self._flat_aot.has_expert(layer, eid):
+            return True
+        p = self._aot_file_path(layer, eid)
+        return p is not None and p.is_file()
+
+    def _preload_quant_sub4_expert(self, layer: int, eid: int, dst_gpu_row: torch.Tensor) -> tuple[int, float]:
+        """Read MXFP4 safetensors expert and GPU-pack Phase-3 sub-4 directly into ``dst_gpu_row``."""
+        assert self._io is not None and self._sub4_layout is not None
+        mlay = self._mxfp4_layout
+        slay = self._sub4_layout
+        if self._mxfp4_host_stage is None:
+            self._mxfp4_host_stage = _alloc_pinned_u8(mlay.slot_bytes)
+            with torch.cuda.device(self.device), allow_compiler_frontend("sm120_moe_offload.sub4_stage"):
+                self._mxfp4_gpu_stage = torch.empty((mlay.slot_bytes,), dtype=torch.uint8, device=self.device)
+                self._stage_h2d_event = torch.cuda.Event(enable_timing=False)
+                self._stage_h2d_pending = False
+        assert self._mxfp4_gpu_stage is not None and self._stage_h2d_event is not None
+        if self._stage_h2d_pending:
+            self._stage_h2d_event.synchronize()
+            self._stage_h2d_pending = False
+
+        stage_ptr = int(self._mxfp4_host_stage.data_ptr())
+        gpu_stage_ptr = int(self._mxfp4_gpu_stage.data_ptr())
+        recs = self._index.entries[(layer, eid)]
+        io_reqs = [
+            (recs[idx_t][1], recs[idx_t][2], recs[idx_t][3], mlay.tensor_offsets[idx_t])
+            for idx_t in range(6)
+        ]
+        t0 = time.perf_counter()
+        self._io.read_batch(io_reqs, stage_ptr)
+        self._ssd_read_ms += (time.perf_counter() - t0) * 1000.0
+        self._ssd_read_bytes += mlay.payload_bytes
+
+        proj_pairs: tuple[tuple[str, int, int], ...] = (("w1", 0, 1), ("w3", 2, 3), ("w2", 4, 5))
+        tq0 = time.perf_counter()
+        self._memcpy_htod_async(gpu_stage_ptr, stage_ptr, mlay.slot_bytes, record_timing=False)
+        self._stage_h2d_event.record(self.h2d_stream)
+        self._stage_h2d_pending = True
+        with torch.cuda.stream(self.h2d_stream), allow_compiler_frontend("sm120_moe_offload.preload_quant"):
+            for proj_nm, w_idx, s_idx in proj_pairs:
+                w_off, w_nb, w_sh = mlay.tensor_offsets[w_idx], mlay.tensor_nbytes[w_idx], mlay.tensor_shapes[w_idx]
+                s_off, s_nb, s_sh = mlay.tensor_offsets[s_idx], mlay.tensor_nbytes[s_idx], mlay.tensor_shapes[s_idx]
+                w_gpu = self._mxfp4_gpu_stage[w_off : w_off + w_nb].view(w_sh)
+                s_gpu = self._mxfp4_gpu_stage[s_off : s_off + s_nb].view(s_sh)
+                w_f32 = decode_mxfp4_tensor(w_gpu, s_gpu, out_dtype=torch.float32, lut_f32=self._fp4_lut_gpu)
+                blob, s_offs = pack_phase3_sub4_tensor(
+                    w_f32,
+                    slay.codec_expr,
+                    align_bytes=_ALIGN_BYTES,
+                    fwht64_mat=self._fwht64_mat_gpu,
+                )
+                del w_f32
+                exp_nb = slay.proj_nbytes[proj_nm]
+                if int(blob.numel()) != exp_nb or tuple(s_offs) != slay.proj_stream_offsets[proj_nm]:
+                    raise RuntimeError(
+                        f"Packed sub4 layout mismatch for (layer={layer}, expert={eid}, proj={proj_nm})"
+                    )
+                poff = slay.proj_offsets[proj_nm]
+                dst_gpu_row[poff : poff + exp_nb].copy_(blob, non_blocking=True)
+                del blob
+        q_ms = (time.perf_counter() - tq0) * 1000.0
+        self._sub4_quant_ms += q_ms
+        self._pcie_h2d_bytes += mlay.payload_bytes
+        return mlay.payload_bytes, q_ms
+
+    def preload_experts(
+        self,
+        expert_ids_by_layer: Mapping[int, Sequence[int]] | None = None,
+        *,
+        fill_vram: bool = True,
+        fill_ram: bool = True,
+        interleave_layers: bool = True,
+        sync: bool = True,
+    ) -> dict[str, Any]:
+        """Bulk-populate VRAM slots first, then exclusive Pinned DDR5 slots (zero USB SSD decode misses).
+
+        Uses direct zero-quantization batched ``io_uring``/``pread`` when flat AOT files match,
+        populates GPU ``expert_to_slot`` immediately, and keeps VRAM & Pinned DDR5 exclusive so
+        combined VRAM + DDR5 holds the maximum number of distinct experts.
+        """
+        self._check_open()
+        t_start = time.perf_counter()
+
+        if expert_ids_by_layer is None:
+            raw_map: dict[int, list[int]] = {li: list(range(self._index.num_experts)) for li in self._index.layers}
+        else:
+            raw_map = {}
+            for raw_l, raw_eids in expert_ids_by_layer.items():
+                li, _req, uniq = self._validate_request(int(raw_l), raw_eids)
+                if uniq:
+                    raw_map[li] = uniq
+
+        prot_req: dict[int, list[int]] = {}
+        bulk_req: dict[int, list[int]] = {}
+        for li, eids in sorted(raw_map.items()):
+            if self._protected_cache is not None and li in self._protected_layer_set:
+                prot_req[li] = eids
+            else:
+                bulk_req[li] = eids
+
+        prot_summary: dict[str, Any] | None = None
+        if prot_req and self._protected_cache is not None:
+            prot_summary = self._protected_cache.preload_experts(
+                prot_req,
+                fill_vram=fill_vram,
+                fill_ram=fill_ram,
+                interleave_layers=interleave_layers,
+                sync=sync,
+            )
+
+        ordered_keys: list[tuple[int, int]] = []
+        if bulk_req:
+            layer_order = sorted(bulk_req.keys())
+            if interleave_layers:
+                max_len = max(len(bulk_req[li]) for li in layer_order)
+                for idx in range(max_len):
+                    for li in layer_order:
+                        if idx < len(bulk_req[li]):
+                            ordered_keys.append((li, bulk_req[li][idx]))
+            else:
+                for li in layer_order:
+                    for ei in bulk_req[li]:
+                        ordered_keys.append((li, ei))
+
+        vram_loaded = 0
+        ram_loaded = 0
+        vram_already = 0
+        ram_already = 0
+        skipped_cap = 0
+        aot_hits_total = 0
+        ssd_bytes_total = 0
+        h2d_bytes_total = 0
+        sub4_quant_ms_total = 0.0
+
+        if ordered_keys and self._num_vram_slots > 0:
+            with torch.cuda.device(self.device):
+                # Partition requested keys into already-resident vs candidates.
+                need_vram_or_ram: list[tuple[int, int]] = []
+                for key in ordered_keys:
+                    if key in self._vram_key_to_slot:
+                        vram_already += 1
+                    else:
+                        need_vram_or_ram.append(key)
+
+                # Phase 1: Fill free VRAM slots first (zero eviction of already-resident VRAM experts).
+                vram_targets: list[tuple[int, int, int]] = []  # (layer, eid, v_slot)
+                remaining_for_ram: list[tuple[int, int]] = []
+                if fill_vram:
+                    free_vslots = [st.slot_id for st in self._vram_slots if st.key is None and not st.pinned]
+                    fv_idx = 0
+                    for key in need_vram_or_ram:
+                        if fv_idx < len(free_vslots):
+                            vram_targets.append((key[0], key[1], free_vslots[fv_idx]))
+                            fv_idx += 1
+                        else:
+                            remaining_for_ram.append(key)
+                else:
+                    remaining_for_ram = need_vram_or_ram
+
+                # Split VRAM targets into RAM-already-resident, direct-readable (AOT/MXFP4), and live-quant sub4.
+                vram_from_ram: list[tuple[int, int, int]] = []
+                vram_direct: list[tuple[int, int, int]] = []
+                vram_quant: list[tuple[int, int, int]] = []
+                for li, ei, v_slot in vram_targets:
+                    key = (li, ei)
+                    if key in self._ram_key_to_slot:
+                        vram_from_ram.append((li, ei, v_slot))
+                    elif self._preload_is_direct_readable(li, ei):
+                        vram_direct.append((li, ei, v_slot))
+                    else:
+                        vram_quant.append((li, ei, v_slot))
+
+                for li, ei, v_slot in vram_from_ram:
+                    key = (li, ei)
+                    r_slot = self._ram_key_to_slot[key]
+                    self._issue_ram_to_vram_h2d(v_slot, r_slot, key, pin_vram=False)
+                    vram_loaded += 1
+                    h2d_bytes_total += self._slot_bytes
+
+                if vram_direct:
+                    # Use free RAM slots temporarily as zero-allocation pinned DMA staging buffers;
+                    # fall back to a temporary 1-slot pinned buffer only if every RAM slot is occupied.
+                    free_rslots = [st.slot_id for st in self._ram_slots if st.key is None and not st.pinned]
+                    tmp_stage_buf: torch.Tensor | None = None
+                    try:
+                        if free_rslots:
+                            stage_slots = free_rslots[: min(16, len(free_rslots))]
+                            stage_base_ptr = self._ram_base_ptr
+                            use_ram_slots = True
+                        else:
+                            tmp_stage_buf = _alloc_pinned_u8(self._slot_bytes)
+                            stage_slots = [0]
+                            stage_base_ptr = int(tmp_stage_buf.data_ptr())
+                            use_ram_slots = False
+                        chunk_sz = len(stage_slots)
+                        for b0 in range(0, len(vram_direct), chunk_sz):
+                            chunk = vram_direct[b0 : b0 + chunk_sz]
+                            use_s = stage_slots[: len(chunk)]
+                            if use_ram_slots:
+                                for rs in use_s:
+                                    self._wait_ram_slot_cpu_writable(rs)
+                            else:
+                                self.h2d_stream.synchronize()
+                            b_bytes, a_hits = self._preload_read_direct_batch(
+                                [(li, ei) for li, ei, _vs in chunk],
+                                use_s,
+                                stage_base_ptr,
+                            )
+                            ssd_bytes_total += b_bytes
+                            aot_hits_total += a_hits
+                            for (li, ei, v_slot), rs in zip(chunk, use_s):
+                                src_ptr = stage_base_ptr + rs * self._slot_bytes
+                                self._memcpy_htod_async(
+                                    self._vram_slot_ptr(v_slot),
+                                    src_ptr,
+                                    self._slot_bytes,
+                                    record_timing=False,
+                                )
+                                self._gpu_slot_table_set_async(li, ei, v_slot)
+                                self._vram_h2d_events[v_slot].record(self.h2d_stream)
+                                self._vram_h2d_ready[v_slot] = True
+                                if use_ram_slots:
+                                    self._ram_h2d_events[rs].record(self.h2d_stream)
+                                    self._ram_h2d_pending[rs] = True
+                                key = (li, ei)
+                                vst = self._vram_slots[v_slot]
+                                vst.key = key
+                                vst.pinned = False
+                                vst.access_count = 1
+                                vst.is_protected = False
+                                vst.last_tick = self._tick
+                                self._vram_key_to_slot[key] = v_slot
+                                self._pcie_h2d_bytes += self._slot_bytes
+                                h2d_bytes_total += self._slot_bytes
+                                vram_loaded += 1
+                        if tmp_stage_buf is not None:
+                            self.h2d_stream.synchronize()
+                    finally:
+                        del tmp_stage_buf
+
+                for li, ei, v_slot in vram_quant:
+                    b_bytes, q_ms = self._preload_quant_sub4_expert(li, ei, self._vram_arena[v_slot])
+                    ssd_bytes_total += b_bytes
+                    h2d_bytes_total += b_bytes
+                    sub4_quant_ms_total += q_ms
+                    self._gpu_slot_table_set_async(li, ei, v_slot)
+                    self._vram_h2d_events[v_slot].record(self.h2d_stream)
+                    self._vram_h2d_ready[v_slot] = True
+                    key = (li, ei)
+                    vst = self._vram_slots[v_slot]
+                    vst.key = key
+                    vst.pinned = False
+                    vst.access_count = 1
+                    vst.is_protected = False
+                    vst.last_tick = self._tick
+                    self._vram_key_to_slot[key] = v_slot
+                    vram_loaded += 1
+
+                # Phase 2: Fill free Pinned DDR5 RAM slots with remaining distinct experts.
+                if fill_ram and remaining_for_ram:
+                    free_rslots = [st.slot_id for st in self._ram_slots if st.key is None and not st.pinned]
+                    fr_idx = 0
+                    ram_direct: list[tuple[int, int, int]] = []  # (layer, eid, r_slot)
+                    ram_quant: list[tuple[int, int, int]] = []
+                    for key in remaining_for_ram:
+                        if key in self._ram_key_to_slot:
+                            ram_already += 1
+                            continue
+                        if fr_idx >= len(free_rslots):
+                            skipped_cap += 1
+                            continue
+                        r_slot = free_rslots[fr_idx]
+                        fr_idx += 1
+                        if self._preload_is_direct_readable(key[0], key[1]):
+                            ram_direct.append((key[0], key[1], r_slot))
+                        else:
+                            ram_quant.append((key[0], key[1], r_slot))
+
+                    if ram_direct:
+                        batch_sz = 32
+                        for b0 in range(0, len(ram_direct), batch_sz):
+                            chunk = ram_direct[b0 : b0 + batch_sz]
+                            for _li, _ei, rs in chunk:
+                                self._wait_ram_slot_cpu_writable(rs)
+                            b_bytes, a_hits = self._preload_read_direct_batch(
+                                [(li, ei) for li, ei, _rs in chunk],
+                                [rs for _li, _ei, rs in chunk],
+                                self._ram_base_ptr,
+                            )
+                            ssd_bytes_total += b_bytes
+                            aot_hits_total += a_hits
+                            for li, ei, rs in chunk:
+                                key = (li, ei)
+                                rst = self._ram_slots[rs]
+                                rst.key = key
+                                rst.pinned = False
+                                rst.access_count = 1
+                                rst.is_protected = False
+                                rst.last_tick = self._tick
+                                self._ram_key_to_slot[key] = rs
+                                ram_loaded += 1
+
+                    if ram_quant:
+                        with allow_compiler_frontend("sm120_moe_offload.preload_ram_quant_tmp"):
+                            tmp_gpu_slot = torch.empty((self._slot_bytes,), dtype=torch.uint8, device=self.device)
+                        try:
+                            tmp_gpu_ptr = int(tmp_gpu_slot.data_ptr())
+                            for li, ei, rs in ram_quant:
+                                self._wait_ram_slot_cpu_writable(rs)
+                                b_bytes, q_ms = self._preload_quant_sub4_expert(li, ei, tmp_gpu_slot)
+                                ssd_bytes_total += b_bytes
+                                h2d_bytes_total += b_bytes
+                                sub4_quant_ms_total += q_ms
+                                self._memcpy_dtoh_async(self._ram_slot_ptr(rs), tmp_gpu_ptr, self._slot_bytes)
+                                self._ram_d2h_events[rs].record(self.h2d_stream)
+                                self._ram_d2h_pending[rs] = True
+                                self._pcie_d2h_bytes += self._slot_bytes
+                                key = (li, ei)
+                                rst = self._ram_slots[rs]
+                                rst.key = key
+                                rst.pinned = False
+                                rst.access_count = 1
+                                rst.is_protected = False
+                                rst.last_tick = self._tick
+                                self._ram_key_to_slot[key] = rs
+                                if self._aot_dir is not None:
+                                    self._write_aot_file(li, ei, rs)
+                                ram_loaded += 1
+                            self.h2d_stream.synchronize()
+                        finally:
+                            del tmp_gpu_slot
+                elif remaining_for_ram:
+                    for key in remaining_for_ram:
+                        if key in self._ram_key_to_slot:
+                            ram_already += 1
+                        else:
+                            skipped_cap += 1
+
+                if sync:
+                    self.h2d_stream.synchronize()
+                    for vs in range(self._num_vram_slots):
+                        self._vram_h2d_ready[vs] = False
+                    for li in self._layer_h2d_pending:
+                        self._layer_h2d_pending[li] = False
+                    for rs in range(self._num_ram_slots):
+                        self._ram_h2d_pending[rs] = False
+                        self._ram_d2h_pending[rs] = False
+                    self._drain_h2d_timings(force_sync=True)
+
+        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+        ps = prot_summary or {}
+        return {
+            "requested_experts": len(ordered_keys) + int(ps.get("requested_experts", 0)),
+            "vram_loaded": vram_loaded + int(ps.get("vram_loaded", 0)),
+            "ram_loaded": ram_loaded + int(ps.get("ram_loaded", 0)),
+            "vram_already_resident": vram_already + int(ps.get("vram_already_resident", 0)),
+            "ram_already_resident": ram_already + int(ps.get("ram_already_resident", 0)),
+            "skipped_capacity": skipped_cap + int(ps.get("skipped_capacity", 0)),
+            "aot_hits": aot_hits_total + int(ps.get("aot_hits", 0)),
+            "ssd_read_bytes": ssd_bytes_total + int(ps.get("ssd_read_bytes", 0)),
+            "pcie_h2d_bytes": h2d_bytes_total + int(ps.get("pcie_h2d_bytes", 0)),
+            "sub4_quant_ms": sub4_quant_ms_total + float(ps.get("sub4_quant_ms", 0.0)),
+            "sub4_quant_s": (sub4_quant_ms_total + float(ps.get("sub4_quant_ms", 0.0))) / 1000.0,
+            "elapsed_ms": elapsed_ms,
+        }
+
+    def ensure_experts_for_gpu_routing(
+        self,
+        layer: int,
+        topk_indices: torch.Tensor | None = None,
+        *,
+        rank_expert_start: int = 0,
+        rank_expert_end: int | None = None,
+        active_expert_ids_cpu: Sequence[int] | None = None,
+        compute_stream: torch.cuda.Stream | None = None,
+        allow_sync: bool = True,
+    ) -> GpuMoERoutingResult:
+        """Ensure active experts for GPU-side grouped indirect MoE are VRAM-resident with zero-sync fast path.
+
+        - **Full-range VRAM residency fast path (``all_range_resident=True``):** ZERO ``.tolist()``,
+          ZERO ``torch.where()``, ZERO CPU-GPU sync, ZERO allocations — 100% CUDA-Graph capturable!
+        - **CPU-known IDs path (``active_expert_ids_cpu``):** ZERO GPU sync; stages only misses.
+        - **Partial VRAM residency path (GPU ``topk_indices``):** fails closed if ``allow_sync=False``
+          or currently capturing a CUDA Graph; otherwise copies the tiny ``[M, K_top]`` routing table
+          to a pre-allocated pinned buffer (zero ``torch.where()``) and stages any DDR5/SSD misses.
+        """
+        self._check_open()
+        li = int(layer)
+        if li not in self._index.layers:
+            raise KeyError(f"Layer {li} is not indexed by Safetensors1214MoECache (layers={self._index.layers})")
+        if self._protected_cache is not None and li in self._protected_layer_set:
+            return self._protected_cache.ensure_experts_for_gpu_routing(
+                li,
+                topk_indices,
+                rank_expert_start=rank_expert_start,
+                rank_expert_end=rank_expert_end,
+                active_expert_ids_cpu=active_expert_ids_cpu,
+                compute_stream=compute_stream,
+                allow_sync=allow_sync,
+            )
+
+        lo = int(rank_expert_start)
+        hi = self._index.num_experts if rank_expert_end is None else int(rank_expert_end)
+        if lo < 0 or hi < lo or hi > self._index.num_experts:
+            raise ValueError(f"Invalid expert range [{lo}, {hi}) for num_experts={self._index.num_experts}")
+
+        with torch.cuda.device(self.device):
+            target_stream = compute_stream if compute_stream is not None else torch.cuda.current_stream(self.device)
+            slab = self._slab_info_cache[li]
+
+            # Path 1: All experts in [lo, hi) for this layer are VRAM-resident -> 0 CPU-GPU sync, CUDA-Graph safe!
+            if self.is_layer_all_vram_resident(li, rank_expert_start=lo, rank_expert_end=hi):
+                if self._layer_h2d_pending.get(li, False):
+                    ev = self._layer_h2d_events[li]
+                    target_stream.wait_event(ev)
+                    if not torch.cuda.is_current_stream_capturing() and ev.query():
+                        self._layer_h2d_pending[li] = False
+                return GpuMoERoutingResult(
+                    slab=slab,
+                    all_hit_vram=True,
+                    had_cpu_sync=False,
+                    staged_expert_ids=(),
+                    all_range_resident=True,
+                )
+
+            # Path 2: Caller supplied CPU routing IDs (e.g. ws-1 EP worker packet) -> 0 GPU sync!
+            had_sync = False
+            if active_expert_ids_cpu is not None:
+                in_range = list(dict.fromkeys(int(e) for e in active_expert_ids_cpu if lo <= int(e) < hi))
+            else:
+                # Path 3: Partial residency with GPU topk_indices -> fail closed during CUDA Graph / allow_sync=False.
+                if topk_indices is None:
+                    raise ValueError(
+                        f"Layer {li} experts [{lo}, {hi}) are not fully VRAM-resident; "
+                        "pass topk_indices or active_expert_ids_cpu."
+                    )
+                is_capturing = torch.cuda.is_current_stream_capturing()
+                if not allow_sync or is_capturing:
+                    raise RuntimeError(
+                        f"Layer {li} experts [{lo}, {hi}) are not all resident in VRAM "
+                        f"({len(self._vram_resident_by_layer.get(li, ()))} resident); cannot perform CPU-GPU sync "
+                        f"on topk_indices (allow_sync={allow_sync}, cuda_graph_capturing={is_capturing}). "
+                        "Call preload_experts(...) for the full rank expert range before CUDA Graph capture."
+                    )
+                with allow_compiler_frontend("sm120_moe_offload.gpu_route_check"):
+                    flat = topk_indices.detach().reshape(-1)
+                    n_el = int(flat.numel())
+                    if n_el == 0:
+                        in_range = []
+                    elif flat.device.type == "cpu":
+                        in_range = list(dict.fromkeys(int(e) for e in flat.tolist() if lo <= int(e) < hi))
+                    else:
+                        if self._routing_idx_pin is None or int(self._routing_idx_pin.numel()) < n_el:
+                            cap = max(512, n_el)
+                            self._routing_idx_pin = _alloc_pinned_u8(cap * 4).view(torch.int32)
+                        flat_i32 = flat if flat.dtype == torch.int32 else flat.to(dtype=torch.int32)
+                        pin_view = self._routing_idx_pin[:n_el]
+                        pin_view.copy_(flat_i32, non_blocking=False)
+                        had_sync = True
+                        in_range = list(dict.fromkeys(int(e) for e in pin_view.tolist() if lo <= int(e) < hi))
+
+            if not in_range:
+                return GpuMoERoutingResult(
+                    slab=slab,
+                    all_hit_vram=True,
+                    had_cpu_sync=had_sync,
+                    staged_expert_ids=(),
+                    all_range_resident=False,
+                )
+
+            missing = [ei for ei in in_range if (li, ei) not in self._vram_key_to_slot]
+            if not missing:
+                # All active experts for this step hit VRAM: pin & touch them with zero H2D!
+                if self._active_vram_slots and not self._active_compute_marked:
+                    prev_stream = self._last_compute_stream if self._last_compute_stream is not None else target_stream
+                    for prev_vs in self._active_vram_slots:
+                        self._vram_compute_events[prev_vs].record(prev_stream)
+                        self._vram_compute_pending[prev_vs] = True
+                    self._active_compute_marked = True
+                for st in self._vram_slots:
+                    st.pinned = False
+                self._tick += 1
+                active_vslots: list[int] = []
+                for ei in in_range:
+                    v_slot = self._vram_key_to_slot[(li, ei)]
+                    vst = self._vram_slots[v_slot]
+                    vst.pinned = True
+                    vst.access_count += 1
+                    if vst.access_count >= 2:
+                        vst.is_protected = True
+                    vst.last_tick = self._tick
+                    self._vram_hits += 1
+                    active_vslots.append(v_slot)
+                    if self._vram_h2d_ready[v_slot]:
+                        target_stream.wait_event(self._vram_h2d_events[v_slot])
+                self._active_vram_slots = tuple(active_vslots)
+                self._last_compute_stream = target_stream
+                self._active_compute_marked = False
+                return GpuMoERoutingResult(
+                    slab=slab,
+                    all_hit_vram=True,
+                    had_cpu_sync=had_sync,
+                    staged_expert_ids=(),
+                    all_range_resident=False,
+                )
+
+            # Stage missing experts (while keeping already-hit experts in in_range pinned!).
+            self.get_experts(li, in_range, compute_stream=target_stream)
+            return GpuMoERoutingResult(
+                slab=slab,
+                all_hit_vram=False,
+                had_cpu_sync=had_sync,
+                staged_expert_ids=tuple(missing),
+                all_range_resident=self.is_layer_all_vram_resident(li, rank_expert_start=lo, rank_expert_end=hi),
+            )
+
     def stats(self) -> Safetensors1214MoECacheStats:
         if not self._closed:
             self._drain_h2d_timings(force_sync=True)
@@ -4725,6 +6398,9 @@ class Safetensors1214MoECache:
                 self.h2d_stream.synchronize()
         finally:
             self._closed = True
+            if self._flat_aot is not None:
+                self._flat_aot.close()
+                self._flat_aot = None
             if self._protected_cache is not None:
                 self._protected_cache.close()
                 self._protected_cache = None
@@ -4740,12 +6416,17 @@ class Safetensors1214MoECache:
             self._ram_h2d_pending.clear()
             self._ram_d2h_events.clear()
             self._ram_d2h_pending.clear()
+            self._layer_h2d_events.clear()
+            self._layer_h2d_pending.clear()
             self._pending_h2d_timings.clear()
             self._free_timing_events.clear()
             self._vram_mxfp4_slices.clear()
             self._vram_sub4_slices.clear()
+            self._slab_info_cache.clear()
             self._vram_slots.clear()
             self._vram_key_to_slot.clear()
+            self._vram_resident_by_layer.clear()
+            self._range_all_resident_cache.clear()
             self._ram_slots.clear()
             self._ram_key_to_slot.clear()
             self._active_vram_slots = ()
@@ -4755,6 +6436,9 @@ class Safetensors1214MoECache:
             self._stage_h2d_pending = False
             self._fp4_lut_gpu = None
             self._fwht64_mat_gpu = None
+            self._expert_to_slot_gpu = None
+            self._expert_to_slot_gpu_ptr = 0
+            self._routing_idx_pin = None
             if hasattr(self, "_vram_arena"):
                 del self._vram_arena
             if hasattr(self, "_ram_arena"):
@@ -4776,9 +6460,13 @@ class Safetensors1214MoECache:
 
 
 __all__ = [
+    "AotFlatExpertArchive",
+    "DEFAULT_AOT_CACHE_DIR",
     "ExpertByteSpan",
     "ExpertMxfp4Views",
     "ExpertSub4Views",
+    "GpuMoERoutingResult",
+    "GpuMoESlabInfo",
     "GroupedProjStreamSpec",
     "HostPinnedExpertStore",
     "Layer0ProtectMode",
@@ -4795,11 +6483,14 @@ __all__ = [
     "decode_mxfp4_tensor",
     "dequant_phase3_sub4_streams",
     "fwht64_rademacher_gpu",
+    "load_aot_manifest",
     "measure_phase3_sub4_snr",
     "normalize_sub4_codec_name",
+    "pack_aot_flat_layer_header",
     "pack_phase3_sub4_streams",
     "pack_phase3_sub4_tensor",
     "parse_moe_param_name",
+    "read_aot_expert_bytes",
     "remap_tile_tasks",
     "require_sm120_cuda",
     "resolve_phase3_sub4_codec_expr",
