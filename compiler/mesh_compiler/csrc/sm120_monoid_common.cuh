@@ -804,6 +804,71 @@ __device__ __forceinline__ float sm120_dyadic_inv_scale_f32(int32_t dyadic_m, in
 }
 
 // ============================================================================
+// Zero-I2F / Zero-F2I Blackwell SM 120 MXFP8 / MXFP4 & Wire SR Primitives
+// ============================================================================
+
+__device__ __forceinline__ uint8_t sm120_i8_to_e4m3_no_i2f(int8_t v) {
+    const int32_t vi = static_cast<int32_t>(v);
+    const uint32_t sign = (vi < 0) ? 0x80U : 0U;
+    const uint32_t av = static_cast<uint32_t>(vi < 0 ? -vi : vi);
+    if (av == 0U) return 0U;
+    const uint32_t b = 31U - static_cast<uint32_t>(__clz(av));
+    uint32_t e4 = b + 7U;
+    uint32_t m3;
+    if (b <= 3U) {
+        m3 = (av << (3U - b)) & 7U;
+    } else {
+        const uint32_t sh = b - 3U;
+        const uint32_t q = av >> sh;
+        const uint32_t rem = av & ((1U << sh) - 1U);
+        const uint32_t half = 1U << (sh - 1U);
+        const uint32_t inc = (rem > half || (rem == half && (q & 1U) != 0U)) ? 1U : 0U;
+        const uint32_t qr = q + inc;
+        if (qr >= 16U) { e4 += 1U; m3 = 0U; }
+        else { m3 = qr & 7U; }
+    }
+    return static_cast<uint8_t>(sign | (e4 << 3U) | m3);
+}
+
+__device__ __forceinline__ uint32_t sm120_i8x4_to_e4m3x4_no_i2f(uint32_t w4) {
+    const uint32_t b0 = sm120_i8_to_e4m3_no_i2f(static_cast<int8_t>(w4 & 0xFFU));
+    const uint32_t b1 = sm120_i8_to_e4m3_no_i2f(static_cast<int8_t>((w4 >> 8U) & 0xFFU));
+    const uint32_t b2 = sm120_i8_to_e4m3_no_i2f(static_cast<int8_t>((w4 >> 16U) & 0xFFU));
+    const uint32_t b3 = sm120_i8_to_e4m3_no_i2f(static_cast<int8_t>((w4 >> 24U) & 0xFFU));
+    return b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U);
+}
+
+__device__ __forceinline__ uint32_t sm120_e2m1x4_packed16_to_mxf8f6f4_b32(uint32_t pk16) {
+    return ((pk16 & 0x000FU) << 2U)
+         | ((pk16 & 0x00F0U) << 6U)
+         | ((pk16 & 0x0F00U) << 10U)
+         | ((pk16 & 0xF000U) << 14U);
+}
+
+__device__ __forceinline__ int8_t sm120_f32_sr_to_i8_no_f2i(float val_scaled, uint32_t rand_u32) {
+    const float cl = fmaxf(-127.0f, fminf(127.0f, val_scaled));
+    const float dither = __uint_as_float(0x3F800000U | (rand_u32 & 0x007FFFFFU)) - 1.5f;
+    const float z = __fadd_rn(cl, dither);
+    const uint32_t bits = __float_as_uint(__fadd_rn(z, 12582912.0f));
+    const int32_t qi = static_cast<int32_t>(bits - 0x4B400000U);
+    return static_cast<int8_t>(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+}
+
+__device__ __forceinline__ uint32_t sm120_atom_add_acq_rel_gpu_u32(uint32_t* ptr, uint32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    uint32_t old_v = 0U;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
+                 : "=r"(old_v) : "l"(static_cast<unsigned long long>(__cvta_generic_to_global(ptr))), "r"(val) : "memory");
+    return old_v;
+#else
+    __threadfence();
+    const uint32_t old_v = atomicAdd(ptr, val);
+    __threadfence();
+    return old_v;
+#endif
+}
+
+// ============================================================================
 // System-Scope Memory Ordering & Virtual-Channel Completion Signaling
 // ============================================================================
 
