@@ -770,8 +770,12 @@ __device__ __forceinline__ int32_t sm120_f32_to_fixed_i32(float x, int32_t frac_
     if (exp > -127) {
         if (sh >= 31) mag = 0;
         else if (sh >= 0) mag = static_cast<int32_t>(mant >> sh);
-        else if (sh > -8) mag = static_cast<int32_t>(mant << (-sh));
-        else mag = 0x3FFFFFFF;
+        else if (sh > -8) {
+            const uint32_t shifted = mant << static_cast<uint32_t>(-sh);
+            mag = (shifted > 0x7FFFFFFFU) ? 0x7FFFFFFF : static_cast<int32_t>(shifted);
+        } else {
+            mag = 0x7FFFFFFF;
+        }
     }
     return (u & 0x80000000U) ? -mag : mag;
 }
@@ -852,6 +856,51 @@ __device__ __forceinline__ int8_t sm120_f32_sr_to_i8_no_f2i(float val_scaled, ui
     const uint32_t bits = __float_as_uint(__fadd_rn(z, 12582912.0f));
     const int32_t qi = static_cast<int32_t>(bits - 0x4B400000U);
     return static_cast<int8_t>(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+}
+
+__device__ __forceinline__ uint32_t sm120_f32x4_sr_to_i8x4_no_f2i(
+    float v0, float v1, float v2, float v3, uint32_t seed, uint32_t base_idx) {
+    const uint32_t q0 = static_cast<uint8_t>(sm120_f32_sr_to_i8_no_f2i(v0, sm120_sr_hash_u32(seed, base_idx)));
+    const uint32_t q1 = static_cast<uint8_t>(sm120_f32_sr_to_i8_no_f2i(v1, sm120_sr_hash_u32(seed, base_idx + 1U)));
+    const uint32_t q2 = static_cast<uint8_t>(sm120_f32_sr_to_i8_no_f2i(v2, sm120_sr_hash_u32(seed, base_idx + 2U)));
+    const uint32_t q3 = static_cast<uint8_t>(sm120_f32_sr_to_i8_no_f2i(v3, sm120_sr_hash_u32(seed, base_idx + 3U)));
+    return q0 | (q1 << 8U) | (q2 << 16U) | (q3 << 24U);
+}
+
+__device__ __forceinline__ void sm120_ue8m0_dyadic_scale_from_amax_u32(
+    uint32_t amax_u32, float& o_sc, float& inv_sc) {
+    if (amax_u32 <= 0x2B800000U) {
+        o_sc = 1.0f;
+        inv_sc = 0.0f;
+        return;
+    }
+    const uint32_t e_unb = (amax_u32 >> 23U) & 0xFFU;
+    const uint32_t m2 = (amax_u32 >> 21U) & 3U;
+    const uint32_t exp_sc = (e_unb > 7U) ? (e_unb - 6U) : 1U;
+    const uint32_t exp_inv = (exp_sc < 253U) ? (254U - exp_sc) : 1U;
+    static constexpr float kInvM[4] = { 1.5625f, 1.3125f, 1.125f, 0.984375f };
+    static constexpr float kScM[4]  = { 0.64f, 0.7619047619047619f, 0.8888888888888888f, 1.0158730158730158f };
+    o_sc = __uint_as_float(exp_sc << 23U) * kScM[m2];
+    inv_sc = __uint_as_float(exp_inv << 23U) * kInvM[m2];
+}
+
+__device__ __forceinline__ uint32_t sm120_i32_dyadic_shift_from_amax_u32(uint32_t amax_u32) {
+    return (amax_u32 <= 127U) ? 0U : (25U - static_cast<uint32_t>(__clz(amax_u32)));
+}
+
+__device__ __forceinline__ uint32_t sm120_warp_reduce_max_u32(uint32_t v) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = max(v, __shfl_xor_sync(0xFFFFFFFFU, v, offset));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float sm120_f32_swiglu_clamped(float gate, float up, float limit) {
+    const float g = (limit > 0.0f) ? fminf(gate, limit) : gate;
+    const float u = (limit > 0.0f) ? fmaxf(-limit, fminf(limit, up)) : up;
+    if (g < -80.0f) return 0.0f;
+    return (g * __frcp_rn(1.0f + __expf(-g))) * u;
 }
 
 __device__ __forceinline__ uint32_t sm120_atom_add_acq_rel_gpu_u32(uint32_t* ptr, uint32_t val) {
