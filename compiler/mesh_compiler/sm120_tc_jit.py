@@ -279,11 +279,13 @@ def _emit_s8_blk64_scaled_mma_lines(
         lines.append(f"{indent}    #pragma unroll")
         lines.append(f"{indent}    for (int mi = 0; mi < {tm}; ++mi) for (int ni = 0; ni < {tn}; ++ni) t_acc[mi][ni][0] = t_acc[mi][ni][1] = t_acc[mi][ni][2] = t_acc[mi][ni][3] = 0;")
         for sub_k in (kb_s * 2, kb_s * 2 + 1):
+            lines.append(f"{indent}    {{")
             lines.extend(_emit_mma_inner_loop(
                 tm=tm, tn=tn, k_per_stage=bk_sub * 2, row_v4=row_v4, swz_fn=swz_fn,
-                mma_fn="mma_s8_m16n8k32", is_s8=True, indent=indent + "    ",
+                mma_fn="mma_s8_m16n8k32", is_s8=True, indent=indent + "        ",
                 acc_sym="t_acc", kk_expr=str(sub_k),
             ))
+            lines.append(f"{indent}    }}")
         lines.append(f"{indent}    const int32_t _kbi = {kb_e}, _t_col_off = (lane & 3) << 1;")
         lines.append(f"{indent}    if (_kbi < ({nkb_expr})) {{")
         lines.append(f"{indent}        #pragma unroll")

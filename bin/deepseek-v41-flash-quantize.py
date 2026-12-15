@@ -632,9 +632,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out = compiled(*[gpu_inputs[nm] for nm in compiled.user_ph_names])
                 logits = out[0] if isinstance(out, (tuple, list)) else out
                 torch.cuda.synchronize(dev)
+                with allow_compiler_frontend("deepseek_v41_flash.sm120_verify"):
+                    logits_finite = bool(torch.isfinite(logits).all().item())
                 report["sm120_live_executed"] = True
                 report["logits_shape"] = list(logits.shape)
-                report["logits_finite"] = bool(torch.isfinite(logits).all().item())
+                report["logits_finite"] = logits_finite
             finally:
                 compiled.close()
 
