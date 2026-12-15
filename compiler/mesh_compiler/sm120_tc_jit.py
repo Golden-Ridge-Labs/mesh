@@ -11,25 +11,32 @@ from .physical_types import KernelKind, RopeLayout
 from .operation_types import MonoidKind, StageRole
 from .codec_types import BufferDtype, MicroAtom, Packing, ScaleEncoding, ScaleGranularity, Direction, ExecCodomain, StreamRole, StratumKind
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import inspect
 import math
+import re
 from typing import Any
 
 from .abi_schema import emit_tail_scale_offset_c_expr
-from .basis_gauge_types import type_check_program
+from .basis_gauge_types import OrthoKind, RAD_FWHT64_BASIS, type_check_program
 from .codec_algebra import (
     AtomKind,
     CodecAtom,
     CodecExpr,
+    DiagonalGauge,
     KVCacheCodec,
     MixedRadixPack,
+    OrthoWrap,
     OzakiCrtCode,
+    ScaleFmt,
+    SparseOutlierSplit,
+    StreamLutCode,
     crt_garner_constants,
 )
 from .codec_micro_ir import (
     DequantAtomOp, LoadBitsOp, ScaleApplyOp,
+    TRIT5_LUT_U32,
     CodecMicroProgram,
     CodecTransducerSpec,
     TransducerStratum,
@@ -108,6 +115,20 @@ __device__ __forceinline__ void mma_mxf8_e4m3_m16n8k32(
     uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{0,0},{%11},{0,0};\\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+#else
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1; (void)sfa; (void)sfb;
+#endif
+}
+"""
+_MXFP4_MMA_HELPER = """\
+__device__ __forceinline__ void mma_mxf4_e4m3_e2m1_m16n8k32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{0,0},{%11},{0,0};\\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
 #else
@@ -268,8 +289,9 @@ def _extract_i8_blk_scale_loader(
 
 def _emit_s8_blk64_scaled_mma_lines(
     *, tm: int, tn: int, bk_sub: int, row_v4: int, swz_fn: str,
-    blk_sc_loader: Callable[[str, str], str], nkb_expr: str, k_tile_expr: str,
-    extra_col_mul: str = "", extra_scalar_mul: str = "", indent: str = "            ",
+    blk_sc_loader: Callable[[str, str], str] | None, nkb_expr: str, k_tile_expr: str,
+    extra_col_mul: str = "", extra_scalar_mul: str = "", a_blk_sc_sym: str = "",
+    indent: str = "            ",
 ) -> list[str]:
     lines: list[str] = []
     for kb_s in range(bk_sub):
@@ -288,19 +310,37 @@ def _emit_s8_blk64_scaled_mma_lines(
             lines.append(f"{indent}    }}")
         lines.append(f"{indent}    const int32_t _kbi = {kb_e}, _t_col_off = (lane & 3) << 1;")
         lines.append(f"{indent}    if (_kbi < ({nkb_expr})) {{")
+        if a_blk_sc_sym:
+            lines.append(f"{indent}        float _as0[{tm}], _as1[{tm}];")
+            lines.append(f"{indent}        #pragma unroll")
+            lines.append(f"{indent}        for (int mi = 0; mi < {tm}; ++mi) {{")
+            lines.append(f"{indent}            const int32_t _rl0 = wm_id * {tm * 16} + mi * 16 + (lane >> 2);")
+            lines.append(f"{indent}            _as0[mi] = {a_blk_sc_sym}[_rl0 * {bk_sub} + {kb_s}];")
+            lines.append(f"{indent}            _as1[mi] = {a_blk_sc_sym}[(_rl0 + 8) * {bk_sub} + {kb_s}];")
+            lines.append(f"{indent}        }}")
         lines.append(f"{indent}        #pragma unroll")
         lines.append(f"{indent}        for (int ni = 0; ni < {tn}; ++ni) {{")
         lines.append(f"{indent}            const int32_t _c0 = bn0 + wn_id * {tn * 8} + ni * 8 + _t_col_off, _c1 = _c0 + 1;")
         c0_x = f" * {extra_col_mul}[_c0]" if extra_col_mul else ""
         c1_x = f" * {extra_col_mul}[_c1]" if extra_col_mul else ""
-        lines.append(f"{indent}            const float _ws0 = (_c0 < N) ? ({blk_sc_loader('_c0', '_kbi')}{c0_x}{extra_scalar_mul}) : 0.0f;")
-        lines.append(f"{indent}            const float _ws1 = (_c1 < N) ? ({blk_sc_loader('_c1', '_kbi')}{c1_x}{extra_scalar_mul}) : 0.0f;")
+        if blk_sc_loader is not None:
+            ws0_expr = f"{blk_sc_loader('_c0', '_kbi')}{c0_x}{extra_scalar_mul}"
+            ws1_expr = f"{blk_sc_loader('_c1', '_kbi')}{c1_x}{extra_scalar_mul}"
+        else:
+            ws0_expr = f"1.0f{c0_x}{extra_scalar_mul}"
+            ws1_expr = f"1.0f{c1_x}{extra_scalar_mul}"
+        lines.append(f"{indent}            const float _ws0 = (_c0 < N) ? ({ws0_expr}) : 0.0f;")
+        lines.append(f"{indent}            const float _ws1 = (_c1 < N) ? ({ws1_expr}) : 0.0f;")
         lines.append(f"{indent}            #pragma unroll")
         lines.append(f"{indent}            for (int mi = 0; mi < {tm}; ++mi) {{")
-        lines.append(f"{indent}                acc[mi][ni][0] = fmaf(sm120_i22_to_f32_no_i2f(t_acc[mi][ni][0]), _ws0, acc[mi][ni][0]);")
-        lines.append(f"{indent}                acc[mi][ni][1] = fmaf(sm120_i22_to_f32_no_i2f(t_acc[mi][ni][1]), _ws1, acc[mi][ni][1]);")
-        lines.append(f"{indent}                acc[mi][ni][2] = fmaf(sm120_i22_to_f32_no_i2f(t_acc[mi][ni][2]), _ws0, acc[mi][ni][2]);")
-        lines.append(f"{indent}                acc[mi][ni][3] = fmaf(sm120_i22_to_f32_no_i2f(t_acc[mi][ni][3]), _ws1, acc[mi][ni][3]);")
+        sc0_0 = "_ws0 * _as0[mi]" if a_blk_sc_sym else "_ws0"
+        sc0_1 = "_ws1 * _as0[mi]" if a_blk_sc_sym else "_ws1"
+        sc1_0 = "_ws0 * _as1[mi]" if a_blk_sc_sym else "_ws0"
+        sc1_1 = "_ws1 * _as1[mi]" if a_blk_sc_sym else "_ws1"
+        lines.append(f"{indent}                acc[mi][ni][0] = fmaf(sm120_i22_to_f32_no_i2f(t_acc[mi][ni][0]), {sc0_0}, acc[mi][ni][0]);")
+        lines.append(f"{indent}                acc[mi][ni][1] = fmaf(sm120_i22_to_f32_no_i2f(t_acc[mi][ni][1]), {sc0_1}, acc[mi][ni][1]);")
+        lines.append(f"{indent}                acc[mi][ni][2] = fmaf(sm120_i22_to_f32_no_i2f(t_acc[mi][ni][2]), {sc1_0}, acc[mi][ni][2]);")
+        lines.append(f"{indent}                acc[mi][ni][3] = fmaf(sm120_i22_to_f32_no_i2f(t_acc[mi][ni][3]), {sc1_1}, acc[mi][ni][3]);")
         lines.append(f"{indent}            }}")
         lines.append(f"{indent}        }}")
         lines.append(f"{indent}    }}")
@@ -1888,7 +1928,7 @@ def _emit_unified_tc_gemm(
         and (
             eff_plan.exec_codomain == ExecCodomain.FP4
             or eff_act in (ExecCodomain.FP4, ExecCodomain.MIXED_BF16_NVFP4)
-            or (w_lowbit_nv4 and eff_act == ExecCodomain.I8 and w_has_blk_sc)
+            or (w_lowbit_nv4 and eff_act == ExecCodomain.I8 and w_has_blk_sc and w_blk_loader is None)
             or (w_lowbit_nv4 and eff_act == ExecCodomain.BF16 and eff_plan.exec_codomain not in (ExecCodomain.BF16, ExecCodomain.FP8))
         )
     )
@@ -1908,7 +1948,7 @@ def _emit_unified_tc_gemm(
     use_s8_mma = use_codec_i8_tc
     use_block_sf_mma = use_nvfp4_mma or use_any_mxfp8_mma
     raw_b_spec = sm120_raw_payload(weight_micro) if (weight_micro is not None and not use_w4a4_nvfp4_tc and not use_w8a8_mxfp8_tc) else None
-    stage_raw_b, raw_b_v4 = (raw_b_spec is not None), ((int(raw_b_spec.block_bytes) // 16) if raw_b_spec is not None else 0)
+    stage_raw_b, raw_b_v4 = (raw_b_spec is not None), (((int(raw_b_spec.block_bytes) + 15) // 16) if raw_b_spec is not None else 0)
     elem_bytes = 1 if (is_fp8 or use_any_mxfp8_mma or use_s8_mma) else 2
     mma_k = 64 if use_nvfp4_mma else (32 if (is_fp8 or use_any_mxfp8_mma or use_s8_mma) else 16)
     mma_fn = "mma_nvfp4_e2m1_m16n8k64" if use_nvfp4_mma else ("mma_s8_m16n8k32" if use_s8_mma else ("mma_mxf8_e4m3_m16n8k32" if use_any_mxfp8_mma else ("mma_fp8_e4m3_m16n8k32" if is_fp8 else "mma_bf16_m16n8k16")))
@@ -2142,10 +2182,10 @@ def _emit_unified_tc_gemm(
         f" * {codec_gscale_sym}[0]" if ((use_codec_i8_tc or use_codec_nvfp4_tc) and codec_gscale_sym and not eff_out_i8) else
         (" * (scale_a * scale_b)" if ((is_fp8 or eff_nvfp4) and scale_mode == ScaleGranularity.PER_TENSOR) else "")
     )
-    ep_row_sc = "A_sc" if (need_act_scale and not eff_out_i8) else ""
-    ep_col_sc = codec_row_scale_sym if ((use_codec_i8_tc or use_codec_nvfp4_tc) and codec_row_scale_sym and not eff_out_i8) else ""
     d_s8_blk_scaled = bool(use_s8_mma and w_blk_loader is not None)
     d_acc_is_i32 = bool(use_s8_mma and not d_s8_blk_scaled)
+    ep_row_sc = "A_sc" if (need_act_scale and (not eff_out_i8 or d_s8_blk_scaled)) else ""
+    ep_col_sc = codec_row_scale_sym if ((use_codec_i8_tc or use_codec_nvfp4_tc) and codec_row_scale_sym and (not eff_out_i8 or d_s8_blk_scaled)) else ""
     if d_s8_blk_scaled and w_blk_loader is not None:
         mma_lines = _emit_s8_blk64_scaled_mma_lines(
             tm=tm, tn=tn, bk_sub=bk_sub_eff, row_v4=row_v4, swz_fn="tc_swz",
@@ -3625,7 +3665,1517 @@ def compile_and_load_tc_kernel(source: Sm120JitKernelSource, *, device: int = 0,
     return (cache or get_default_sm120_jit_cache()).get_or_compile(source, device=device)
 
 
+# ---- 4. Native Blackwell SM 120 Zero-Float-Dequant MXFP8 / MXFP4 / Sub4-I8 Wire GEMMs ----
+
+_PTX_I2F_RE = re.compile(r"\bcvt(?:\.[a-z0-9]+)*\.f(?:16|32|64)\.(?:s|u)(?:8|16|32|64)\b")
+_PTX_F2I_RE = re.compile(r"\bcvt(?:\.[a-z0-9]+)*\.(?:s|u)(?:8|16|32|64)\.f(?:16|32|64)\b")
+_PTX_BF16_CVT_RE = re.compile(r"\bcvt(?:\.[a-z0-9]+)*\.bf16")
+
+
+def _require_sm120_torch_device(device: Any) -> int:
+    import torch
+
+    if not torch.cuda.is_available():
+        raise NotImplementedError("TODO: SM 120 TC GEMM targets CUDA SM 120 only; CUDA is unavailable.")
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        raise NotImplementedError(f"TODO: SM 120 TC GEMM targets CUDA SM 120 only; got device {dev!r}.")
+    dev_idx = torch.cuda.current_device() if dev.index is None else int(dev.index)
+    major, minor = torch.cuda.get_device_capability(dev_idx)
+    if major < 12:
+        raise NotImplementedError(
+            f"TODO: SM 120 TC GEMM targets CUDA SM 120 (cc >= 12.0) only; got {major}.{minor} on cuda:{dev_idx}."
+        )
+    return dev_idx
+
+
+def _validate_wire_gemm_tile(bm: int, bn: int, bk: int, stages: int) -> tuple[int, int, int, int, int, int, int, int]:
+    ebm, ebn, ebk, estg = int(bm), int(bn), int(bk), int(stages)
+    if ebm not in (32, 64):
+        raise ValueError(f"SM 120 wire TC GEMM requires bm in (32, 64), got {ebm}")
+    if ebn not in (32, 64, 128):
+        raise ValueError(f"SM 120 wire TC GEMM requires bn in (32, 64, 128), got {ebn}")
+    if ebk not in (64, 128):
+        raise ValueError(f"SM 120 wire TC GEMM requires bk in (64, 128), got {ebk}")
+    if estg not in (2, 3):
+        raise ValueError(f"SM 120 wire TC GEMM requires stages in (2, 3), got {estg}")
+    wm, wn = 2, 2
+    tm, tn = ebm // (wm * 16), ebn // (wn * 8)
+    return ebm, ebn, ebk, estg, wm, wn, tm, tn
+
+
+def _emit_wire_gemm_epilogue(
+    *,
+    bm: int,
+    bn: int,
+    tm: int,
+    tn: int,
+    wn: int,
+    threads: int,
+    groups: int,
+    out_mode: str,
+    has_a_row_scale: bool,
+    acc_is_i32: bool = False,
+    extra_col_scale: str = "",
+    extra_gscale: str = "",
+) -> list[str]:
+    acc_e = (lambda i: f"sm120_i32_to_f32_no_i2f(acc[mi][ni][{i}])") if acc_is_i32 else (lambda i: f"acc[mi][ni][{i}]")
+    gs_e = f" * {extra_gscale}[0]" if extra_gscale else ""
+    if has_a_row_scale:
+        r0_decl = f"        const float s_r0 = (r0 < M) ? (A_row_scale[r0]{gs_e}) : 0.0f;"
+        r1_decl = f"        const float s_r1 = (r1 < M) ? (A_row_scale[r1]{gs_e}) : 0.0f;"
+        r0_mul, r1_mul = " * s_r0", " * s_r1"
+    elif extra_gscale:
+        r0_decl = f"        const float s_r0 = {extra_gscale}[0];"
+        r1_decl = "        const float s_r1 = s_r0;"
+        r0_mul, r1_mul = " * s_r0", " * s_r1"
+    else:
+        r0_decl, r1_decl, r0_mul, r1_mul = "", "", "", ""
+    c0_mul = f" * {extra_col_scale}[c0]" if extra_col_scale else ""
+    c1_mul = f" * {extra_col_scale}[c1]" if extra_col_scale else ""
+
+    if out_mode in ("f32", "bf16"):
+        st = (lambda expr: f"f32_to_bf16_rn({expr})") if out_mode == "bf16" else (lambda expr: expr)
+        return [
+            "    const int32_t g_id = lane >> 2, t_id = (lane & 3) << 1;",
+            f"    const int64_t total_n = static_cast<int64_t>(N) * {groups}, g_col_off = static_cast<int64_t>(g) * N;",
+            f"    #pragma unroll\n    for (int mi = 0; mi < {tm}; ++mi) {{",
+            f"        const int32_t r0 = bm0 + wm_id * {tm * 16} + mi * 16 + g_id, r1 = r0 + 8;",
+            *([r0_decl, r1_decl] if r0_decl else []),
+            f"        #pragma unroll\n        for (int ni = 0; ni < {tn}; ++ni) {{",
+            f"            const int32_t c0 = bn0 + wn_id * {tn * 8} + ni * 8 + t_id, c1 = c0 + 1;",
+            f"            if (r0 < M && c0 < N) O[static_cast<int64_t>(r0) * total_n + g_col_off + c0] = {st(f'{acc_e(0)}{r0_mul}{c0_mul}')};",
+            f"            if (r0 < M && c1 < N) O[static_cast<int64_t>(r0) * total_n + g_col_off + c1] = {st(f'{acc_e(1)}{r0_mul}{c1_mul}')};",
+            f"            if (r1 < M && c0 < N) O[static_cast<int64_t>(r1) * total_n + g_col_off + c0] = {st(f'{acc_e(2)}{r1_mul}{c0_mul}')};",
+            f"            if (r1 < M && c1 < N) O[static_cast<int64_t>(r1) * total_n + g_col_off + c1] = {st(f'{acc_e(3)}{r1_mul}{c1_mul}')};",
+            "        }",
+            "    }",
+        ]
+
+    # Dynamic per-row absmax + GPU-scope release-acquire last-CTA unbiased zero-F2I SR -> (O_i8, O_row_scale).
+    return [
+        "    cp_async_wait<0>();",
+        "    __syncthreads();",
+        "    float* sWarpAmax = reinterpret_cast<float*>(smem);",
+        f"    float* sRowAmax = sWarpAmax + {wn * bm};",
+        f"    uint32_t* sIsLast = reinterpret_cast<uint32_t*>(sRowAmax + {bm});",
+        f"    for (int _i = tid; _i < {wn * bm}; _i += {threads}) sWarpAmax[_i] = 0.0f;",
+        "    __syncthreads();",
+        "    const int32_t g_id = lane >> 2, t_id = (lane & 3) << 1;",
+        f"    const int64_t total_n = static_cast<int64_t>(N) * {groups}, g_col_off = static_cast<int64_t>(g) * N;",
+        f"    #pragma unroll\n    for (int mi = 0; mi < {tm}; ++mi) {{",
+        f"        const int32_t r0_loc = wm_id * {tm * 16} + mi * 16 + g_id, r1_loc = r0_loc + 8;",
+        "        const int32_t r0 = bm0 + r0_loc, r1 = bm0 + r1_loc;",
+        *([r0_decl, r1_decl] if r0_decl else []),
+        "        float am0 = 0.0f, am1 = 0.0f;",
+        f"        #pragma unroll\n        for (int ni = 0; ni < {tn}; ++ni) {{",
+        f"            const int32_t c0 = bn0 + wn_id * {tn * 8} + ni * 8 + t_id, c1 = c0 + 1;",
+        f"            if (r0 < M && c0 < N) {{ const float v0 = {acc_e(0)}{r0_mul}{c0_mul}; tmp_f32[static_cast<int64_t>(r0) * total_n + g_col_off + c0] = v0; am0 = fmaxf(am0, fabsf(v0)); }}",
+        f"            if (r0 < M && c1 < N) {{ const float v1 = {acc_e(1)}{r0_mul}{c1_mul}; tmp_f32[static_cast<int64_t>(r0) * total_n + g_col_off + c1] = v1; am0 = fmaxf(am0, fabsf(v1)); }}",
+        f"            if (r1 < M && c0 < N) {{ const float v2 = {acc_e(2)}{r1_mul}{c0_mul}; tmp_f32[static_cast<int64_t>(r1) * total_n + g_col_off + c0] = v2; am1 = fmaxf(am1, fabsf(v2)); }}",
+        f"            if (r1 < M && c1 < N) {{ const float v3 = {acc_e(3)}{r1_mul}{c1_mul}; tmp_f32[static_cast<int64_t>(r1) * total_n + g_col_off + c1] = v3; am1 = fmaxf(am1, fabsf(v3)); }}",
+        "        }",
+        "        am0 = sm120_quad_reduce_max(am0);",
+        "        am1 = sm120_quad_reduce_max(am1);",
+        f"        if ((lane & 3) == 0) {{ sWarpAmax[wn_id * {bm} + r0_loc] = am0; sWarpAmax[wn_id * {bm} + r1_loc] = am1; }}",
+        "    }",
+        "    __syncthreads();",
+        f"    if (tid < {bm}) {{",
+        "        const int32_t r = bm0 + tid;",
+        "        if (r < M) {",
+        "            float row_m = 0.0f;",
+        f"            #pragma unroll\n            for (int _w = 0; _w < {wn}; ++_w) row_m = fmaxf(row_m, sWarpAmax[_w * {bm} + tid]);",
+        "            if (row_m > 0.0f) atomicMax(&tmp_amax_u32[r], __float_as_uint(row_m));",
+        "        }",
+        "    }",
+        "    __syncthreads();",
+        "    if (tid == 0) {",
+        f"        const uint32_t expected = static_cast<uint32_t>((N + {bn - 1}) / {bn}) * {groups}U;",
+        "        const uint32_t prev = sm120_atom_add_acq_rel_gpu_u32(&tmp_done[blockIdx.y], 1U);",
+        "        sIsLast[0] = (prev + 1U == expected) ? 1U : 0U;",
+        "    }",
+        "    __syncthreads();",
+        "    if (sIsLast[0] != 0U) {",
+        f"        if (tid < {bm}) {{",
+        "            const int32_t r = bm0 + tid;",
+        "            if (r < M) { sRowAmax[tid] = __uint_as_float(tmp_amax_u32[r]); tmp_amax_u32[r] = 0U; }",
+        "        }",
+        "        if (tid == 0) tmp_done[blockIdx.y] = 0U;",
+        "        __syncthreads();",
+        f"        for (int32_t r_loc = 0; r_loc < {bm}; ++r_loc) {{",
+        "            const int32_t r = bm0 + r_loc;",
+        "            if (r >= M) break;",
+        "            const float amax = sRowAmax[r_loc];",
+        "            const float o_sc = (amax > 1.0e-12f) ? (amax * (1.0f / 127.0f)) : 1.0f;",
+        "            const float inv_sc = (amax > 1.0e-12f) ? (127.0f / amax) : 0.0f;",
+        "            if (tid == 0) O_row_scale[r] = o_sc;",
+        "            const int64_t row_off = static_cast<int64_t>(r) * total_n;",
+        f"            for (int32_t c = tid; c < static_cast<int32_t>(total_n); c += {threads}) {{",
+        "                const float v = tmp_f32[row_off + c] * inv_sc;",
+        "                const uint32_t h = sm120_sr_hash_u32(prng_seed, static_cast<uint32_t>(row_off + c));",
+        "                O_i8[row_off + c] = sm120_f32_sr_to_i8_no_f2i(v, h);",
+        "            }",
+        "        }",
+        "    }",
+    ]
+
+
+def _emit_wire_mxfp_gemm_cuda(
+    *,
+    w_is_fp4: bool,
+    act_mode: str,
+    out_mode: str,
+    groups: int,
+    w_scale_row_block: int,
+    bm: int,
+    bn: int,
+    bk: int,
+    stages: int,
+    kernel_name: str | None,
+) -> Sm120JitKernelSource:
+    if act_mode not in ("i8", "mxfp8_raw", "bf16"):
+        raise ValueError(f"Unsupported act_mode={act_mode!r}; expected one of ('i8', 'mxfp8_raw', 'bf16')")
+    if out_mode not in ("i8", "bf16", "f32"):
+        raise ValueError(f"Unsupported out_mode={out_mode!r}; expected one of ('i8', 'bf16', 'f32')")
+    eff_g = int(groups)
+    eff_wsrb = int(w_scale_row_block)
+    if eff_g < 1:
+        raise ValueError(f"groups must be >= 1, got {eff_g}")
+    if eff_wsrb not in (1, 32, 64, 128):
+        raise ValueError(f"w_scale_row_block must be one of (1, 32, 64, 128), got {eff_wsrb}")
+
+    ebm, ebn, ebk, estg, wm, wn, tm, tn = _validate_wire_gemm_tile(bm, bn, bk, stages)
+    threads = wm * wn * 32
+    k_per_stage = ebk // 32
+    row_v4_a = ebk // 16
+    row_v4_b = (ebk // 32) if w_is_fp4 else (ebk // 16)
+    smem_a_v4 = ebm * row_v4_a
+    smem_b_v4 = ebn * row_v4_b
+    use_sfa_smem = act_mode != "i8"
+    sfa_v4 = ((ebm * k_per_stage + 3) // 4) if use_sfa_smem else 0
+    sfb_v4 = (ebn * k_per_stage + 3) // 4
+    stage_v4 = smem_a_v4 + smem_b_v4 + sfa_v4 + sfb_v4
+    ep_smem_bytes = (((wn * ebm + ebm + 4) * 4 + 15) // 16) * 16
+    smem_bytes = max(estg * stage_v4 * 16, ep_smem_bytes)
+
+    swz_a_mask = row_v4_a - 1
+    swz_b_mask = row_v4_b - 1
+    swz_helpers = [
+        f"__device__ __forceinline__ int mxfp_swz_a(int r, int c16) {{ return c16 ^ (r & {swz_a_mask}); }}",
+        *(
+            [f"__device__ __forceinline__ int mxfp_swz_b4(int r, int c16) {{ return c16 ^ (r & {swz_b_mask}); }}"]
+            if w_is_fp4 else []
+        ),
+    ]
+
+    # Parameter list (matches exact documented wire ABI).
+    params: list[tuple[str, str, str]] = []
+    if act_mode == "i8":
+        params.extend([
+            ("const int8_t* __restrict__ A", "A", "ptr"),
+            ("const float* __restrict__ A_row_scale", "A_row_scale", "ptr"),
+        ])
+    elif act_mode == "mxfp8_raw":
+        params.extend([
+            ("const uint8_t* __restrict__ A_fp8", "A_fp8", "ptr"),
+            ("const uint8_t* __restrict__ A_scale", "A_scale", "ptr"),
+        ])
+    else:
+        params.append(("const uint16_t* __restrict__ A_bf16", "A_bf16", "ptr"))
+
+    w_name = "W_fp4" if w_is_fp4 else "W_fp8"
+    params.extend([
+        (f"const uint8_t* __restrict__ {w_name}", w_name, "ptr"),
+        ("const uint8_t* __restrict__ W_scale", "W_scale", "ptr"),
+    ])
+
+    if out_mode == "i8":
+        params.extend([
+            ("int8_t* __restrict__ O_i8", "O_i8", "ptr"),
+            ("float* __restrict__ O_row_scale", "O_row_scale", "ptr"),
+            ("float* __restrict__ tmp_f32", "tmp_f32", "ptr"),
+            ("uint32_t* __restrict__ tmp_amax_u32", "tmp_amax_u32", "ptr"),
+            ("uint32_t* __restrict__ tmp_done", "tmp_done", "ptr"),
+        ])
+        out_pnames: tuple[str, ...] = ("O_i8", "O_row_scale")
+    elif out_mode == "bf16":
+        params.append(("uint16_t* __restrict__ O", "O", "ptr"))
+        out_pnames = ("O",)
+    else:
+        params.append(("float* __restrict__ O", "O", "ptr"))
+        out_pnames = ("O",)
+
+    params.extend([
+        ("int32_t M", "M", "i32"),
+        ("int32_t N", "N", "i32"),
+        ("int32_t K", "K", "i32"),
+        *([("uint32_t prng_seed", "prng_seed", "u32")] if out_mode == "i8" else []),
+    ])
+
+    # Activation staging into sA (and sSFA when act_mode != "i8").
+    if act_mode == "mxfp8_raw":
+        ld_a_lines = [
+            f"            #pragma unroll\n            for (int idx = tid; idx < {smem_a_v4}; idx += {threads}) {{",
+            f"                const int r = idx / {row_v4_a}, c16 = idx - r * {row_v4_a}, gr = bm0 + r, gc = k_off + (c16 << 4);",
+            f"                u128_t* dst_p = sA + r * {row_v4_a} + mxfp_swz_a(r, c16);",
+            f"                const uint8_t* src_p = A_fp8 + (static_cast<int64_t>(gr) * {eff_g} + g) * K + gc;",
+            "                if (fast_a && gr < M && gc + 15 < K) cp_async_16B(dst_p, src_p);",
+            "                else if (gr < M && gc < K) cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), src_p, min(16, K - gc));",
+            "                else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), A_fp8, 0);",
+            "            }",
+            f"            for (int r = tid; r < {ebm}; r += {threads}) {{",
+            "                const int gr = bm0 + r, sc0 = k_off >> 5;",
+            f"                const uint8_t* sp = A_scale + (static_cast<int64_t>(gr) * {eff_g} + g) * sf_cols + sc0;",
+            f"                #pragma unroll\n                for (int ks = 0; ks < {k_per_stage}; ++ks) sSFA[r * {k_per_stage} + ks] = (gr < M && sc0 + ks < sf_cols) ? static_cast<uint32_t>(sp[ks]) : 127U;",
+            "            }",
+        ]
+        fast_a_stmt = "    const bool fast_a = ((K & 15) == 0) && ((reinterpret_cast<uintptr_t>(A_fp8) & 15ULL) == 0ULL);"
+    elif act_mode == "i8":
+        ld_a_lines = [
+            f"            #pragma unroll\n            for (int idx = tid; idx < {smem_a_v4}; idx += {threads}) {{",
+            f"                const int r = idx / {row_v4_a}, c16 = idx - r * {row_v4_a}, gr = bm0 + r, gc = k_off + (c16 << 4);",
+            "                uint32_t w0 = 0U, w1 = 0U, w2 = 0U, w3 = 0U;",
+            "                if (gr < M && gc < K) {",
+            f"                    const int8_t* src_p = A + (static_cast<int64_t>(gr) * {eff_g} + g) * K + gc;",
+            "                    if (fast_a && gc + 15 < K) {",
+            "                        const uint4 v = *reinterpret_cast<const uint4*>(src_p);",
+            "                        w0 = sm120_i8x4_to_e4m3x4_no_i2f(v.x);",
+            "                        w1 = sm120_i8x4_to_e4m3x4_no_i2f(v.y);",
+            "                        w2 = sm120_i8x4_to_e4m3x4_no_i2f(v.z);",
+            "                        w3 = sm120_i8x4_to_e4m3x4_no_i2f(v.w);",
+            "                    } else {",
+            "                        uint8_t eb[16];",
+            "                        #pragma unroll\n                        for (int j = 0; j < 16; ++j) eb[j] = (gc + j < K) ? sm120_i8_to_e4m3_no_i2f(src_p[j]) : 0U;",
+            "                        w0 = static_cast<uint32_t>(eb[0]) | (static_cast<uint32_t>(eb[1]) << 8U) | (static_cast<uint32_t>(eb[2]) << 16U) | (static_cast<uint32_t>(eb[3]) << 24U);",
+            "                        w1 = static_cast<uint32_t>(eb[4]) | (static_cast<uint32_t>(eb[5]) << 8U) | (static_cast<uint32_t>(eb[6]) << 16U) | (static_cast<uint32_t>(eb[7]) << 24U);",
+            "                        w2 = static_cast<uint32_t>(eb[8]) | (static_cast<uint32_t>(eb[9]) << 8U) | (static_cast<uint32_t>(eb[10]) << 16U) | (static_cast<uint32_t>(eb[11]) << 24U);",
+            "                        w3 = static_cast<uint32_t>(eb[12]) | (static_cast<uint32_t>(eb[13]) << 8U) | (static_cast<uint32_t>(eb[14]) << 16U) | (static_cast<uint32_t>(eb[15]) << 24U);",
+            "                    }",
+            "                }",
+            "                u128_t pk = {w0, w1, w2, w3};",
+            f"                *(sA + r * {row_v4_a} + mxfp_swz_a(r, c16)) = pk;",
+            "            }",
+        ]
+        fast_a_stmt = "    const bool fast_a = ((K & 15) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15ULL) == 0ULL);"
+    else:
+        unpack_bf16 = [
+            f"                        vals[{i*2}]=__uint_as_float(v{i//4}.{c}<<16U); vals[{i*2+1}]=__uint_as_float(v{i//4}.{c}&0xFFFF0000U);"
+            for i, c in enumerate(("x", "y", "z", "w", "x", "y", "z", "w", "x", "y", "z", "w", "x", "y", "z", "w"))
+        ]
+        pack_e4m3 = [
+            f"                        pk_w[{w}] = static_cast<uint32_t>(sm120_pack_e4m3x2(vals[{w*4}]*inv_s, vals[{w*4+1}]*inv_s)) | (static_cast<uint32_t>(sm120_pack_e4m3x2(vals[{w*4+2}]*inv_s, vals[{w*4+3}]*inv_s)) << 16U);"
+            for w in range(8)
+        ]
+        ld_a_lines = [
+            f"            for (int blk = tid; blk < {ebm * k_per_stage}; blk += {threads}) {{",
+            f"                const int r = blk / {k_per_stage}, kk = blk - r * {k_per_stage}, gr = bm0 + r, gc = k_off + (kk << 5);",
+            "                uint32_t pk_w[8] = {0U,0U,0U,0U,0U,0U,0U,0U}; uint32_t exp_u = 127U;",
+            "                if (gr < M && gc < K) {",
+            f"                    const uint16_t* a_row_p = A_bf16 + (static_cast<int64_t>(gr) * {eff_g} + g) * K + gc; float vals[32]; float amax = 0.0f;",
+            "                    if (fast_a && gc + 31 < K) {",
+            "                        const uint4 v0 = reinterpret_cast<const uint4*>(a_row_p)[0], v1 = reinterpret_cast<const uint4*>(a_row_p)[1], v2 = reinterpret_cast<const uint4*>(a_row_p)[2], v3 = reinterpret_cast<const uint4*>(a_row_p)[3];",
+            *unpack_bf16,
+            "                    } else {",
+            "                        #pragma unroll\n                        for (int j = 0; j < 32; ++j) vals[j] = (gc + j < K) ? bf16_to_f32(a_row_p[j]) : 0.0f;",
+            "                    }",
+            "                    #pragma unroll\n                    for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(vals[j]));",
+            "                    if (amax > 0.0f) {",
+            "                        const float sc_raw = fmaxf(amax * (1.0f / 448.0f), 1.17549435e-38f);",
+            "                        const uint32_t sc_u = __float_as_uint(sc_raw);",
+            "                        exp_u = min(254U, max(1U, ((sc_u + 0x007FFFFFU) >> 23U) & 0xFFU));",
+            "                        const float inv_s = __uint_as_float((254U - exp_u) << 23U);",
+            *pack_e4m3,
+            "                    }",
+            "                }",
+            "                u128_t pk0 = {pk_w[0], pk_w[1], pk_w[2], pk_w[3]}, pk1 = {pk_w[4], pk_w[5], pk_w[6], pk_w[7]};",
+            f"                *(sA + r * {row_v4_a} + mxfp_swz_a(r, kk * 2)) = pk0;",
+            f"                *(sA + r * {row_v4_a} + mxfp_swz_a(r, kk * 2 + 1)) = pk1;",
+            f"                sSFA[r * {k_per_stage} + kk] = exp_u;",
+            "            }",
+        ]
+        fast_a_stmt = "    const bool fast_a = ((K & 7) == 0) && ((reinterpret_cast<uintptr_t>(A_bf16) & 15ULL) == 0ULL);"
+
+    # Weight staging into sB and sSFB.
+    sf_row_expr = "gr" if eff_wsrb == 1 else (f"(gr >> {eff_wsrb.bit_length() - 1})" if (eff_wsrb & (eff_wsrb - 1)) == 0 else f"(gr / {eff_wsrb})")
+    ld_sfb_lines = [
+        f"            for (int r = tid; r < {ebn}; r += {threads}) {{",
+        "                const int gr = bn0 + r, sc0 = k_off >> 5;",
+        f"                const int sf_r = {sf_row_expr};",
+        "                const uint8_t* sp = W_scale + (static_cast<int64_t>(g) * n_sf_rows + sf_r) * sf_cols + sc0;",
+        f"                #pragma unroll\n                for (int ks = 0; ks < {k_per_stage}; ++ks) sSFB[r * {k_per_stage} + ks] = (gr < N && sc0 + ks < sf_cols) ? static_cast<uint32_t>(sp[ks]) : 127U;",
+        "            }",
+    ]
+    if w_is_fp4:
+        ld_b_lines = [
+            f"            #pragma unroll\n            for (int idx = tid; idx < {smem_b_v4}; idx += {threads}) {{",
+            f"                const int r = idx / {row_v4_b}, c16 = idx - r * {row_v4_b}, gr = bn0 + r, gc_b = (k_off >> 1) + (c16 << 4);",
+            f"                u128_t* dst_p = sB + r * {row_v4_b} + mxfp_swz_b4(r, c16);",
+            "                const uint8_t* src_p = W_fp4 + (static_cast<int64_t>(g) * N + gr) * k_half + gc_b;",
+            "                if (fast_b && gr < N && gc_b + 15 < k_half) cp_async_16B(dst_p, src_p);",
+            "                else if (gr < N && gc_b < k_half) cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), src_p, min(16, k_half - gc_b));",
+            "                else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), W_fp4, 0);",
+            "            }",
+            *ld_sfb_lines,
+        ]
+        fast_b_stmt = "    const int32_t k_half = K >> 1; const bool fast_b = ((k_half & 15) == 0) && ((reinterpret_cast<uintptr_t>(W_fp4) & 15ULL) == 0ULL);"
+    else:
+        ld_b_lines = [
+            f"            #pragma unroll\n            for (int idx = tid; idx < {smem_b_v4}; idx += {threads}) {{",
+            f"                const int r = idx / {row_v4_b}, c16 = idx - r * {row_v4_b}, gr = bn0 + r, gc = k_off + (c16 << 4);",
+            f"                u128_t* dst_p = sB + r * {row_v4_b} + mxfp_swz_a(r, c16);",
+            "                const uint8_t* src_p = W_fp8 + (static_cast<int64_t>(g) * N + gr) * K + gc;",
+            "                if (fast_b && gr < N && gc + 15 < K) cp_async_16B(dst_p, src_p);",
+            "                else if (gr < N && gc < K) cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), src_p, min(16, K - gc));",
+            "                else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), W_fp8, 0);",
+            "            }",
+            *ld_sfb_lines,
+        ]
+        fast_b_stmt = "    const bool fast_b = ((K & 15) == 0) && ((reinterpret_cast<uintptr_t>(W_fp8) & 15ULL) == 0ULL);"
+
+    # MMA inner loop.
+    sfa_arg = "sfa[mi]" if use_sfa_smem else "127U"
+    mma_lines: list[str] = [
+        f"            #pragma unroll\n            for (int kk = 0; kk < {k_per_stage}; ++kk) {{",
+        f"                uint32_t ra[{tm}][4];" + (f" uint32_t sfa[{tm}];" if use_sfa_smem else ""),
+        f"                #pragma unroll\n                for (int mi = 0; mi < {tm}; ++mi) {{",
+        f"                    const int ar = wm_id * {tm * 16} + mi * 16 + (lane & 15), ac16 = kk * 2 + ((lane >> 4) & 1);",
+        f"                    ldmatrix_x4(ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], sA + ar * {row_v4_a} + mxfp_swz_a(ar, ac16));",
+        *(
+            [f"                    sfa[mi] = sSFA[(wm_id * {tm * 16} + mi * 16 + gid + (tid4 & 1) * 8) * {k_per_stage} + kk];"]
+            if use_sfa_smem else []
+        ),
+        "                }",
+    ]
+    if w_is_fp4:
+        mma_lines.extend([
+            f"                #pragma unroll\n                for (int ni = 0; ni < {tn}; ++ni) {{",
+            f"                    const int br = wn_id * {tn * 8} + ni * 8 + gid;",
+            f"                    const uint16_t* bp = reinterpret_cast<const uint16_t*>(sB + br * {row_v4_b} + mxfp_swz_b4(br, kk));",
+            "                    const uint32_t b0 = sm120_e2m1x4_packed16_to_mxf8f6f4_b32(bp[tid4]);",
+            "                    const uint32_t b1 = sm120_e2m1x4_packed16_to_mxf8f6f4_b32(bp[4 + tid4]);",
+            f"                    const uint32_t sfb = sSFB[br * {k_per_stage} + kk];",
+            f"                    #pragma unroll\n                    for (int mi = 0; mi < {tm}; ++mi) {{",
+            f"                        mma_mxf4_e4m3_e2m1_m16n8k32(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3], ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], b0, b1, {sfa_arg}, sfb);",
+            "                    }",
+            "                }",
+            "            }",
+        ])
+    else:
+        mma_lines.extend([
+            f"                #pragma unroll\n                for (int np = 0; np < {tn // 2}; ++np) {{",
+            f"                    const int br = wn_id * {tn * 8} + np * 16 + ((lane & 7) | ((lane & 16) >> 1)), bc16 = kk * 2 + ((lane >> 3) & 1);",
+            f"                    uint32_t b0, b1, b2, b3; ldmatrix_x4(b0, b1, b2, b3, sB + br * {row_v4_b} + mxfp_swz_a(br, bc16));",
+            f"                    const uint32_t sfb0 = sSFB[(wn_id * {tn * 8} + np * 16 + gid) * {k_per_stage} + kk];",
+            f"                    const uint32_t sfb1 = sSFB[(wn_id * {tn * 8} + np * 16 + 8 + gid) * {k_per_stage} + kk];",
+            f"                    #pragma unroll\n                    for (int mi = 0; mi < {tm}; ++mi) {{",
+            f"                        mma_mxf8_e4m3_m16n8k32(acc[mi][np * 2][0], acc[mi][np * 2][1], acc[mi][np * 2][2], acc[mi][np * 2][3], ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], b0, b1, {sfa_arg}, sfb0);",
+            f"                        mma_mxf8_e4m3_m16n8k32(acc[mi][np * 2 + 1][0], acc[mi][np * 2 + 1][1], acc[mi][np * 2 + 1][2], acc[mi][np * 2 + 1][3], ra[mi][0], ra[mi][1], ra[mi][2], ra[mi][3], b2, b3, {sfa_arg}, sfb1);",
+            "                    }",
+            "                }",
+            "            }",
+        ])
+
+    sf_ld_decl = (
+        f"            uint32_t* sSFA = reinterpret_cast<uint32_t*>(sB + {smem_b_v4}); uint32_t* sSFB = sSFA + {sfa_v4 * 4};"
+        if use_sfa_smem else
+        f"            uint32_t* sSFB = reinterpret_cast<uint32_t*>(sB + {smem_b_v4});"
+    )
+    sf_use_decl = (
+        f"            const uint32_t* sSFA = reinterpret_cast<const uint32_t*>(sB + {smem_b_v4}); const uint32_t* sSFB = sSFA + {sfa_v4 * 4};"
+        if use_sfa_smem else
+        f"            const uint32_t* sSFB = reinterpret_cast<const uint32_t*>(sB + {smem_b_v4});"
+    )
+    wait_stmt = "            cp_async_wait<0>();" if estg == 2 else f"            if (step + {estg - 1} < n_kt) {{ cp_async_wait<{estg - 2}>(); }} else {{ cp_async_wait<0>(); }}"
+
+    ep_lines = _emit_wire_gemm_epilogue(
+        bm=ebm, bn=ebn, tm=tm, tn=tn, wn=wn, threads=threads, groups=eff_g,
+        out_mode=out_mode, has_a_row_scale=(act_mode == "i8"),
+    )
+
+    body = [
+        "    extern __shared__ u128_t smem[];",
+        "    const int32_t tid = static_cast<int32_t>(threadIdx.x), wid = tid >> 5, lane = tid & 31, gid = lane >> 2, tid4 = lane & 3;",
+        f"    const int32_t wm_id = wid / {wn}, wn_id = wid % {wn};",
+        f"    const int32_t bn0 = static_cast<int32_t>(blockIdx.x) * {ebn}, bm0 = static_cast<int32_t>(blockIdx.y) * {ebm}, g = static_cast<int32_t>(blockIdx.z);",
+        f"    if (g >= {eff_g} || bm0 >= M || bn0 >= N) return;",
+        f"    const int32_t sf_cols = (K + 31) >> 5, n_sf_rows = (N + {eff_wsrb - 1}) / {eff_wsrb};",
+        fast_a_stmt,
+        fast_b_stmt,
+        *_emit_tc_gemm_acc_zero(tm, tn, is_i32=False),
+        f"    const int32_t n_kt = (K + {ebk - 1}) / {ebk};",
+        "    auto ld_stg = [&](int stg, int k_tile) {",
+        f"        const int32_t k_off = k_tile * {ebk};",
+        f"        u128_t* sA = smem + stg * {stage_v4}, *sB = sA + {smem_a_v4};",
+        sf_ld_decl,
+        *ld_a_lines,
+        *ld_b_lines,
+        "        cp_async_commit();",
+        "    };",
+        f"    for (int p_i = 0; p_i < {estg - 1}; ++p_i) if (p_i < n_kt) ld_stg(p_i, p_i);",
+        "    for (int step = 0; step < n_kt; ++step) {",
+        wait_stmt,
+        f"        __syncthreads(); const int pf = step + {estg - 1}; if (pf < n_kt) ld_stg(pf % {estg}, pf);",
+        f"        const u128_t* sA = smem + (step % {estg}) * {stage_v4}, *sB = sA + {smem_a_v4};",
+        sf_use_decl,
+        *mma_lines,
+        "    }",
+        *ep_lines,
+    ]
+
+    tag = "mxfp4" if w_is_fp4 else "mxfp8"
+    kname = sanitize_ident(
+        kernel_name
+        or f"sm120_tc_{tag}_a{act_mode}_o{out_mode}_g{eff_g}_rb{eff_wsrb}_{ebm}x{ebn}x{ebk}s{estg}"
+    )
+    mma_feat = "mma:mma_mxf4_e4m3_e2m1_m16n8k32" if w_is_fp4 else "mma:mma_mxf8_e4m3_m16n8k32"
+    return _emit_tc_kernel(
+        kname=kname,
+        helpers=[TC_NVRTC_PRELUDE, *swz_helpers, _MXFP4_MMA_HELPER if w_is_fp4 else _MXFP8_MMA_HELPER],
+        params=params,
+        body_stmts=body,
+        program_kind=f"tc_{tag}_wire_gemm",
+        monoid_kind=MonoidKind.SUM,
+        tile_config=(
+            ("bm", ebm), ("bn", ebn), ("bk", ebk), ("stages", estg),
+            ("groups", eff_g), ("w_scale_row_block", eff_wsrb),
+            ("act_mode", act_mode), ("out_mode", out_mode),
+        ),
+        epilogue_ops=(),
+        threads=threads,
+        smem_bytes=smem_bytes,
+        features=[
+            mma_feat, f"act_mode={act_mode}", f"out_mode={out_mode}",
+            f"groups={eff_g}", f"w_scale_row_block={eff_wsrb}",
+            f"tile={ebm}x{ebn}x{ebk}", f"stages={estg}",
+            *(["zero_i2f_i8_to_e4m3"] if act_mode == "i8" else []),
+            *(["dynamic_row_sr_i8_epilogue"] if out_mode == "i8" else []),
+        ],
+        stage_role=StageRole.TC_GEMM,
+        output_param_names=out_pnames,
+        weight_param_names=(w_name, "W_scale"),
+        launch_bounds=threads,
+    )
+
+
+def emit_sm120_mxfp8_gemm_cuda(
+    act_mode: str = "i8",
+    out_mode: str = "i8",
+    *,
+    groups: int = 1,
+    w_scale_row_block: int = 32,
+    bm: int = 32,
+    bn: int = 64,
+    bk: int = 64,
+    stages: int = 2,
+    kernel_name: str | None = None,
+) -> Sm120JitKernelSource:
+    """Emit native Blackwell SM 120 zero-float-dequant MXFP8 TC GEMM (`e4m3 x e4m3` with `ue8m0` block scales)."""
+    return _emit_wire_mxfp_gemm_cuda(
+        w_is_fp4=False,
+        act_mode=act_mode,
+        out_mode=out_mode,
+        groups=groups,
+        w_scale_row_block=w_scale_row_block,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        stages=stages,
+        kernel_name=kernel_name,
+    )
+
+
+def emit_sm120_mxfp4_gemm_cuda(
+    act_mode: str = "i8",
+    out_mode: str = "i8",
+    *,
+    groups: int = 1,
+    w_scale_row_block: int = 1,
+    bm: int = 32,
+    bn: int = 64,
+    bk: int = 64,
+    stages: int = 2,
+    kernel_name: str | None = None,
+) -> Sm120JitKernelSource:
+    """Emit native Blackwell SM 120 zero-float-dequant MXFP4 TC GEMM (`e4m3 x e2m1` with `ue8m0` block scales)."""
+    return _emit_wire_mxfp_gemm_cuda(
+        w_is_fp4=True,
+        act_mode=act_mode,
+        out_mode=out_mode,
+        groups=groups,
+        w_scale_row_block=w_scale_row_block,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        stages=stages,
+        kernel_name=kernel_name,
+    )
+
+
+def _peel_sub4_wire_codec(
+    weight_codec: CodecExpr,
+    *,
+    fwht64_act: bool,
+    fwht64_rad_mask: int | None,
+) -> tuple[CodecExpr, bool, int, int]:
+    """Peel ``OrthoWrap`` / folded ``DiagonalGauge`` / ``SparseOutlierSplit(ATOM_INT8, bulk)`` for SM 120 sub-4-bit I8 GEMM."""
+    eff_fwht64 = bool(fwht64_act)
+    ortho_mask: int | None = None
+    cur: CodecExpr = weight_codec
+    while isinstance(cur, (OrthoWrap, DiagonalGauge)):
+        if isinstance(cur, OrthoWrap):
+            b = cur.basis
+            if b.kind == OrthoKind.NONE:
+                cur = cur.inner
+            elif b.kind in (OrthoKind.PLAIN_FWHT, OrthoKind.RADEMACHER_FWHT):
+                if int(b.block_size) != 64:
+                    raise NotImplementedError(
+                        f"TODO: SM 120 emit_sm120_sub4_i8_gemm_cuda requires FWHT block_size=64, got {b.block_size}"
+                    )
+                if cur.is_transposed:
+                    raise NotImplementedError(
+                        "TODO: SM 120 emit_sm120_sub4_i8_gemm_cuda does not support transposed OrthoWrap yet"
+                    )
+                eff_fwht64 = True
+                m_val = 0 if b.kind == OrthoKind.PLAIN_FWHT else (int(b.rad_sign_mask) & 0xFFFFFFFFFFFFFFFF)
+                if ortho_mask is None:
+                    ortho_mask = m_val
+                cur = cur.inner
+            else:
+                raise NotImplementedError(
+                    f"TODO: SM 120 emit_sm120_sub4_i8_gemm_cuda unsupported OrthoBasis {b!r}"
+                )
+        else:
+            if not cur.folded_into_norm:
+                raise NotImplementedError(
+                    "TODO: SM 120 emit_sm120_sub4_i8_gemm_cuda requires DiagonalGauge(folded_into_norm=True)"
+                )
+            cur = cur.inner
+
+    if fwht64_rad_mask is not None:
+        eff_rad_mask = int(fwht64_rad_mask) & 0xFFFFFFFFFFFFFFFF
+    elif ortho_mask is not None:
+        eff_rad_mask = ortho_mask
+    elif eff_fwht64:
+        eff_rad_mask = int(RAD_FWHT64_BASIS.rad_sign_mask) & 0xFFFFFFFFFFFFFFFF
+    else:
+        eff_rad_mask = 0
+
+    sparse_k = 0
+    if isinstance(cur, SparseOutlierSplit):
+        if int(cur.block_size) != 64:
+            raise NotImplementedError(
+                f"TODO: SM 120 emit_sm120_sub4_i8_gemm_cuda requires SparseOutlierSplit block_size=64, got {cur.block_size}"
+            )
+        sparse_k = int(cur.k_outliers)
+        if sparse_k > 0:
+            if not (isinstance(cur.outlier, CodecAtom) and cur.outlier.kind == AtomKind.INT8):
+                raise NotImplementedError(
+                    f"TODO: SM 120 emit_sm120_sub4_i8_gemm_cuda SparseOutlierSplit requires ATOM_INT8 outlier, got {cur.outlier!r}"
+                )
+        cur = cur.bulk
+        while isinstance(cur, DiagonalGauge):
+            if not cur.folded_into_norm:
+                raise NotImplementedError(
+                    "TODO: SM 120 emit_sm120_sub4_i8_gemm_cuda requires DiagonalGauge(folded_into_norm=True)"
+                )
+            cur = cur.inner
+    return cur, eff_fwht64, eff_rad_mask, sparse_k
+
+
+def _emit_sub4_trit5_lut_helper() -> str:
+    entries = ", ".join(f"0x{v:08X}U" for v in TRIT5_LUT_U32)
+    return (
+        "__device__ __forceinline__ uint32_t sub4_trit5_lut_u32(uint32_t b) {\n"
+        f"    static constexpr uint32_t k_t5lut[243] = {{{entries}}};\n"
+        "    return k_t5lut[(b < 243U) ? b : 242U];\n"
+        "}"
+    )
+
+
+def _emit_sub4_a_stage_lines(
+    *,
+    bm: int,
+    row_v4: int,
+    bk_sub: int,
+    threads: int,
+    total_warps: int,
+    fwht64_act: bool,
+    rad_mask: int,
+    sa_sc_off_v4: int,
+) -> list[str]:
+    if not fwht64_act:
+        smem_a_v4 = bm * row_v4
+        return [
+            f"            #pragma unroll\n            for (int idx = tid; idx < {smem_a_v4}; idx += {threads}) {{",
+            f"                const int r = idx / {row_v4}, c16 = idx - r * {row_v4}, gr = bm0 + r, gc = k_off + (c16 << 4);",
+            f"                u128_t* dst_p = sA + r * {row_v4} + sub4_swz(r, c16);",
+            "                const int8_t* src_p = A + static_cast<int64_t>(gr) * K + gc;",
+            "                if (fast_a && gr < M && gc + 15 < K) cp_async_16B(dst_p, src_p);",
+            "                else if (gr < M && gc < K) cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), src_p, min(16, K - gc));",
+            "                else cp_async_16B_zfill_u32(cvta_shared_u32(dst_p), A, 0);",
+            "            }",
+        ]
+    r_expr = f"rb / {bk_sub}" if bk_sub > 1 else "rb"
+    kbs_expr = f"rb - r * {bk_sub}" if bk_sub > 1 else "0"
+    return [
+        f"            float* sA_blk_sc = reinterpret_cast<float*>(sA + {sa_sc_off_v4});",
+        f"            for (int rb = wid; rb < {bm * bk_sub}; rb += {total_warps}) {{",
+        f"                const int r = {r_expr}, kb_s = {kbs_expr};",
+        "                const int32_t gr = bm0 + r, gc = k_off + kb_s * 64 + (lane << 1);",
+        "                int8_t a0 = 0, a1 = 0;",
+        "                if (gr < M) {",
+        "                    const int64_t row_off = static_cast<int64_t>(gr) * K;",
+        "                    if (fast_a && gc + 1 < K) {",
+        "                        const uint16_t p16 = *reinterpret_cast<const uint16_t*>(A + row_off + gc);",
+        "                        a0 = static_cast<int8_t>(p16 & 0xFFU); a1 = static_cast<int8_t>(p16 >> 8U);",
+        "                    } else {",
+        "                        if (gc < K) a0 = A[row_off + gc];",
+        "                        if (gc + 1 < K) a1 = A[row_off + gc + 1];",
+        "                    }",
+        "                }",
+        "                int8_t q0 = 0, q1 = 0; float blk_sc = 0.125f;",
+        f"                sm120_fwht64_i8_pair_to_i8_blk_no_i2f(a0, a1, 0x{rad_mask:016X}ULL, static_cast<unsigned int>(lane), q0, q1, blk_sc);",
+        "                const int c16 = kb_s * 4 + (lane >> 3);",
+        f"                reinterpret_cast<uint16_t*>(sA + r * {row_v4} + sub4_swz(r, c16))[lane & 7] = static_cast<uint16_t>(static_cast<uint8_t>(q0)) | (static_cast<uint16_t>(static_cast<uint8_t>(q1)) << 8U);",
+        f"                if (lane == 0) sA_blk_sc[r * {bk_sub} + kb_s] = blk_sc;",
+        "            }",
+    ]
+
+
+def _emit_sub4_sparse_overwrite_block(*, row_v4: int, sparse_k: int, kb_s_expr: str, indent: str) -> list[str]:
+    return [
+        f"{indent}const int64_t sp_base = (static_cast<int64_t>(n_row) * num_k_blks + k_blk) * {sparse_k}LL;",
+        f"{indent}#pragma unroll",
+        f"{indent}for (int _s = 0; _s < {sparse_k}; ++_s) {{",
+        f"{indent}    const uint32_t sp_j = static_cast<uint32_t>(w_sp_idx[sp_base + _s]);",
+        f"{indent}    if (sp_j < 64U) {{",
+        f"{indent}        const int sc16 = ({kb_s_expr}) * 4 + static_cast<int>(sp_j >> 4U);",
+        f"{indent}        reinterpret_cast<int8_t*>(sB + r * {row_v4} + sub4_swz(r, sc16))[sp_j & 15U] = w_sp_val[sp_base + _s];",
+        f"{indent}    }}",
+        f"{indent}}}",
+    ]
+
+
+def _emit_sub4_trit5_decode_lines(
+    *,
+    bn: int,
+    row_v4: int,
+    bk_sub: int,
+    total_warps: int,
+    data_sym: str,
+    w_mul: int,
+    sparse_k: int,
+) -> list[str]:
+    r_expr = f"rb / {bk_sub}" if bk_sub > 1 else "rb"
+    kbs_expr = f"rb - r * {bk_sub}" if bk_sub > 1 else "0"
+    t0_e = f"(t0 * {w_mul})" if w_mul != 1 else "t0"
+    t1_e = f"(t1 * {w_mul})" if w_mul != 1 else "t1"
+    lines = [
+        f"            for (int rb = wid; rb < {bn * bk_sub}; rb += {total_warps}) {{",
+        f"                const int r = {r_expr}, kb_s = {kbs_expr};",
+        f"                const int32_t n_row = bn0 + r, k_blk = k_tile * {bk_sub} + kb_s;",
+        "                const bool valid = (n_row < N && k_blk < num_k_blks);",
+        "                uint32_t entry_my = 0U;",
+        "                if (valid && lane < 13) {",
+        f"                    const uint32_t b_my = static_cast<uint32_t>(__ldg({data_sym} + (static_cast<int64_t>(n_row) * num_k_blks + k_blk) * 13LL + lane));",
+        "                    entry_my = sub4_trit5_lut_u32(b_my);",
+        "                }",
+        "                const uint32_t k0 = static_cast<uint32_t>(lane) << 1U, k1 = k0 + 1U;",
+        "                const uint32_t g0 = (k0 * 205U) >> 10U, p0 = k0 - g0 * 5U;",
+        "                const uint32_t g1 = (k1 * 205U) >> 10U, p1 = k1 - g1 * 5U;",
+        "                const uint32_t e0 = __shfl_sync(0xFFFFFFFFU, entry_my, static_cast<int>(g0));",
+        "                const uint32_t e1 = __shfl_sync(0xFFFFFFFFU, entry_my, static_cast<int>(g1));",
+        "                int8_t v0 = 0, v1 = 0;",
+        "                if (valid) {",
+        "                    const int32_t t0 = static_cast<int32_t>((e0 >> ((p0 == 4U) ? 28U : (p0 << 3U))) & 3U) - 1;",
+        "                    const int32_t t1 = static_cast<int32_t>((e1 >> ((p1 == 4U) ? 28U : (p1 << 3U))) & 3U) - 1;",
+        f"                    v0 = static_cast<int8_t>({t0_e}); v1 = static_cast<int8_t>({t1_e});",
+        "                }",
+        "                const int c16 = kb_s * 4 + (lane >> 3);",
+        f"                reinterpret_cast<uint16_t*>(sB + r * {row_v4} + sub4_swz(r, c16))[lane & 7] = static_cast<uint16_t>(static_cast<uint8_t>(v0)) | (static_cast<uint16_t>(static_cast<uint8_t>(v1)) << 8U);",
+    ]
+    if sparse_k > 0:
+        lines.extend([
+            "                __syncwarp();",
+            "                if (valid && lane == 0) {",
+            *_emit_sub4_sparse_overwrite_block(row_v4=row_v4, sparse_k=sparse_k, kb_s_expr="kb_s", indent="                    "),
+            "                }",
+        ])
+    lines.append("            }")
+    return lines
+
+
+def _emit_sub4_swar_tans_decode_lines(
+    *,
+    bn: int,
+    row_v4: int,
+    bk_sub: int,
+    threads: int,
+    data_sym: str,
+    states_sym: str,
+    w_mul: int,
+    sparse_k: int,
+) -> list[str]:
+    r_expr = f"rb / {bk_sub}" if bk_sub > 1 else "rb"
+    kbs_expr = f"rb - r * {bk_sub}" if bk_sub > 1 else "0"
+    tr_e = f"(_tr * {w_mul})" if w_mul != 1 else "_tr"
+    lines = [
+        f"            for (int sid = tid; sid < {bn * bk_sub * 4}; sid += {threads}) {{",
+        "                const int j = sid & 3, rb = sid >> 2;",
+        f"                const int r = {r_expr}, kb_s = {kbs_expr};",
+        f"                const int32_t n_row = bn0 + r, k_blk = k_tile * {bk_sub} + kb_s;",
+        "                const bool valid = (n_row < N && k_blk < num_k_blks);",
+        "                if (valid) {",
+        "                    const int64_t b_idx = static_cast<int64_t>(n_row) * num_k_blks + k_blk;",
+        f"                    uint32_t st = ({states_sym}[b_idx] >> (static_cast<uint32_t>(j) << 3U)) & 0xFFU;",
+        f"                    const uint32_t bits = {data_sym}[b_idx * 4LL + j];",
+        "                    uint32_t bp = 0U;",
+        "                    #pragma unroll",
+        "                    for (int _st = 0; _st < 16; ++_st) {",
+        "                        const uint32_t _e = s_tans_lut[st & 31U];",
+        "                        const uint32_t _sym = _e & 0xFFU, _nb = (_e >> 8U) & 0xFFU, _bs = (_e >> 16U) & 0xFFU;",
+        "                        const uint32_t _rf = __funnelshift_r(bits, 0U, bp & 31U) & ((1U << _nb) - 1U);",
+        "                        st = _bs + _rf; bp += _nb;",
+        f"                        const int32_t _tr = static_cast<int32_t>(_sym) - 1; const int8_t _qv = static_cast<int8_t>({tr_e});",
+        "                        const int c16 = kb_s * 4 + (_st >> 2);",
+        f"                        reinterpret_cast<int8_t*>(sB + r * {row_v4} + sub4_swz(r, c16))[((_st & 3) << 2) + j] = _qv;",
+        "                    }",
+        "                } else {",
+        "                    #pragma unroll",
+        "                    for (int _st = 0; _st < 16; ++_st) {",
+        "                        const int c16 = kb_s * 4 + (_st >> 2);",
+        f"                        reinterpret_cast<int8_t*>(sB + r * {row_v4} + sub4_swz(r, c16))[((_st & 3) << 2) + j] = 0;",
+        "                    }",
+        "                }",
+    ]
+    if sparse_k > 0:
+        lines.extend([
+            "                __syncwarp();",
+            "                if (valid && j == 0) {",
+            *_emit_sub4_sparse_overwrite_block(row_v4=row_v4, sparse_k=sparse_k, kb_s_expr="kb_s", indent="                    "),
+            "                }",
+        ])
+    lines.append("            }")
+    return lines
+
+
+def _emit_sub4_mr_scale_spec(
+    scale_fmt: ScaleFmt, arg_prefix: str,
+) -> tuple[tuple[str, str, str], Callable[[str, str], str] | None, str]:
+    if scale_fmt == ScaleFmt.BLK64_FP16:
+        sym = f"{arg_prefix}scale"
+        return (f"const uint16_t* __restrict__ {sym}", sym, "ptr"), (
+            lambda col_e, kb_e, _s=sym: f"__half2float(*reinterpret_cast<const __half*>(&{_s}[(int64_t)({col_e}) * (num_k_blks) + ({kb_e})]))"
+        ), ""
+    if scale_fmt == ScaleFmt.BLK64_FP32:
+        sym = f"{arg_prefix}scale"
+        return (f"const float* __restrict__ {sym}", sym, "ptr"), (
+            lambda col_e, kb_e, _s=sym: f"{_s}[(int64_t)({col_e}) * (num_k_blks) + ({kb_e})]"
+        ), ""
+    if scale_fmt == ScaleFmt.PER_ROW_FP32:
+        sym = f"{arg_prefix}rscale"
+        return (f"const float* __restrict__ {sym}", sym, "ptr"), None, sym
+    raise NotImplementedError(
+        f"TODO: SM 120 emit_sm120_sub4_i8_gemm_cuda unsupported MixedRadixPack scale_fmt={scale_fmt!r}"
+    )
+
+
+def emit_sm120_sub4_i8_gemm_cuda(
+    weight_codec: CodecExpr,
+    *,
+    out_mode: str = "i8",
+    fwht64_act: bool = False,
+    fwht64_rad_mask: int | None = None,
+    bm: int = 32,
+    bn: int = 64,
+    bk: int = 64,
+    stages: int = 2,
+    kernel_name: str | None = None,
+) -> Sm120JitKernelSource:
+    """Emit zero-I2F SM 120 ``mma_s8_m16n8k32`` sub-4-bit GEMM (``StreamLutCode`` / ``trit5`` / ``swar_tans`` / ``SparseOutlierSplit`` + optional fused in-register ``FWHT64``) ``act=I8 -> out=I8/BF16/F32``."""
+    if out_mode not in ("i8", "bf16", "f32"):
+        raise ValueError(f"Unsupported out_mode={out_mode!r}; expected one of ('i8', 'bf16', 'f32')")
+    ebm, ebn, ebk, estg, wm, wn, tm, tn = _validate_wire_gemm_tile(bm, bn, bk, stages)
+    threads = wm * wn * 32
+    total_warps = wm * wn
+    row_v4 = ebk // 16
+    k_per_stage = ebk // 32
+    bk_sub = ebk // 64
+    smem_a_v4 = ebm * row_v4
+    smem_b_v4 = ebn * row_v4
+
+    bulk_codec, eff_fwht64, eff_rad_mask, sparse_k = _peel_sub4_wire_codec(
+        weight_codec, fwht64_act=fwht64_act, fwht64_rad_mask=fwht64_rad_mask,
+    )
+    arg_prefix = "w_bulk_" if sparse_k > 0 else "w_"
+    sparse_params: list[tuple[str, str, str]] = (
+        [
+            ("const uint8_t* __restrict__ w_sp_idx", "w_sp_idx", "ptr"),
+            ("const int8_t* __restrict__ w_sp_val", "w_sp_val", "ptr"),
+        ]
+        if sparse_k > 0 else []
+    )
+    fwht_tag = ""
+    if eff_fwht64:
+        def_mask = int(RAD_FWHT64_BASIS.rad_sign_mask) & 0xFFFFFFFFFFFFFFFF
+        fwht_tag = "_fwht64" if eff_rad_mask == def_mask else f"_fwht64_m{eff_rad_mask & 0xFFFF:04x}"
+    kname = sanitize_ident(
+        kernel_name or f"sm120_tc_sub4_i8_{weight_codec.label()}{fwht_tag}_o{out_mode}_{ebm}x{ebn}x{ebk}s{estg}"
+    )
+
+    swz_mask = row_v4 - 1
+    swz_src = f"__device__ __forceinline__ int sub4_swz(int r, int c16) {{ return c16 ^ (r & {swz_mask}); }}"
+    extra_helpers: list[str] = []
+    lut_lines: list[str] = []
+    lut_smem = 0
+    lut_feats: list[str] = []
+    codec_row_scale_sym = ""
+    codec_gscale_sym = ""
+    w_blk_loader: Callable[[str, str], str] | None = None
+    stage_raw_b = False
+    smem_braw_v4 = 0
+    load_b_raw: list[str] = []
+    unpack_b: list[str] = []
+    w_params: list[tuple[str, str, str]] = []
+    dec_feats: list[str] = []
+
+    if isinstance(bulk_codec, MixedRadixPack) and bulk_codec.storage_packing in ("trit5", "swar_tans"):
+        w_mul = 16 if sparse_k > 0 else 1
+        sc_param, w_blk_loader, codec_row_scale_sym = _emit_sub4_mr_scale_spec(bulk_codec.scale_fmt, arg_prefix)
+        data_sym = f"{arg_prefix}data"
+        if bulk_codec.storage_packing == "trit5":
+            w_params = [(f"const uint8_t* __restrict__ {data_sym}", data_sym, "ptr"), sc_param, *sparse_params]
+            extra_helpers.append(_emit_sub4_trit5_lut_helper())
+            unpack_b = _emit_sub4_trit5_decode_lines(
+                bn=ebn, row_v4=row_v4, bk_sub=bk_sub, total_warps=total_warps,
+                data_sym=data_sym, w_mul=w_mul, sparse_k=sparse_k,
+            )
+            dec_feats.append("trit5_i8_smem")
+        else:
+            st_sym = f"{arg_prefix}tans_states"
+            tlut_sym = f"{arg_prefix}tans_lut"
+            w_params = [
+                (f"const uint32_t* __restrict__ {data_sym}", data_sym, "ptr"),
+                (f"const uint32_t* __restrict__ {st_sym}", st_sym, "ptr"),
+                (f"const uint32_t* __restrict__ {tlut_sym}", tlut_sym, "ptr"),
+                sc_param,
+                *sparse_params,
+            ]
+            lut_smem = 128
+            lut_lines = [
+                "    uint32_t* s_tans_lut = reinterpret_cast<uint32_t*>(s_lut_base);",
+                f"    if (tid < 32) s_tans_lut[tid] = {tlut_sym}[tid];",
+                "    __syncthreads();",
+            ]
+            lut_feats = ["smem_tans_lut32"]
+            unpack_b = _emit_sub4_swar_tans_decode_lines(
+                bn=ebn, row_v4=row_v4, bk_sub=bk_sub, threads=threads,
+                data_sym=data_sym, states_sym=st_sym, w_mul=w_mul, sparse_k=sparse_k,
+            )
+            dec_feats.append("swar_tans_i8_smem")
+    else:
+        weight_micro = lower_codec_expr(bulk_codec, direction=Direction.DECODE, skip_fwht=True)
+        if not _codec_micro_supports_i8(weight_micro):
+            raise NotImplementedError(
+                f"TODO: SM 120 emit_sm120_sub4_i8_gemm_cuda requires an I8-decodable CodecExpr, got {weight_codec!r}"
+            )
+        w_has_blk_sc = _codec_micro_has_blk_scale(weight_micro)
+        w_blk_loader = _extract_i8_blk_scale_loader(weight_micro, arg_prefix, "num_k_blks") if w_has_blk_sc else None
+        if w_has_blk_sc and w_blk_loader is None:
+            raise NotImplementedError(
+                f"TODO: SM 120 emit_sm120_sub4_i8_gemm_cuda unsupported block scale format in {weight_codec!r}"
+            )
+        rscale_sps = [sp for sp in weight_micro.inputs if not sp.is_scalar and sp.role == StreamRole.ROW_SCALE]
+        gscale_sps = [sp for sp in weight_micro.inputs if not sp.is_scalar and sp.role == StreamRole.GLOBAL_SCALE]
+        codec_row_scale_sym = f"{arg_prefix}{rscale_sps[0].name}" if rscale_sps else ""
+        codec_gscale_sym = f"{arg_prefix}{gscale_sps[0].name}" if gscale_sps else ""
+
+        raw_b_spec = sm120_raw_payload(weight_micro)
+        stage_raw_b = raw_b_spec is not None and int(raw_b_spec.block_bytes) > 0
+        raw_b_v4 = ((int(raw_b_spec.block_bytes) + 15) // 16) if (stage_raw_b and raw_b_spec is not None) else 0
+        smem_braw_v4 = (ebn * raw_b_v4 * bk_sub) if stage_raw_b else 0
+
+        lut_lines, ptr_ov, lut_smem, lut_feats = plan_sm120_cta_lut_preload(
+            weight_micro, arg_prefix, smem_base_expr="s_lut_base", threads=threads, lut_budget_bytes=2048,
+        )
+        if stage_raw_b and raw_b_spec is not None:
+            raw_off = f"(r * {bk_sub} + kb_s) * {raw_b_v4}" if bk_sub > 1 else f"r * {raw_b_v4}"
+            ptr_ov = {
+                **ptr_ov,
+                raw_b_spec.name: f"reinterpret_cast<const {_RAW_CTY_MAP.get(raw_b_spec.dtype, 'uint8_t')}*>(sB_raw + {raw_off})",
+            }
+        k_blk_expr = "k_blk" if bk_sub > 1 else "k_tile"
+        stream_paths: dict[str, str] = {}
+        w_base_params, w_call = cuda_codec_params_and_call_args(
+            weight_micro,
+            arg_prefix,
+            f"(int64_t)n_row * num_k_blks + {k_blk_expr}",
+            k_blk_expr,
+            row_idx_expr="n_row",
+            ptr_overrides=ptr_ov,
+            stream_paths=stream_paths,
+        )
+        w_params = [*w_base_params, *sparse_params]
+        b_dec_args = ", ".join(w_call)
+        w_dec_fn = sanitize_ident(f"{kname}_dec_w")
+        extra_helpers.append(_emit_codec_cuda_for_codomain(weight_micro, w_dec_fn, codomain=ExecCodomain.I8))
+        if stage_raw_b and raw_b_spec is not None:
+            load_b_raw = _emit_tc_raw_b_cp_async(
+                smem_braw_v4=smem_braw_v4,
+                raw_v4=raw_b_v4,
+                threads=threads,
+                raw_ptr=f"{arg_prefix}{raw_b_spec.name}",
+                nkb_expr="num_k_blks",
+                block_bytes=int(raw_b_spec.block_bytes),
+                zfill_ptr="A",
+                bk_sub=bk_sub,
+            )
+        unpack_b = _emit_tc_codec_b_unpack(
+            bn=ebn,
+            total_warps=total_warps,
+            dec_fn=w_dec_fn,
+            call_args=b_dec_args,
+            row_v4=row_v4,
+            swz_fn="sub4_swz",
+            bk_sub=bk_sub,
+            nkb_expr="num_k_blks",
+            target_i8=True,
+        )
+        if sparse_k > 0:
+            unpack_b.extend([
+                "            __syncwarp();",
+                f"            if (lane == 0) for (int r = wid; r < {ebn}; r += {total_warps}) {{",
+                "                const int32_t n_row = bn0 + r;",
+                "                if (n_row < N) {",
+                f"                    #pragma unroll\n                    for (int kb_s = 0; kb_s < {bk_sub}; ++kb_s) {{",
+                f"                        const int32_t k_blk = k_tile * {bk_sub} + kb_s;",
+                "                        if (k_blk < num_k_blks) {",
+                *_emit_sub4_sparse_overwrite_block(row_v4=row_v4, sparse_k=sparse_k, kb_s_expr="kb_s", indent="                            "),
+                "                        }",
+                "                    }",
+                "                }",
+                "            }",
+            ])
+        dec_feats.append("codec_i8_smem")
+
+    params: list[tuple[str, str, str]] = [
+        ("const int8_t* __restrict__ A", "A", "ptr"),
+        ("const float* __restrict__ A_row_scale", "A_row_scale", "ptr"),
+        *w_params,
+    ]
+    w_pnames = tuple(pn for _, pn, ct in w_params if ct == "ptr")
+    if out_mode == "i8":
+        params.extend([
+            ("int8_t* __restrict__ O_i8", "O_i8", "ptr"),
+            ("float* __restrict__ O_row_scale", "O_row_scale", "ptr"),
+            ("float* __restrict__ tmp_f32", "tmp_f32", "ptr"),
+            ("uint32_t* __restrict__ tmp_amax_u32", "tmp_amax_u32", "ptr"),
+            ("uint32_t* __restrict__ tmp_done", "tmp_done", "ptr"),
+        ])
+        out_pnames: tuple[str, ...] = ("O_i8", "O_row_scale")
+    elif out_mode == "bf16":
+        params.append(("uint16_t* __restrict__ O", "O", "ptr"))
+        out_pnames = ("O",)
+    else:
+        params.append(("float* __restrict__ O", "O", "ptr"))
+        out_pnames = ("O",)
+    params.extend([
+        ("int32_t M", "M", "i32"),
+        ("int32_t N", "N", "i32"),
+        ("int32_t K", "K", "i32"),
+        *([("uint32_t prng_seed", "prng_seed", "u32")] if out_mode == "i8" else []),
+    ])
+
+    smem_b_stage_v4 = smem_braw_v4 if stage_raw_b else smem_b_v4
+    smem_asc_v4 = ((ebm * bk_sub + 3) // 4) if eff_fwht64 else 0
+    sa_sc_off_v4 = smem_a_v4 + smem_b_stage_v4
+    stage_v4 = sa_sc_off_v4 + smem_asc_v4
+    pipe_bytes = stage_v4 * 16 * estg
+    scratch_bytes = (smem_b_v4 * 16) if stage_raw_b else 0
+    lut_base_v4 = (pipe_bytes + scratch_bytes) // 16
+    ep_smem_bytes = (((wn * ebm + ebm + 4) * 4 + 15) // 16) * 16
+    smem_bytes = max(pipe_bytes + scratch_bytes + lut_smem, ep_smem_bytes)
+
+    load_a = _emit_sub4_a_stage_lines(
+        bm=ebm, row_v4=row_v4, bk_sub=bk_sub, threads=threads, total_warps=total_warps,
+        fwht64_act=eff_fwht64, rad_mask=eff_rad_mask, sa_sc_off_v4=sa_sc_off_v4,
+    )
+    use_blk_scaled_mma = (w_blk_loader is not None) or eff_fwht64
+    acc_is_i32 = not use_blk_scaled_mma
+    if use_blk_scaled_mma:
+        mma_prefix = [f"            const float* sA_blk_sc = reinterpret_cast<const float*>(sA + {sa_sc_off_v4});"] if eff_fwht64 else []
+        mma_lines = [
+            *mma_prefix,
+            *_emit_s8_blk64_scaled_mma_lines(
+                tm=tm, tn=tn, bk_sub=bk_sub, row_v4=row_v4, swz_fn="sub4_swz",
+                blk_sc_loader=w_blk_loader, nkb_expr="num_k_blks", k_tile_expr="(kt0 + step)",
+                a_blk_sc_sym="sA_blk_sc" if eff_fwht64 else "",
+                indent="            ",
+            ),
+        ]
+    else:
+        mma_lines = _emit_mma_inner_loop(
+            tm=tm, tn=tn, k_per_stage=k_per_stage, row_v4=row_v4, swz_fn="sub4_swz",
+            mma_fn="mma_s8_m16n8k32", is_s8=True, indent="            ",
+        )
+
+    pipe_lines = _emit_stratum_pipeline(
+        stages=estg,
+        split_k=1,
+        sk_tot_expr="",
+        stg_v4=stage_v4,
+        sa_v4=smem_a_v4,
+        sb_v4=smem_b_stage_v4,
+        bm=ebm,
+        kps=k_per_stage,
+        k_off_expr=f"k_tile * {ebk}",
+        ld_body=[*load_a, *(load_b_raw if stage_raw_b else []), "            cp_async_commit();"],
+        mma_lines=mma_lines,
+        is_nvfp4_sf=False,
+        use_raw_b=stage_raw_b,
+        post_wait_unpack=unpack_b if stage_raw_b else None,
+        post_mma_decode=unpack_b if not stage_raw_b else None,
+        pre_computed_kt=True,
+        post_sync=False,
+    )
+
+    ep_lines = _emit_wire_gemm_epilogue(
+        bm=ebm, bn=ebn, tm=tm, tn=tn, wn=wn, threads=threads, groups=1,
+        out_mode=out_mode, has_a_row_scale=True, acc_is_i32=acc_is_i32,
+        extra_col_scale=codec_row_scale_sym, extra_gscale=codec_gscale_sym,
+    )
+    smem_decls = [
+        *([f"    u128_t* sB_scratch = smem + {pipe_bytes // 16};"] if stage_raw_b else []),
+        *([f"    u128_t* s_lut_base = smem + {lut_base_v4};"] if lut_smem else []),
+    ]
+    body = [
+        "    extern __shared__ u128_t smem[];",
+        *smem_decls,
+        "    const int32_t tid = static_cast<int32_t>(threadIdx.x), wid = tid >> 5, lane = tid & 31, gid = lane >> 2, tid4 = lane & 3;",
+        "    (void)gid; (void)tid4;",
+        f"    const int32_t wm_id = wid / {wn}, wn_id = wid % {wn};",
+        f"    const int32_t bn0 = static_cast<int32_t>(blockIdx.x) * {ebn}, bm0 = static_cast<int32_t>(blockIdx.y) * {ebm}, g = 0; (void)g;",
+        "    if (bm0 >= M || bn0 >= N) return;",
+        f"    const int32_t num_k_blks = (K + 63) / 64, kt_start = 0, kt_end = (K + {ebk - 1}) / {ebk};",
+        "    const bool fast_a = ((K & 15) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15ULL) == 0ULL);",
+        *lut_lines,
+        *_emit_tc_gemm_acc_zero(tm, tn, is_i32=acc_is_i32),
+        "    {",
+        *pipe_lines,
+        "    }",
+        *ep_lines,
+    ]
+    return _emit_tc_kernel(
+        kname=kname,
+        helpers=[TC_NVRTC_PRELUDE, swz_src, _S8_MMA_HELPER, *extra_helpers],
+        params=params,
+        body_stmts=body,
+        program_kind="tc_sub4_i8_wire_gemm",
+        monoid_kind=MonoidKind.SUM,
+        tile_config=(
+            ("bm", ebm), ("bn", ebn), ("bk", ebk), ("stages", estg),
+            ("out_mode", out_mode), ("codec", weight_codec.label()),
+            ("fwht64_act", eff_fwht64), ("sparse_k", sparse_k),
+        ),
+        epilogue_ops=(),
+        threads=threads,
+        smem_bytes=smem_bytes,
+        features=[
+            "mma:mma_s8_m16n8k32",
+            "act_mode=i8",
+            f"out_mode={out_mode}",
+            *dec_feats,
+            *(["fwht64_act_no_i2f"] if eff_fwht64 else []),
+            *([f"sparse_outlier_k{sparse_k}_overwrite"] if sparse_k > 0 else []),
+            *(["s8_blk64_scaled_no_i2f"] if not acc_is_i32 else ["s8_i32_no_i2f"]),
+            *(["dynamic_row_sr_i8_epilogue"] if out_mode == "i8" else []),
+            f"tile={ebm}x{ebn}x{ebk}",
+            f"stages={estg}",
+            *lut_feats,
+        ],
+        stage_role=StageRole.TC_GEMM,
+        output_param_names=out_pnames,
+        weight_param_names=w_pnames,
+        launch_bounds=threads,
+    )
+
+
+class Sm120WireGemmWorkspace:
+    """Per-device reusable scratch arena for dynamic per-row ``out_mode='i8'`` SM 120 TC GEMMs.
+
+    ``tmp_amax_u32`` and ``tmp_done`` are zero-initialized on allocation/growth and reset to zero
+    by the last CTA of each row tile, so repeated GEMM launches incur zero host sync and zero memset.
+    """
+
+    def __init__(self, device: int | str | Any) -> None:
+        import torch
+
+        self.dev_idx = _require_sm120_torch_device(device)
+        self.device = torch.device("cuda", self.dev_idx)
+        self._tmp_f32: Any = None
+        self._tmp_amax: Any = None
+        self._tmp_done: Any = None
+
+    def ensure(self, m: int, total_n: int, g_m: int) -> tuple[int, int, int]:
+        import torch
+
+        need_f32 = max(1, int(m) * int(total_n))
+        need_amax = max(1, int(m))
+        need_done = max(1, int(g_m))
+        with torch.cuda.device(self.device):
+            if self._tmp_f32 is None or int(self._tmp_f32.numel()) < need_f32:
+                self._tmp_f32 = torch.empty((need_f32,), dtype=torch.float32, device=self.device)
+            if self._tmp_amax is None or int(self._tmp_amax.numel()) < need_amax:
+                self._tmp_amax = torch.zeros((need_amax,), dtype=torch.int32, device=self.device)
+            if self._tmp_done is None or int(self._tmp_done.numel()) < need_done:
+                self._tmp_done = torch.zeros((need_done,), dtype=torch.int32, device=self.device)
+        return (
+            int(self._tmp_f32.data_ptr()),
+            int(self._tmp_amax.data_ptr()),
+            int(self._tmp_done.data_ptr()),
+        )
+
+
+_DEFAULT_WIRE_WORKSPACES: dict[int, Sm120WireGemmWorkspace] = {}
+
+
+def _get_wire_workspace(device: Any, workspace: Sm120WireGemmWorkspace | None) -> Sm120WireGemmWorkspace:
+    dev_idx = _require_sm120_torch_device(device)
+    if workspace is not None:
+        if workspace.dev_idx != dev_idx:
+            raise ValueError(f"Workspace is on cuda:{workspace.dev_idx}, expected cuda:{dev_idx}")
+        return workspace
+    ws = _DEFAULT_WIRE_WORKSPACES.get(dev_idx)
+    if ws is None:
+        ws = Sm120WireGemmWorkspace(dev_idx)
+        _DEFAULT_WIRE_WORKSPACES[dev_idx] = ws
+    return ws
+
+
+def _tile_dim_from_compiled(compiled: Sm120CompiledKernel, key: str, default: int) -> int:
+    for k, v in compiled.source.tile_config:
+        if k == key:
+            return int(v)
+    return int(default)
+
+
+def audit_sm120_ptx_zero_dequant(
+    compiled: Sm120CompiledKernel,
+    *,
+    allow_bf16_out: bool = False,
+) -> dict[str, int]:
+    """Audit compiled SM 120 PTX for zero integer<->float conversions and zero BF16 bounce on I8 wire."""
+    ptx_text = compiled.ptx.decode("utf-8", errors="replace")
+    code_lines = [ln for ln in ptx_text.splitlines() if not ln.lstrip().startswith("//")]
+    ptx_code = "\n".join(code_lines)
+    i2f_n = len(_PTX_I2F_RE.findall(ptx_code))
+    f2i_n = len(_PTX_F2I_RE.findall(ptx_code))
+    bf16_cvt_n = len(_PTX_BF16_CVT_RE.findall(ptx_code))
+    src_body = compiled.source.cuda_source.split('extern "C" __global__', 1)[-1]
+    f32_to_bf16_src_n = src_body.count("f32_to_bf16_rn(")
+    mma_mxf_n = ptx_code.count("mma.sync.aligned.kind::mxf8f6f4")
+    mma_s8_n = ptx_code.count("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32")
+    stats = {
+        "i2f_ptx": i2f_n,
+        "f2i_ptx": f2i_n,
+        "bf16_cvt_ptx": bf16_cvt_n,
+        "f32_to_bf16_rn_src": f32_to_bf16_src_n,
+        "mma_mxf8f6f4_ptx": mma_mxf_n,
+        "mma_s8_ptx": mma_s8_n,
+    }
+    if i2f_n > 0 or f2i_n > 0:
+        raise RuntimeError(
+            f"SM 120 kernel {compiled.source.kernel_name!r} failed zero-I2F/F2I PTX audit: {stats}"
+        )
+    if (not allow_bf16_out) and (bf16_cvt_n > 0 or f32_to_bf16_src_n > 0):
+        raise RuntimeError(
+            f"SM 120 wire kernel {compiled.source.kernel_name!r} emitted prohibited BF16 conversion: {stats}"
+        )
+    return stats
+
+
+def _run_wire_mxfp_gemm(
+    compiled: Sm120CompiledKernel,
+    *,
+    w_is_fp4: bool,
+    act_mode: str,
+    out_mode: str,
+    a: Any,
+    w_data: Any,
+    w_scale: Any,
+    a_scale: Any = None,
+    groups: int = 1,
+    prng_seed: int = 0x12345678,
+    workspace: Sm120WireGemmWorkspace | None = None,
+    out: Any = None,
+    out_scale: Any = None,
+) -> Any:
+    import torch
+
+    dev_idx = _require_sm120_torch_device(a.device)
+    dev = torch.device("cuda", dev_idx)
+    eff_g = int(groups)
+    a_c = a.contiguous()
+    w_c = w_data.contiguous()
+    ws_c = w_scale.contiguous()
+    if w_c.element_size() != 1 or ws_c.element_size() != 1:
+        raise ValueError(f"Expected 1-byte weight & scale elements, got {w_c.dtype} and {ws_c.dtype}")
+
+    if w_c.ndim == 2:
+        if int(w_c.size(0)) % eff_g != 0:
+            raise ValueError(f"Weight rows {w_c.size(0)} not divisible by groups={eff_g}")
+        n_g = int(w_c.size(0)) // eff_g
+        k_g = int(w_c.size(1)) * (2 if w_is_fp4 else 1)
+    elif w_c.ndim == 3:
+        if int(w_c.size(0)) != eff_g:
+            raise ValueError(f"Weight dim0={w_c.size(0)} != groups={eff_g}")
+        n_g = int(w_c.size(1))
+        k_g = int(w_c.size(2)) * (2 if w_is_fp4 else 1)
+    else:
+        raise ValueError(f"Expected 2D or 3D weight tensor, got shape {tuple(w_c.shape)}")
+
+    if int(a_c.numel()) % (eff_g * k_g) != 0:
+        raise ValueError(f"Activation shape {tuple(a_c.shape)} incompatible with groups={eff_g}, k_g={k_g}")
+    m = int(a_c.numel()) // (eff_g * k_g)
+    total_n = eff_g * n_g
+
+    if act_mode == "i8":
+        if a_c.dtype != torch.int8:
+            raise ValueError(f"act_mode='i8' requires torch.int8 activation, got {a_c.dtype}")
+        if a_scale is None:
+            raise ValueError("act_mode='i8' requires a_scale (A_row_scale: [M] float32)")
+        a_sc_c = a_scale.contiguous()
+        if a_sc_c.dtype != torch.float32 or int(a_sc_c.numel()) < m:
+            raise ValueError(f"Expected float32 a_scale of len >= {m}, got {a_sc_c.dtype} {tuple(a_sc_c.shape)}")
+        act_ptrs = [int(a_c.data_ptr()), int(a_sc_c.data_ptr())]
+    elif act_mode == "mxfp8_raw":
+        if a_c.element_size() != 1:
+            raise ValueError(f"act_mode='mxfp8_raw' requires 1-byte FP8 activation, got {a_c.dtype}")
+        if a_scale is None:
+            raise ValueError("act_mode='mxfp8_raw' requires a_scale (UE8M0 [M, G*K_g//32])")
+        a_sc_c = a_scale.contiguous()
+        if a_sc_c.element_size() != 1:
+            raise ValueError(f"act_mode='mxfp8_raw' requires 1-byte UE8M0 a_scale, got {a_sc_c.dtype}")
+        act_ptrs = [int(a_c.data_ptr()), int(a_sc_c.data_ptr())]
+    elif act_mode == "bf16":
+        if a_c.dtype != torch.bfloat16:
+            raise ValueError(f"act_mode='bf16' requires torch.bfloat16 activation, got {a_c.dtype}")
+        act_ptrs = [int(a_c.data_ptr())]
+    else:
+        raise ValueError(f"Unsupported act_mode={act_mode!r}")
+
+    bm = _tile_dim_from_compiled(compiled, "bm", 32)
+    bn = _tile_dim_from_compiled(compiled, "bn", 64)
+    g_n = (n_g + bn - 1) // bn
+    g_m = (m + bm - 1) // bm
+
+    if out_mode == "i8":
+        o_t = torch.empty((m, total_n), dtype=torch.int8, device=dev) if out is None else out
+        os_t = torch.empty((m,), dtype=torch.float32, device=dev) if out_scale is None else out_scale
+        if m == 0 or n_g == 0:
+            return o_t, os_t
+        ws = _get_wire_workspace(dev, workspace)
+        tmp_f32_p, tmp_amax_p, tmp_done_p = ws.ensure(m, total_n, g_m)
+        args: list[Any] = [
+            *act_ptrs,
+            int(w_c.data_ptr()),
+            int(ws_c.data_ptr()),
+            int(o_t.data_ptr()),
+            int(os_t.data_ptr()),
+            tmp_f32_p,
+            tmp_amax_p,
+            tmp_done_p,
+            m,
+            n_g,
+            k_g,
+            int(prng_seed) & 0xFFFFFFFF,
+        ]
+        with torch.cuda.device(dev):
+            compiled.launch((g_n, g_m, eff_g), args, stream=torch.cuda.current_stream(dev).cuda_stream)
+        return o_t, os_t
+
+    o_dtype = torch.bfloat16 if out_mode == "bf16" else torch.float32
+    o_t = torch.empty((m, total_n), dtype=o_dtype, device=dev) if out is None else out
+    if m == 0 or n_g == 0:
+        return o_t
+    args = [
+        *act_ptrs,
+        int(w_c.data_ptr()),
+        int(ws_c.data_ptr()),
+        int(o_t.data_ptr()),
+        m,
+        n_g,
+        k_g,
+    ]
+    with torch.cuda.device(dev):
+        compiled.launch((g_n, g_m, eff_g), args, stream=torch.cuda.current_stream(dev).cuda_stream)
+    return o_t
+
+
+def run_sm120_mxfp8_gemm(
+    compiled: Sm120CompiledKernel,
+    *,
+    act_mode: str,
+    out_mode: str,
+    a: Any,
+    w_fp8: Any,
+    w_scale: Any,
+    a_scale: Any = None,
+    groups: int = 1,
+    prng_seed: int = 0x12345678,
+    workspace: Sm120WireGemmWorkspace | None = None,
+    out: Any = None,
+    out_scale: Any = None,
+) -> Any:
+    """Launch a compiled ``emit_sm120_mxfp8_gemm_cuda`` kernel on SM 120."""
+    return _run_wire_mxfp_gemm(
+        compiled,
+        w_is_fp4=False,
+        act_mode=act_mode,
+        out_mode=out_mode,
+        a=a,
+        w_data=w_fp8,
+        w_scale=w_scale,
+        a_scale=a_scale,
+        groups=groups,
+        prng_seed=prng_seed,
+        workspace=workspace,
+        out=out,
+        out_scale=out_scale,
+    )
+
+
+def run_sm120_mxfp4_gemm(
+    compiled: Sm120CompiledKernel,
+    *,
+    act_mode: str,
+    out_mode: str,
+    a: Any,
+    w_fp4: Any,
+    w_scale: Any,
+    a_scale: Any = None,
+    groups: int = 1,
+    prng_seed: int = 0x12345678,
+    workspace: Sm120WireGemmWorkspace | None = None,
+    out: Any = None,
+    out_scale: Any = None,
+) -> Any:
+    """Launch a compiled ``emit_sm120_mxfp4_gemm_cuda`` kernel on SM 120."""
+    return _run_wire_mxfp_gemm(
+        compiled,
+        w_is_fp4=True,
+        act_mode=act_mode,
+        out_mode=out_mode,
+        a=a,
+        w_data=w_fp4,
+        w_scale=w_scale,
+        a_scale=a_scale,
+        groups=groups,
+        prng_seed=prng_seed,
+        workspace=workspace,
+        out=out,
+        out_scale=out_scale,
+    )
+
+
+def run_sm120_sub4_i8_gemm(
+    compiled: Sm120CompiledKernel,
+    *,
+    out_mode: str,
+    a_i8: Any,
+    a_row_scale: Any,
+    streams: Mapping[str, Any],
+    n_dim: int,
+    k_dim: int,
+    prng_seed: int = 0x12345678,
+    workspace: Sm120WireGemmWorkspace | None = None,
+    out: Any = None,
+    out_scale: Any = None,
+) -> Any:
+    """Launch a compiled ``emit_sm120_sub4_i8_gemm_cuda`` kernel on SM 120."""
+    import torch
+
+    dev_idx = _require_sm120_torch_device(a_i8.device)
+    dev = torch.device("cuda", dev_idx)
+    a_c = a_i8.contiguous()
+    sc_c = a_row_scale.contiguous()
+    if a_c.dtype != torch.int8:
+        raise ValueError(f"Expected int8 activation, got {a_c.dtype}")
+    if sc_c.dtype != torch.float32:
+        raise ValueError(f"Expected float32 a_row_scale, got {sc_c.dtype}")
+    k_i, n_i = int(k_dim), int(n_dim)
+    if int(a_c.numel()) % k_i != 0:
+        raise ValueError(f"Activation numel {a_c.numel()} not divisible by k_dim={k_i}")
+    m = int(a_c.numel()) // k_i
+    bm = _tile_dim_from_compiled(compiled, "bm", 32)
+    bn = _tile_dim_from_compiled(compiled, "bn", 64)
+    g_n = (n_i + bn - 1) // bn
+    g_m = (m + bm - 1) // bm
+
+    if out_mode == "i8":
+        o_t = torch.empty((m, n_i), dtype=torch.int8, device=dev) if out is None else out
+        os_t = torch.empty((m,), dtype=torch.float32, device=dev) if out_scale is None else out_scale
+        if m == 0 or n_i == 0:
+            return o_t, os_t
+        ws = _get_wire_workspace(dev, workspace)
+        tmp_f32_p, tmp_amax_p, tmp_done_p = ws.ensure(m, n_i, g_m)
+    else:
+        o_dtype = torch.bfloat16 if out_mode == "bf16" else torch.float32
+        o_t = torch.empty((m, n_i), dtype=o_dtype, device=dev) if out is None else out
+        os_t = None
+        if m == 0 or n_i == 0:
+            return o_t
+        tmp_f32_p = tmp_amax_p = tmp_done_p = 0
+
+    args: list[Any] = []
+    for pn in compiled.source.param_names:
+        if pn == "A":
+            args.append(int(a_c.data_ptr()))
+        elif pn == "A_row_scale":
+            args.append(int(sc_c.data_ptr()))
+        elif pn.startswith("w_"):
+            sk = pn[2:]
+            if sk not in streams:
+                raise KeyError(f"Missing sub4 weight stream {sk!r} for {compiled.source.kernel_name!r} (have {sorted(streams)})")
+            args.append(int(streams[sk].data_ptr()))
+        elif pn in ("O", "O_i8"):
+            args.append(int(o_t.data_ptr()))
+        elif pn == "O_row_scale":
+            assert os_t is not None
+            args.append(int(os_t.data_ptr()))
+        elif pn == "tmp_f32":
+            args.append(tmp_f32_p)
+        elif pn == "tmp_amax_u32":
+            args.append(tmp_amax_p)
+        elif pn == "tmp_done":
+            args.append(tmp_done_p)
+        elif pn == "M":
+            args.append(m)
+        elif pn == "N":
+            args.append(n_i)
+        elif pn == "K":
+            args.append(k_i)
+        elif pn == "prng_seed":
+            args.append(int(prng_seed) & 0xFFFFFFFF)
+        else:
+            raise RuntimeError(f"Unsupported parameter {pn!r} in {compiled.source.kernel_name!r}")
+
+    with torch.cuda.device(dev):
+        compiled.launch((g_n, g_m, 1), args, stream=torch.cuda.current_stream(dev).cuda_stream)
+    return (o_t, os_t) if out_mode == "i8" else o_t
+
+
 __all__ = [
-    "compile_and_load_tc_kernel", "lower_tc_gemm_to_sm120_cuda",
-    "lower_tc_splitk_gemm_to_sm120_cuda", "lower_tc_streaming_softmax_to_sm120_cuda",
+    "Sm120WireGemmWorkspace",
+    "audit_sm120_ptx_zero_dequant",
+    "compile_and_load_tc_kernel",
+    "emit_sm120_mxfp4_gemm_cuda",
+    "emit_sm120_mxfp8_gemm_cuda",
+    "emit_sm120_sub4_i8_gemm_cuda",
+    "lower_tc_gemm_to_sm120_cuda",
+    "lower_tc_splitk_gemm_to_sm120_cuda",
+    "lower_tc_streaming_softmax_to_sm120_cuda",
+    "run_sm120_mxfp4_gemm",
+    "run_sm120_mxfp8_gemm",
+    "run_sm120_sub4_i8_gemm",
 ]

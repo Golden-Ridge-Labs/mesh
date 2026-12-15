@@ -804,6 +804,114 @@ __device__ __forceinline__ float sm120_dyadic_inv_scale_f32(int32_t dyadic_m, in
 }
 
 // ============================================================================
+// Zero-I2F / Zero-F2I Blackwell SM 120 MXFP8 / MXFP4 & Wire SR Primitives
+// ============================================================================
+
+__device__ __forceinline__ uint8_t sm120_i8_to_e4m3_no_i2f(int8_t v) {
+    const int32_t vi = static_cast<int32_t>(v);
+    const uint32_t sign = (vi < 0) ? 0x80U : 0U;
+    const uint32_t av = static_cast<uint32_t>(vi < 0 ? -vi : vi);
+    if (av == 0U) return 0U;
+    const uint32_t b = 31U - static_cast<uint32_t>(__clz(av));
+    uint32_t e4 = b + 7U;
+    uint32_t m3;
+    if (b <= 3U) {
+        m3 = (av << (3U - b)) & 7U;
+    } else {
+        const uint32_t sh = b - 3U;
+        const uint32_t q = av >> sh;
+        const uint32_t rem = av & ((1U << sh) - 1U);
+        const uint32_t half = 1U << (sh - 1U);
+        const uint32_t inc = (rem > half || (rem == half && (q & 1U) != 0U)) ? 1U : 0U;
+        const uint32_t qr = q + inc;
+        if (qr >= 16U) { e4 += 1U; m3 = 0U; }
+        else { m3 = qr & 7U; }
+    }
+    return static_cast<uint8_t>(sign | (e4 << 3U) | m3);
+}
+
+__device__ __forceinline__ uint32_t sm120_i8x4_to_e4m3x4_no_i2f(uint32_t w4) {
+    const uint32_t b0 = sm120_i8_to_e4m3_no_i2f(static_cast<int8_t>(w4 & 0xFFU));
+    const uint32_t b1 = sm120_i8_to_e4m3_no_i2f(static_cast<int8_t>((w4 >> 8U) & 0xFFU));
+    const uint32_t b2 = sm120_i8_to_e4m3_no_i2f(static_cast<int8_t>((w4 >> 16U) & 0xFFU));
+    const uint32_t b3 = sm120_i8_to_e4m3_no_i2f(static_cast<int8_t>((w4 >> 24U) & 0xFFU));
+    return b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U);
+}
+
+__device__ __forceinline__ uint32_t sm120_e2m1x4_packed16_to_mxf8f6f4_b32(uint32_t pk16) {
+    return ((pk16 & 0x000FU) << 2U)
+         | ((pk16 & 0x00F0U) << 6U)
+         | ((pk16 & 0x0F00U) << 10U)
+         | ((pk16 & 0xF000U) << 14U);
+}
+
+__device__ __forceinline__ int8_t sm120_f32_sr_to_i8_no_f2i(float val_scaled, uint32_t rand_u32) {
+    const float cl = fmaxf(-127.0f, fminf(127.0f, val_scaled));
+    const float dither = __uint_as_float(0x3F800000U | (rand_u32 & 0x007FFFFFU)) - 1.5f;
+    const float z = __fadd_rn(cl, dither);
+    const uint32_t bits = __float_as_uint(__fadd_rn(z, 12582912.0f));
+    const int32_t qi = static_cast<int32_t>(bits - 0x4B400000U);
+    return static_cast<int8_t>(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+}
+
+__device__ __forceinline__ uint32_t sm120_atom_add_acq_rel_gpu_u32(uint32_t* ptr, uint32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    uint32_t old_v = 0U;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
+                 : "=r"(old_v) : "l"(static_cast<unsigned long long>(__cvta_generic_to_global(ptr))), "r"(val) : "memory");
+    return old_v;
+#else
+    __threadfence();
+    const uint32_t old_v = atomicAdd(ptr, val);
+    __threadfence();
+    return old_v;
+#endif
+}
+
+__device__ __forceinline__ void sm120_fwht64_i8_pair_to_i8_blk_no_i2f(
+    int8_t a0, int8_t a1, uint64_t rad_mask, unsigned int lane,
+    int8_t& q0_out, int8_t& q1_out, float& blk_scale_out) {
+    int32_t x0 = static_cast<int32_t>(a0);
+    int32_t x1 = static_cast<int32_t>(a1);
+    if (rad_mask != 0ULL) {
+        if ((rad_mask >> (lane * 2U)) & 1ULL) x0 = -x0;
+        if ((rad_mask >> (lane * 2U + 1U)) & 1ULL) x1 = -x1;
+    }
+    const int32_t s = x0 + x1;
+    const int32_t d = x0 - x1;
+    x0 = s;
+    x1 = d;
+    #pragma unroll
+    for (unsigned int mask = 1U; mask <= 16U; mask <<= 1U) {
+        const int32_t ox0 = __shfl_xor_sync(0xFFFFFFFFU, x0, static_cast<int>(mask));
+        const int32_t ox1 = __shfl_xor_sync(0xFFFFFFFFU, x1, static_cast<int>(mask));
+        const bool hi = (lane & mask) != 0U;
+        x0 = hi ? (ox0 - x0) : (x0 + ox0);
+        x1 = hi ? (ox1 - x1) : (x1 + ox1);
+    }
+    const uint32_t ax0 = static_cast<uint32_t>(x0 < 0 ? -x0 : x0);
+    const uint32_t ax1 = static_cast<uint32_t>(x1 < 0 ? -x1 : x1);
+    uint32_t am = (ax0 > ax1) ? ax0 : ax1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        am = max(am, __shfl_xor_sync(0xFFFFFFFFU, am, off));
+    }
+    const uint32_t sh = (am <= 127U) ? 0U : (25U - static_cast<uint32_t>(__clz(am)));
+    int32_t q0, q1;
+    if (sh == 0U) {
+        q0 = x0;
+        q1 = x1;
+    } else {
+        const int32_t rnd = 1 << (sh - 1U);
+        q0 = (x0 >= 0) ? ((x0 + rnd) >> sh) : -(((-x0) + rnd) >> sh);
+        q1 = (x1 >= 0) ? ((x1 + rnd) >> sh) : -(((-x1) + rnd) >> sh);
+    }
+    q0_out = static_cast<int8_t>(q0 < -127 ? -127 : (q0 > 127 ? 127 : q0));
+    q1_out = static_cast<int8_t>(q1 < -127 ? -127 : (q1 > 127 ? 127 : q1));
+    blk_scale_out = __uint_as_float((124U + sh) << 23U);
+}
+
+// ============================================================================
 // System-Scope Memory Ordering & Virtual-Channel Completion Signaling
 // ============================================================================
 
