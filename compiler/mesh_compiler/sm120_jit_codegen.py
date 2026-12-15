@@ -9234,6 +9234,8 @@ def run_sm120_q_rope_i8(
 
 _SM120_MQA_SPLITKV_LOCK = threading.Lock()
 _SM120_MQA_SPLITKV_SCRATCH: dict[int, tuple[Any, Any]] = {}
+_SM120_MQA_TC_KER_CACHE: dict[tuple[int, int, int, bool, int], Sm120CompiledKernel] = {}
+_SM120_MQA_COMB_KER_CACHE: dict[tuple[int, int, int, str, bool, int], Sm120CompiledKernel] = {}
 
 
 def _get_sm120_mqa_splitkv_scratch(device: Any, dev_idx: int, o_need: int, lse_need: int) -> tuple[Any, Any]:
@@ -9350,14 +9352,25 @@ def run_sm120_nvfp4_sparse_attn_i8(
         if compiled is not None and compiled.source.program_kind == "sm120_nvfp4_mqa_tc_sparse_attn":
             tc_ker = compiled
         else:
-            tc_ker = cache.get_or_compile(
-                emit_sm120_nvfp4_mqa_tc_sparse_attn_cuda(head_dim=d, q_sc_per_head=q_sc_per_head, tile_bn=32),
-                device=dev_idx,
-            )
-        comb_ker = combine_compiled or cache.get_or_compile(
-            emit_sm120_nvfp4_mqa_splitkv_combine_cuda(head_dim=d, out_mode="i8", rope_is_q14=True, max_splits=64),
-            device=dev_idx,
-        )
+            tc_key = (id(cache), dev_idx, d, bool(q_sc_per_head), 32)
+            tc_ker = _SM120_MQA_TC_KER_CACHE.get(tc_key)
+            if tc_ker is None:
+                tc_ker = cache.get_or_compile(
+                    emit_sm120_nvfp4_mqa_tc_sparse_attn_cuda(head_dim=d, q_sc_per_head=q_sc_per_head, tile_bn=32),
+                    device=dev_idx,
+                )
+                _SM120_MQA_TC_KER_CACHE[tc_key] = tc_ker
+        if combine_compiled is not None:
+            comb_ker = combine_compiled
+        else:
+            cb_key = (id(cache), dev_idx, d, "i8", True, 64)
+            comb_ker = _SM120_MQA_COMB_KER_CACHE.get(cb_key)
+            if comb_ker is None:
+                comb_ker = cache.get_or_compile(
+                    emit_sm120_nvfp4_mqa_splitkv_combine_cuda(head_dim=d, out_mode="i8", rope_is_q14=True, max_splits=64),
+                    device=dev_idx,
+                )
+                _SM120_MQA_COMB_KER_CACHE[cb_key] = comb_ker
         o_need = rows * eff_split * heads * d
         lse_need = rows * eff_split * heads
         if o_partial is None or lse_partial is None:
