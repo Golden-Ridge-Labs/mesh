@@ -456,15 +456,17 @@ def _audit_compiled_ptx(
     if isinstance(compiler_audit, dict):
         i2f_ptx = max(
             i2f_ptx,
-            int(compiler_audit.get("i2f_count", compiler_audit.get("i2f", 0))),
+            int(compiler_audit.get("i2f_ptx", compiler_audit.get("i2f_count", compiler_audit.get("i2f", 0)))),
         )
         f2i_ptx = max(
             f2i_ptx,
-            int(compiler_audit.get("f2i_count", compiler_audit.get("f2i", 0))),
+            int(compiler_audit.get("f2i_ptx", compiler_audit.get("f2i_count", compiler_audit.get("f2i", 0)))),
         )
         if is_i8_wire:
             bf16_ptx = max(
                 bf16_ptx,
+                int(compiler_audit.get("bf16_cvt_ptx", 0)),
+                int(compiler_audit.get("f32_to_bf16_rn_src", 0)),
                 int(
                     compiler_audit.get(
                         "f32_to_bf16_count",
@@ -1227,7 +1229,7 @@ class DeepSeekV41Flash1214Runner:
 
                 self._kernels[dev] = _DeviceKernelSuite(
                     device=dev,
-                    workspace=Sm120WireGemmWorkspace(),
+                    workspace=Sm120WireGemmWorkspace(dev),
                     attn_workspace=_Nvfp4AttnWorkspace(dev),
                     mxfp8_i8_to_i8=k_mxfp8_i8_i8,
                     mxfp8_i8_to_bf16=k_mxfp8_i8_bf16,
