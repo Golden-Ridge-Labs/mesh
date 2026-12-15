@@ -17,7 +17,7 @@ import math
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, assert_never
+from typing import Any, Literal, assert_never
 
 from .abi_schema import TAIL_SCALE_ALIGN_BYTES, emit_tail_scale_offset_c_expr, tail_scale_offset_bytes
 from .algebra import (
@@ -1760,6 +1760,156 @@ static __device__ __forceinline__ uint16_t sm120_swar_add_bf16_bits(uint16_t a, 
     const float fb = __uint_as_float(static_cast<uint32_t>(b) << 16);
     const uint32_t bits = __float_as_uint(fa + fb);
     return static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+}
+
+static __device__ __forceinline__ bool sm120_swar_u32_decompose_q15(uint32_t v, uint32_t& m_q15, int32_t& exp_p2) {
+    if (v == 0u) {
+        m_q15 = 0u;
+        exp_p2 = -126;
+        return false;
+    }
+    const int32_t msb = 31 - __clz(v);
+    m_q15 = (msb >= 15) ? (v >> (msb - 15)) : (v << (15 - msb));
+    exp_p2 = msb;
+    return true;
+}
+
+static __device__ __forceinline__ bool sm120_swar_f32_decompose_q15_signed(
+    float s, uint32_t& m_q15, int32_t& exp_p2, int32_t& sign
+) {
+    const uint32_t raw = __float_as_uint(s);
+    sign = ((raw & 0x80000000u) != 0u) ? -1 : 1;
+    const uint32_t u = raw & 0x7FFFFFFFu;
+    const uint32_t e_raw = (u >> 23) & 0xFFu;
+    if (e_raw == 0u) {
+        m_q15 = 0u;
+        exp_p2 = -126;
+        return false;
+    }
+    m_q15 = 0x8000u | ((u >> 8) & 0x7FFFu);
+    exp_p2 = static_cast<int32_t>(e_raw) - 127;
+    return true;
+}
+
+static __device__ __forceinline__ int8_t sm120_swar_f32_to_i8_sr(float qf, uint32_t rand16) {
+    const uint32_t u = __float_as_uint(qf);
+    const bool neg = (u >> 31) != 0u;
+    const uint32_t e_raw = (u >> 23) & 0xFFu;
+    if (e_raw < 111u) return static_cast<int8_t>(0);
+    if (e_raw >= 134u) return static_cast<int8_t>(neg ? -127 : 127);
+    const uint32_t m24 = 0x800000u | (u & 0x7FFFFFu);
+    const uint32_t mag_q16 = m24 >> (134u - e_raw);
+    uint32_t qm = (mag_q16 + (rand16 & 0xFFFFu)) >> 16;
+    if (qm > 127u) qm = 127u;
+    return static_cast<int8_t>(neg ? -static_cast<int32_t>(qm) : static_cast<int32_t>(qm));
+}
+
+static __device__ __forceinline__ uint16_t sm120_swar_i32_exp_to_bf16(int32_t v, int32_t exp_p2) {
+    if (v == 0) return static_cast<uint16_t>(0u);
+    const uint32_t sign = (v < 0) ? 0x8000u : 0u;
+    const uint32_t mag = (v < 0) ? (0u - static_cast<uint32_t>(v)) : static_cast<uint32_t>(v);
+    const int32_t lz = __clz(mag);
+    const uint32_t norm = mag << lz;
+    const uint32_t top8 = norm >> 24;
+    const uint32_t rem = norm & 0xFFFFFFu;
+    const uint32_t lsb = top8 & 1u;
+    uint32_t rounded = top8 + ((rem > 0x800000u || (rem == 0x800000u && lsb != 0u)) ? 1u : 0u);
+    int32_t ieee_e = exp_p2 + (31 - lz) + 127;
+    if (rounded >= 0x100u) {
+        rounded >>= 1;
+        ieee_e += 1;
+    }
+    if (ieee_e <= 0) return static_cast<uint16_t>(sign);
+    if (ieee_e >= 255) return static_cast<uint16_t>(sign | 0x7F7Fu);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(ieee_e) << 7) | (rounded & 0x7Fu));
+}
+
+static __device__ __forceinline__ uint32_t sm120_swar_sr_quant_full_i8x4(
+    int32_t v0, int32_t v1, int32_t v2, int32_t v3,
+    uint32_t q_mul, int32_t q_sh, uint32_t h0, uint32_t h1
+) {
+    const int32_t vs[4] = {v0, v1, v2, v3};
+    const uint32_t rs[4] = {h0 & 0xFFFFu, h0 >> 16, h1 & 0xFFFFu, h1 >> 16};
+    uint32_t out = 0u;
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int32_t v = vs[l];
+        const uint32_t mag = (v < 0) ? (0u - static_cast<uint32_t>(v)) : static_cast<uint32_t>(v);
+        uint32_t qm = 0u;
+        if (q_sh <= 0) {
+            qm = (mag > 0u) ? 127u : 0u;
+        } else if (q_sh < 48) {
+            const uint64_t prod = static_cast<uint64_t>(mag) * static_cast<uint64_t>(q_mul);
+            const uint64_t dith = (q_sh >= 16)
+                ? (static_cast<uint64_t>(rs[l]) << (q_sh - 16))
+                : (static_cast<uint64_t>(rs[l]) & ((1ull << q_sh) - 1ull));
+            const uint64_t qv = (prod + dith) >> q_sh;
+            qm = (qv > 127ull) ? 127u : static_cast<uint32_t>(qv);
+        }
+        const int32_t qi = (v < 0) ? -static_cast<int32_t>(qm) : static_cast<int32_t>(qm);
+        out |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi))) << (l * 8));
+    }
+    return out;
+}
+
+static __device__ __forceinline__ void sm120_swar_silu_q4_i8x4(
+    uint32_t x4, uint32_t sx_m15, int32_t sx_e, uint32_t inv_sx_m15, int32_t inv_sx_e, int32_t out_q4[4]
+) {
+    uint32_t relu_q4, abs_q4;
+    sm120_swar_abs_relu_i8x4(x4, relu_q4, abs_q4);
+    const int32_t sh_u = 11 - sx_e;
+    const int32_t sh_inv = 20 - inv_sx_e;
+    uint32_t idx_lo4 = 0u, idx_hi4 = 0u, frac4 = 0u, zero_mask = 0u, oob_mask = 0u;
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t aq = (abs_q4 >> (l * 8)) & 0xFFu;
+        uint32_t u_q4 = 0u;
+        if (sh_u <= 0) {
+            u_q4 = (aq == 0u) ? 0u : 128u;
+        } else if (sh_u < 31) {
+            u_q4 = static_cast<uint32_t>((static_cast<uint64_t>(aq) * static_cast<uint64_t>(sx_m15) + (1ull << (sh_u - 1))) >> sh_u);
+        }
+        if (u_q4 == 0u) zero_mask |= (0xFFu << (l * 8));
+        const uint32_t idx = u_q4 >> 2;
+        if (idx >= 32u) oob_mask |= (0xFFu << (l * 8));
+        const uint32_t ilo = (idx < 31u) ? idx : 31u;
+        const uint32_t ihi = (idx < 31u) ? (idx + 1u) : 31u;
+        idx_lo4 |= (ilo << (l * 8));
+        idx_hi4 |= (ihi << (l * 8));
+        frac4 |= ((u_q4 & 3u) << (l * 8));
+    }
+    const uint32_t glo4 = sm120_swar_prmt32_u8x4(
+        idx_lo4, 0x7B613800u, 0x858C8F8Au, 0x55616E7Au, 0x2C353E49u,
+        0x15191F25u, 0x090B0E11u, 0x04050608u, 0x02020303u
+    );
+    const uint32_t ghi4 = sm120_swar_prmt32_u8x4(
+        idx_hi4, 0x7B613800u, 0x858C8F8Au, 0x55616E7Au, 0x2C353E49u,
+        0x15191F25u, 0x090B0E11u, 0x04050608u, 0x02020303u
+    );
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t shl = static_cast<uint32_t>(l * 8);
+        const uint32_t aq = (abs_q4 >> shl) & 0xFFu;
+        const uint32_t rq = (relu_q4 >> shl) & 0xFFu;
+        const uint32_t half_aq_q4 = aq << 3;
+        uint32_t gq_q4 = 0u;
+        if ((zero_mask >> shl) & 1u) {
+            gq_q4 = half_aq_q4;
+        } else if (!((oob_mask >> shl) & 1u)) {
+            const uint32_t glo = (glo4 >> shl) & 0xFFu;
+            const uint32_t ghi = (ghi4 >> shl) & 0xFFu;
+            const uint32_t fr = (frac4 >> shl) & 3u;
+            const uint32_t g_q9 = (glo * (4u - fr) + ghi * fr + 2u) >> 2;
+            if (sh_inv <= 0) {
+                gq_q4 = half_aq_q4;
+            } else if (sh_inv < 40) {
+                const uint64_t num = static_cast<uint64_t>(g_q9) * static_cast<uint64_t>(inv_sx_m15) + (1ull << (sh_inv - 1));
+                const uint64_t qv = num >> sh_inv;
+                gq_q4 = (qv > static_cast<uint64_t>(half_aq_q4)) ? half_aq_q4 : static_cast<uint32_t>(qv);
+            }
+        }
+        out_q4[l] = (static_cast<int32_t>(rq) << 4) - static_cast<int32_t>(gq_q4);
+    }
 }
 """
 
@@ -4457,9 +4607,1274 @@ def emit_sm120_monoid_fold_cuda(
     )
 
 
+def _f32_to_q15_consts(val: float) -> tuple[int, int]:
+    v = abs(float(val))
+    if v == 0.0:
+        return 0, -126
+    m, e = math.frexp(v)
+    m_q15 = int(round(m * 65536.0))
+    exp_p2 = e - 1
+    if m_q15 >= 65536:
+        m_q15 >>= 1
+        exp_p2 += 1
+    return m_q15, exp_p2
+
+
+def emit_sm120_swar_i8_rmsnorm_wire_cuda(
+    dim: int,
+    eps: float = 1e-6,
+    *,
+    in_mode: Literal["i8", "bf16"] = "i8",
+    weight_mode: Literal["bf16", "i8"] = "bf16",
+    kernel_name: str | None = None,
+) -> Sm120JitKernelSource:
+    """Emit standalone SM 120 Tier-2 4x_i8 SWAR RMSNorm wire kernel (0 I2F/F2I/f32_to_bf16_rn)."""
+    d_val = int(dim)
+    if d_val <= 0:
+        raise ValueError(f"dim must be > 0, got {dim}")
+    if float(eps) < 0.0:
+        raise ValueError(f"eps must be >= 0, got {eps}")
+    if in_mode not in ("i8", "bf16"):
+        raise ValueError(f"Unsupported in_mode={in_mode!r}; expected 'i8' or 'bf16'")
+    if weight_mode not in ("bf16", "i8"):
+        raise ValueError(f"Unsupported weight_mode={weight_mode!r}; expected 'bf16' or 'i8'")
+    if in_mode == "bf16" and weight_mode != "bf16":
+        raise NotImplementedError(f"TODO: SM120 SWAR wire RMSNorm in_mode='bf16' with weight_mode={weight_mode!r}")
+
+    n_warps = 4
+    threads = n_warps * _SM120_WARP_SIZE
+    kname = _sanitize_ident(kernel_name or f"sm120_swar_i8_rmsnorm_wire_{in_mode}_{weight_mode}_d{d_val}")
+
+    if in_mode == "bf16":
+        params = [
+            ("const uint16_t* __restrict__ X", "X", "ptr"),
+            ("const uint16_t* __restrict__ W", "W", "ptr"),
+            ("int8_t* __restrict__ O", "O", "ptr"),
+            ("float* __restrict__ o_scale", "o_scale", "ptr"),
+            ("int32_t rows", "rows", "i32"),
+            ("uint32_t prng_seed", "prng_seed", "u32"),
+        ]
+        body = [
+            f"    constexpr int32_t DIM = {d_val};",
+            f"    constexpr float INV_DIM = {_fmt_f32(1.0 / float(d_val))};",
+            f"    constexpr float EPS = {_fmt_f32(float(eps))};",
+            f"    __shared__ float sm_red[{n_warps}];",
+            "    __shared__ float sm_rstd, sm_inv_sc;",
+            "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+            "    if (row >= rows) return;",
+            "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
+            "    const int64_t row_off = static_cast<int64_t>(row) * DIM;",
+            "    float ss = 0.0f;",
+            f"    for (int32_t c = tid; c < DIM; c += {threads}) {{",
+            "        const float xv = bf16_to_f32(X[row_off + c]);",
+            "        ss = fmaf(xv, xv, ss);",
+            "    }",
+            "    ss = warp_reduce_sum(ss);",
+            "    if (lane == 0) sm_red[warp] = ss;",
+            "    __syncthreads();",
+            "    if (warp == 0) {",
+            f"        const float tot_ss = warp_reduce_sum((lane < {n_warps}) ? sm_red[lane] : 0.0f);",
+            "        if (lane == 0) sm_rstd = rsqrtf(tot_ss * INV_DIM + EPS);",
+            "    }",
+            "    __syncthreads();",
+            "    const float rstd = sm_rstd;",
+            "    float amax = 0.0f;",
+            f"    for (int32_t c = tid; c < DIM; c += {threads}) {{",
+            "        const float wv = (W != nullptr) ? bf16_to_f32(W[c]) : 1.0f;",
+            "        const float yv = bf16_to_f32(X[row_off + c]) * rstd * wv;",
+            "        amax = fmaxf(amax, fabsf(yv));",
+            "    }",
+            "    amax = warp_reduce_max(amax);",
+            "    if (lane == 0) sm_red[warp] = amax;",
+            "    __syncthreads();",
+            "    if (warp == 0) {",
+            f"        const float row_amax = warp_reduce_max((lane < {n_warps}) ? sm_red[lane] : 0.0f);",
+            "        if (lane == 0) {",
+            "            const float osc = (row_amax > 1e-12f) ? (row_amax * (1.0f / 127.0f)) : 0.0f;",
+            "            o_scale[row] = osc;",
+            "            sm_inv_sc = (row_amax > 1e-12f) ? (127.0f / row_amax) : 0.0f;",
+            "        }",
+            "    }",
+            "    __syncthreads();",
+            "    const float inv_sc = sm_inv_sc;",
+            "    const uint32_t row_seed = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(row) * 0x9E3779B9u));",
+            f"    for (int32_t c4 = tid * 4; c4 < DIM; c4 += {threads * 4}) {{",
+            "        const uint32_t h0 = sm120_swar_hash32(row_seed ^ (static_cast<uint32_t>(c4 >> 2) * 0x85EBCA6Bu));",
+            "        const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+            "        const uint32_t rs[4] = {h0 & 0xFFFFu, h0 >> 16, h1 & 0xFFFFu, h1 >> 16};",
+            "        uint32_t o4 = 0u;",
+            "        #pragma unroll",
+            "        for (int l = 0; l < 4; ++l) {",
+            "            const int32_t c = c4 + l;",
+            "            if (c < DIM) {",
+            "                const float wv = (W != nullptr) ? bf16_to_f32(W[c]) : 1.0f;",
+            "                const float qf = bf16_to_f32(X[row_off + c]) * rstd * wv * inv_sc;",
+            "                const int8_t qi = sm120_swar_f32_to_i8_sr(qf, rs[l]);",
+            "                o4 |= static_cast<uint32_t>(static_cast<uint8_t>(qi)) << (l * 8);",
+            "            }",
+            "        }",
+            "        sm120_swar_store_u32(O + row_off + c4, o4, DIM - c4);",
+            "    }",
+        ]
+        return _emit_kernel(
+            kernel_name=kname, params=params, body_stmts=body, program_kind="swar_i8_rmsnorm_wire",
+            monoid_kind=MonoidKind.RMS_SQ_SUM, epilogue_ops=(), default_block=(threads, 1, 1), smem_bytes=0,
+            features=("swar_i8", "rmsnorm_wire", "in_bf16", "zero_i2f", "zero_f2i"),
+            stage_role=StageRole.RMS_NORM, output_param_names=("O", "o_scale"), weight_param_names=("W",),
+            extra_helpers=(_SM120_SWAR_I8_HELPERS,), bf16=True,
+            tile_config=(("num_warps", n_warps), ("dim", d_val)),
+            ptr_bindings=(("X", "in_edge", "0"), ("W", "in_edge", "1"), ("O", "out_edge", "0"), ("o_scale", "out_edge", "1")),
+        )
+
+    ed_m15, ed_e = _f32_to_q15_consts(float(eps) * float(d_val))
+    sqd_m15, sqd_e = _f32_to_q15_consts(math.sqrt(float(d_val)))
+    inv127_m15, inv127_e = _f32_to_q15_consts(1.0 / 127.0)
+    is_w_bf16 = weight_mode == "bf16"
+
+    if is_w_bf16:
+        params = [
+            ("const int8_t* __restrict__ X", "X", "ptr"),
+            ("const float* __restrict__ x_scale", "x_scale", "ptr"),
+            ("const uint16_t* __restrict__ W", "W", "ptr"),
+            ("int8_t* __restrict__ O", "O", "ptr"),
+            ("float* __restrict__ o_scale", "o_scale", "ptr"),
+            ("int32_t rows", "rows", "i32"),
+            ("uint32_t prng_seed", "prng_seed", "u32"),
+        ]
+    else:
+        params = [
+            ("const int8_t* __restrict__ X", "X", "ptr"),
+            ("const float* __restrict__ x_scale", "x_scale", "ptr"),
+            ("const int8_t* __restrict__ W", "W", "ptr"),
+            ("float w_scale", "w_scale", "f32"),
+            ("int8_t* __restrict__ O", "O", "ptr"),
+            ("float* __restrict__ o_scale", "o_scale", "ptr"),
+            ("int32_t rows", "rows", "i32"),
+            ("uint32_t prng_seed", "prng_seed", "u32"),
+        ]
+
+    body = [
+        f"    constexpr int32_t DIM = {d_val};",
+        f"    constexpr uint32_t ED_M15 = {ed_m15}u; constexpr int32_t ED_E = {ed_e};",
+        f"    constexpr uint32_t SQD_M15 = {sqd_m15}u; constexpr int32_t SQD_E = {sqd_e};",
+        f"    constexpr uint32_t INV127_M15 = {inv127_m15}u; constexpr int32_t INV127_E = {inv127_e};",
+        f"    __shared__ uint64_t sm_sq[{n_warps}];",
+        f"    __shared__ int32_t sm_we[{n_warps}];",
+        f"    __shared__ uint32_t sm_max[{n_warps}];",
+        "    __shared__ uint32_t sm_alpha_m, sm_q_mul;",
+        "    __shared__ int32_t sm_alpha_e, sm_q_sh, sm_w_emax, sm_sx_sgn;",
+        "    __shared__ uint32_t sm_row_max;",
+        "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+        "    if (row >= rows) return;",
+        "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
+        "    const int64_t row_off = static_cast<int64_t>(row) * DIM;",
+        "    int32_t loc_sq = 0;",
+        "    int32_t loc_we = 0;",
+        f"    for (int32_t c4 = tid * 4; c4 < DIM; c4 += {threads * 4}) {{",
+        "        const uint32_t x4 = sm120_swar_load_u32(X + row_off + c4, DIM - c4);",
+        "        loc_sq = sm120_swar_dp4a_s8(x4, x4, loc_sq);",
+        *(
+            [
+                "        if (W != nullptr) {",
+                "            #pragma unroll",
+                "            for (int l = 0; l < 4; ++l) {",
+                "                if (c4 + l < DIM) {",
+                "                    const int32_t we = static_cast<int32_t>((W[c4 + l] >> 7) & 0xFFu);",
+                "                    if (we > loc_we) loc_we = we;",
+                "                }",
+                "            }",
+                "        }",
+            ]
+            if is_w_bf16
+            else []
+        ),
+        "    }",
+        "    const uint64_t w_sq = sm120_swar_warp_sum_u64(static_cast<uint64_t>(static_cast<uint32_t>(loc_sq)));",
+        "    const int32_t w_we = sm120_swar_warp_max_i32(loc_we);",
+        "    if (lane == 0) { sm_sq[warp] = w_sq; sm_we[warp] = w_we; }",
+        "    __syncthreads();",
+        "    if (warp == 0) {",
+        f"        const uint64_t tot_sq = sm120_swar_warp_sum_u64((lane < {n_warps}) ? sm_sq[lane] : 0ull);",
+        f"        const int32_t max_we = sm120_swar_warp_max_i32((lane < {n_warps}) ? sm_we[lane] : 0);",
+        "        if (lane == 0) {",
+        "            sm_w_emax = (W != nullptr) ? max_we : 127;",
+        "            uint32_t sx_m15; int32_t sx_e, sx_sgn;",
+        "            const bool sx_nz = sm120_swar_f32_decompose_q15_signed(x_scale[row], sx_m15, sx_e, sx_sgn);",
+        "            sm_sx_sgn = sx_sgn;",
+        "            if (!sx_nz || tot_sq == 0ull) {",
+        "                sm_alpha_m = 0u; sm_alpha_e = -126;",
+        "            } else {",
+        "                const uint64_t sx2_m15 = (static_cast<uint64_t>(sx_m15) * static_cast<uint64_t>(sx_m15)) >> 15;",
+        "                const uint64_t ss_val = tot_sq * sx2_m15;",
+        "                const int32_t ss_exp = (sx_e << 1) - 15;",
+        "                uint64_t denom = ss_val;",
+        "                int32_t denom_exp = ss_exp;",
+        "                if (ED_M15 != 0u) {",
+        "                    const int32_t d_sh = (ED_E - 15) - ss_exp;",
+        "                    if (d_sh <= -48) { denom = ss_val; denom_exp = ss_exp; }",
+        "                    else if (d_sh <= 0) { denom = ss_val + (static_cast<uint64_t>(ED_M15) >> (-d_sh)); denom_exp = ss_exp; }",
+        "                    else if (d_sh < 48) { denom = (ss_val >> d_sh) + static_cast<uint64_t>(ED_M15); denom_exp = ED_E - 15; }",
+        "                    else { denom = static_cast<uint64_t>(ED_M15); denom_exp = ED_E - 15; }",
+        "                }",
+        "                uint32_t r_m, rstd_m, a_m; int32_t r_e, rstd_e, a_e;",
+        "                sm120_swar_rsqrt_u64(denom > 0ull ? denom : 1ull, denom_exp, r_m, r_e);",
+        "                sm120_swar_mul_q15(r_m, r_e, SQD_M15, SQD_E, rstd_m, rstd_e);",
+        "                sm120_swar_mul_q15(rstd_m, rstd_e, sx_m15, sx_e, a_m, a_e);",
+        *(
+            []
+            if is_w_bf16
+            else [
+                "                if (W != nullptr) {",
+                "                    uint32_t sw_m; int32_t sw_e, sw_sgn;",
+                "                    if (sm120_swar_f32_decompose_q15_signed(w_scale, sw_m, sw_e, sw_sgn)) {",
+                "                        sm_sx_sgn *= sw_sgn;",
+                "                        sm120_swar_mul_q15(a_m, a_e, sw_m, sw_e, a_m, a_e);",
+                "                    } else { a_m = 0u; a_e = -126; }",
+                "                }",
+            ]
+        ),
+        "                sm_alpha_m = a_m; sm_alpha_e = a_e;",
+        "            }",
+        "        }",
+        "    }",
+        "    __syncthreads();",
+        "    const uint32_t alpha_m = sm_alpha_m; const int32_t alpha_e = sm_alpha_e;",
+        "    const int32_t w_emax = sm_w_emax; const int32_t sx_sgn = sm_sx_sgn;",
+        f"    if (alpha_m == 0u{(' || w_emax <= 0' if is_w_bf16 else '')}) {{",
+        "        if (tid == 0) o_scale[row] = 0.0f;",
+        f"        for (int32_t c4 = tid * 4; c4 < DIM; c4 += {threads * 4}) sm120_swar_store_u32(O + row_off + c4, 0u, DIM - c4);",
+        "        return;",
+        "    }",
+    ]
+
+    if is_w_bf16:
+        prod_eval_lines = [
+            "            const uint16_t wu = (W != nullptr && c4 + l < DIM) ? W[c4 + l] : static_cast<uint16_t>(0x3F80u);",
+            "            const int32_t we = static_cast<int32_t>((wu >> 7) & 0xFFu);",
+            "            int32_t wa = 0;",
+            "            if (we > 0 && c4 + l < DIM) {",
+            "                const int32_t de = w_emax - we;",
+            "                if (de >= 0 && de < 23) {",
+            "                    const uint32_t wm = (0x80u | static_cast<uint32_t>(wu & 0x7Fu)) << 15;",
+            "                    const int32_t mag_w = static_cast<int32_t>(wm >> de);",
+            "                    wa = ((wu & 0x8000u) != 0u) ? -mag_w : mag_w;",
+            "                }",
+            "            }",
+            "            const int32_t xq = static_cast<int32_t>(static_cast<int8_t>((x4 >> (l * 8)) & 0xFFu)) * sx_sgn;",
+            "            pv[l] = xq * wa;",
+        ]
+        oscale_exp_expr = "os_e + w_emax - 164"
+    else:
+        prod_eval_lines = [
+            "            const int32_t xq = static_cast<int32_t>(static_cast<int8_t>((x4 >> (l * 8)) & 0xFFu)) * sx_sgn;",
+            "            const int32_t wq = (W != nullptr && c4 + l < DIM) ? static_cast<int32_t>(W[c4 + l]) : 1;",
+            "            pv[l] = (c4 + l < DIM) ? (xq * wq) : 0;",
+        ]
+        oscale_exp_expr = "os_e - 15"
+
+    body.extend([
+        "    uint32_t lmax = 0u;",
+        f"    for (int32_t c4 = tid * 4; c4 < DIM; c4 += {threads * 4}) {{",
+        "        const uint32_t x4 = sm120_swar_load_u32(X + row_off + c4, DIM - c4);",
+        "        int32_t pv[4];",
+        "        #pragma unroll",
+        "        for (int l = 0; l < 4; ++l) {",
+        *prod_eval_lines,
+        "            const uint32_t ap = (pv[l] < 0) ? (0u - static_cast<uint32_t>(pv[l])) : static_cast<uint32_t>(pv[l]);",
+        "            if (ap > lmax) lmax = ap;",
+        "        }",
+        "    }",
+        "    lmax = sm120_swar_warp_max_u32(lmax);",
+        "    if (lane == 0) sm_max[warp] = lmax;",
+        "    __syncthreads();",
+        "    if (warp == 0) {",
+        f"        const uint32_t rmax = sm120_swar_warp_max_u32((lane < {n_warps}) ? sm_max[lane] : 0u);",
+        "        if (lane == 0) {",
+        "            sm_row_max = rmax;",
+        "            if (rmax == 0u) {",
+        "                o_scale[row] = 0.0f; sm_q_mul = 0u; sm_q_sh = 16;",
+        "            } else {",
+        "                uint32_t inv_m; int32_t inv_e;",
+        "                sm120_swar_recip_u64(static_cast<uint64_t>(rmax), 0, inv_m, inv_e);",
+        "                sm_q_mul = 127u * inv_m;",
+        "                sm_q_sh = 15 - inv_e;",
+        "                uint32_t rm_m, r127_m, os_m; int32_t rm_e, r127_e, os_e;",
+        "                sm120_swar_u32_decompose_q15(rmax, rm_m, rm_e);",
+        "                sm120_swar_mul_q15(rm_m, rm_e, INV127_M15, INV127_E, r127_m, r127_e);",
+        "                sm120_swar_mul_q15(r127_m, r127_e, alpha_m, alpha_e, os_m, os_e);",
+        f"                o_scale[row] = sm120_swar_u32_exp_to_f32(os_m, {oscale_exp_expr});",
+        "            }",
+        "        }",
+        "    }",
+        "    __syncthreads();",
+        "    const uint32_t row_max = sm_row_max, q_mul = sm_q_mul;",
+        "    const int32_t q_sh = sm_q_sh;",
+        "    const uint32_t row_seed = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(row) * 0x9E3779B9u));",
+        f"    for (int32_t c4 = tid * 4; c4 < DIM; c4 += {threads * 4}) {{",
+        "        uint32_t o4 = 0u;",
+        "        if (row_max > 0u) {",
+        "            const uint32_t x4 = sm120_swar_load_u32(X + row_off + c4, DIM - c4);",
+        "            int32_t pv[4];",
+        "            #pragma unroll",
+        "            for (int l = 0; l < 4; ++l) {",
+        *prod_eval_lines,
+        "            }",
+        "            const uint32_t h0 = sm120_swar_hash32(row_seed ^ (static_cast<uint32_t>(c4 >> 2) * 0x85EBCA6Bu));",
+        "            const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+        "            o4 = sm120_swar_sr_quant_full_i8x4(pv[0], pv[1], pv[2], pv[3], q_mul, q_sh, h0, h1);",
+        "        }",
+        "        sm120_swar_store_u32(O + row_off + c4, o4, DIM - c4);",
+        "    }",
+    ])
+    return _emit_kernel(
+        kernel_name=kname, params=params, body_stmts=body, program_kind="swar_i8_rmsnorm_wire",
+        monoid_kind=MonoidKind.RMS_SQ_SUM, epilogue_ops=(), default_block=(threads, 1, 1), smem_bytes=0,
+        features=("swar_i8", "dp4a_rms_norm", "rmsnorm_wire", "zero_i2f", "zero_f2i"),
+        stage_role=StageRole.RMS_NORM, output_param_names=("O", "o_scale"), weight_param_names=("W",),
+        extra_helpers=(_SM120_SWAR_I8_HELPERS,), bf16=False,
+        tile_config=(("num_warps", n_warps), ("dim", d_val)),
+        ptr_bindings=(("X", "in_edge", "0"), ("x_scale", "in_edge", "1"), ("W", "in_edge", "2"), ("O", "out_edge", "0"), ("o_scale", "out_edge", "1")),
+    )
+
+
+def emit_sm120_swar_i8_swiglu_wire_cuda(
+    *,
+    swiglu_limit: float = 10.0,
+    kernel_name: str | None = None,
+) -> Sm120JitKernelSource:
+    """Emit standalone SM 120 Tier-2 4x_i8 SWAR SwiGLU wire kernel with swiglu_limit clamp (0 I2F/F2I/f32_to_bf16_rn)."""
+    lim = float(swiglu_limit)
+    has_lim = lim > 0.0
+    lim_m15, lim_e = _f32_to_q15_consts(lim) if has_lim else (0, -126)
+    inv127_m15, inv127_e = _f32_to_q15_consts(1.0 / 127.0)
+    n_warps = 4
+    threads = n_warps * _SM120_WARP_SIZE
+    lim_tag = f"lim{int(round(lim * 100))}" if has_lim else "nolim"
+    kname = _sanitize_ident(kernel_name or f"sm120_swar_i8_swiglu_wire_{lim_tag}")
+
+    params = [
+        ("const int8_t* __restrict__ gate_q", "gate_q", "ptr"),
+        ("const float* __restrict__ gate_sc", "gate_sc", "ptr"),
+        ("const int8_t* __restrict__ up_q", "up_q", "ptr"),
+        ("const float* __restrict__ up_sc", "up_sc", "ptr"),
+        ("int8_t* __restrict__ O", "O", "ptr"),
+        ("float* __restrict__ o_scale", "o_scale", "ptr"),
+        ("int32_t rows", "rows", "i32"),
+        ("int32_t dim", "dim", "i32"),
+        ("uint32_t prng_seed", "prng_seed", "u32"),
+    ]
+    clamp_setup = [
+        "            int32_t g_max_q = 127, u_max_q = 127;",
+        *(
+            [
+                "            {",
+                "                uint32_t gl_m; int32_t gl_e;",
+                "                sm120_swar_mul_q15(LIM_M15, LIM_E, inv_sg_m, inv_sg_e, gl_m, gl_e);",
+                "                if (gl_e < 0) g_max_q = 0;",
+                "                else if (gl_e < 7) {",
+                "                    const int32_t sh = 15 - gl_e;",
+                "                    const uint32_t qv = (gl_m + (1u << (sh - 1))) >> sh;",
+                "                    g_max_q = (qv > 127u) ? 127 : static_cast<int32_t>(qv);",
+                "                }",
+                "                uint32_t inv_su_m; int32_t inv_su_e;",
+                "                sm120_swar_recip_u64(static_cast<uint64_t>(su_m), su_e - 15, inv_su_m, inv_su_e);",
+                "                uint32_t ul_m; int32_t ul_e;",
+                "                sm120_swar_mul_q15(LIM_M15, LIM_E, inv_su_m, inv_su_e, ul_m, ul_e);",
+                "                if (ul_e < 0) u_max_q = 0;",
+                "                else if (ul_e < 7) {",
+                "                    const int32_t sh = 15 - ul_e;",
+                "                    const uint32_t qv = (ul_m + (1u << (sh - 1))) >> sh;",
+                "                    u_max_q = (qv > 127u) ? 127 : static_cast<int32_t>(qv);",
+                "                }",
+                "            }",
+            ]
+            if has_lim
+            else []
+        ),
+        "            sm_g_max_q = g_max_q; sm_u_max_q = u_max_q;",
+    ]
+    eval_chunk = [
+        "        uint32_t g4 = sm120_swar_load_u32(gate_q + row_off + c4, dim - c4);",
+        "        const uint32_t u4 = sm120_swar_load_u32(up_q + row_off + c4, dim - c4);",
+        *(
+            [
+                "        if (g_max_q < 127) {",
+                "            uint32_t gc = 0u;",
+                "            #pragma unroll",
+                "            for (int l = 0; l < 4; ++l) {",
+                "                int32_t gv = static_cast<int32_t>(static_cast<int8_t>((g4 >> (l * 8)) & 0xFFu));",
+                "                if (gv > g_max_q) gv = g_max_q;",
+                "                gc |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(gv))) << (l * 8);",
+                "            }",
+                "            g4 = gc;",
+                "        }",
+            ]
+            if has_lim
+            else []
+        ),
+        "        int32_t s_q4[4];",
+        "        sm120_swar_silu_q4_i8x4(g4, sg_m, sg_e, inv_sg_m, inv_sg_e, s_q4);",
+        "        int32_t pv[4];",
+        "        #pragma unroll",
+        "        for (int l = 0; l < 4; ++l) {",
+        "            int32_t uv = (c4 + l < dim) ? static_cast<int32_t>(static_cast<int8_t>((u4 >> (l * 8)) & 0xFFu)) : 0;",
+        *(
+            [
+                "            if (uv > u_max_q) uv = u_max_q;",
+                "            else if (uv < -u_max_q) uv = -u_max_q;",
+            ]
+            if has_lim
+            else []
+        ),
+        "            pv[l] = (c4 + l < dim) ? (s_q4[l] * uv) : 0;",
+        "        }",
+    ]
+    body = [
+        f"    constexpr uint32_t LIM_M15 = {lim_m15}u; constexpr int32_t LIM_E = {lim_e};",
+        f"    constexpr uint32_t INV127_M15 = {inv127_m15}u; constexpr int32_t INV127_E = {inv127_e};",
+        "    (void)LIM_M15; (void)LIM_E;",
+        f"    __shared__ uint32_t sm_max[{n_warps}];",
+        "    __shared__ uint32_t sm_sg_m, sm_inv_sg_m, sm_prod_m, sm_q_mul, sm_row_max;",
+        "    __shared__ int32_t sm_sg_e, sm_inv_sg_e, sm_prod_e, sm_q_sh, sm_g_max_q, sm_u_max_q, sm_active;",
+        "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+        "    if (row >= rows || dim <= 0) return;",
+        "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
+        "    const int64_t row_off = static_cast<int64_t>(row) * dim;",
+        "    if (tid == 0) {",
+        "        uint32_t sg_m, su_m; int32_t sg_e, su_e;",
+        "        const bool sg_nz = sm120_swar_f32_decompose_q15(gate_sc[row], sg_m, sg_e);",
+        "        const bool su_nz = sm120_swar_f32_decompose_q15(up_sc[row], su_m, su_e);",
+        "        if (!sg_nz || !su_nz) {",
+        "            sm_active = 0; o_scale[row] = 0.0f;",
+        "        } else {",
+        "            sm_active = 1;",
+        "            uint32_t inv_sg_m; int32_t inv_sg_e;",
+        "            sm120_swar_recip_u64(static_cast<uint64_t>(sg_m), sg_e - 15, inv_sg_m, inv_sg_e);",
+        "            uint32_t pm; int32_t pe;",
+        "            sm120_swar_mul_q15(sg_m, sg_e, su_m, su_e, pm, pe);",
+        "            sm_sg_m = sg_m; sm_sg_e = sg_e;",
+        "            sm_inv_sg_m = inv_sg_m; sm_inv_sg_e = inv_sg_e;",
+        "            sm_prod_m = pm; sm_prod_e = pe;",
+        *clamp_setup,
+        "        }",
+        "    }",
+        "    __syncthreads();",
+        "    if (sm_active == 0) {",
+        f"        for (int32_t c4 = tid * 4; c4 < dim; c4 += {threads * 4}) sm120_swar_store_u32(O + row_off + c4, 0u, dim - c4);",
+        "        return;",
+        "    }",
+        "    const uint32_t sg_m = sm_sg_m, inv_sg_m = sm_inv_sg_m;",
+        "    const int32_t sg_e = sm_sg_e, inv_sg_e = sm_inv_sg_e;",
+        "    const int32_t g_max_q = sm_g_max_q, u_max_q = sm_u_max_q;",
+        "    (void)g_max_q; (void)u_max_q;",
+        "    uint32_t lmax = 0u;",
+        f"    for (int32_t c4 = tid * 4; c4 < dim; c4 += {threads * 4}) {{",
+        *eval_chunk,
+        "        #pragma unroll",
+        "        for (int l = 0; l < 4; ++l) {",
+        "            const uint32_t ap = (pv[l] < 0) ? (0u - static_cast<uint32_t>(pv[l])) : static_cast<uint32_t>(pv[l]);",
+        "            if (ap > lmax) lmax = ap;",
+        "        }",
+        "    }",
+        "    lmax = sm120_swar_warp_max_u32(lmax);",
+        "    if (lane == 0) sm_max[warp] = lmax;",
+        "    __syncthreads();",
+        "    if (warp == 0) {",
+        f"        const uint32_t rmax = sm120_swar_warp_max_u32((lane < {n_warps}) ? sm_max[lane] : 0u);",
+        "        if (lane == 0) {",
+        "            sm_row_max = rmax;",
+        "            if (rmax == 0u) {",
+        "                o_scale[row] = 0.0f; sm_q_mul = 0u; sm_q_sh = 16;",
+        "            } else {",
+        "                uint32_t inv_m; int32_t inv_e;",
+        "                sm120_swar_recip_u64(static_cast<uint64_t>(rmax), 0, inv_m, inv_e);",
+        "                sm_q_mul = 127u * inv_m;",
+        "                sm_q_sh = 15 - inv_e;",
+        "                uint32_t rm_m, r127_m, os_m; int32_t rm_e, r127_e, os_e;",
+        "                sm120_swar_u32_decompose_q15(rmax, rm_m, rm_e);",
+        "                sm120_swar_mul_q15(rm_m, rm_e, INV127_M15, INV127_E, r127_m, r127_e);",
+        "                sm120_swar_mul_q15(r127_m, r127_e, sm_prod_m, sm_prod_e, os_m, os_e);",
+        "                o_scale[row] = sm120_swar_u32_exp_to_f32(os_m, os_e - 19);",
+        "            }",
+        "        }",
+        "    }",
+        "    __syncthreads();",
+        "    const uint32_t row_max = sm_row_max, q_mul = sm_q_mul;",
+        "    const int32_t q_sh = sm_q_sh;",
+        "    const uint32_t row_seed = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(row) * 0x9E3779B9u));",
+        f"    for (int32_t c4 = tid * 4; c4 < dim; c4 += {threads * 4}) {{",
+        "        uint32_t o4 = 0u;",
+        "        if (row_max > 0u) {",
+        *eval_chunk,
+        "            const uint32_t h0 = sm120_swar_hash32(row_seed ^ (static_cast<uint32_t>(c4 >> 2) * 0x85EBCA6Bu));",
+        "            const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+        "            o4 = sm120_swar_sr_quant_full_i8x4(pv[0], pv[1], pv[2], pv[3], q_mul, q_sh, h0, h1);",
+        "        }",
+        "        sm120_swar_store_u32(O + row_off + c4, o4, dim - c4);",
+        "    }",
+    ]
+    return _emit_kernel(
+        kernel_name=kname, params=params, body_stmts=body, program_kind="swar_i8_swiglu_wire",
+        monoid_kind=MonoidKind.OVERWRITE, epilogue_ops=(), default_block=(threads, 1, 1), smem_bytes=0,
+        features=("swar_i8", "prmt_even_residual_swiglu", "swiglu_wire", f"swiglu_limit={lim:g}", "zero_i2f", "zero_f2i"),
+        stage_role=StageRole.POINTWISE, output_param_names=("O", "o_scale"),
+        extra_helpers=(_SM120_SWAR_I8_HELPERS,), bf16=False,
+        tile_config=(("num_warps", n_warps), ("swiglu_limit", lim)),
+        ptr_bindings=(("gate_q", "in_edge", "0"), ("gate_sc", "in_edge", "1"), ("up_q", "in_edge", "2"), ("up_sc", "in_edge", "3"), ("O", "out_edge", "0"), ("o_scale", "out_edge", "1")),
+    )
+
+
+def emit_sm120_swar_i8_residual_add_wire_cuda(
+    *,
+    kernel_name: str | None = None,
+) -> Sm120JitKernelSource:
+    """Emit standalone SM 120 Tier-2 4x_i8 SWAR weighted residual add wire kernel (0 I2F/F2I/f32_to_bf16_rn)."""
+    inv127_m15, inv127_e = _f32_to_q15_consts(1.0 / 127.0)
+    n_warps = 4
+    threads = n_warps * _SM120_WARP_SIZE
+    kname = _sanitize_ident(kernel_name or "sm120_swar_i8_residual_add_wire")
+
+    params = [
+        ("const int8_t* __restrict__ acc_q", "acc_q", "ptr"),
+        ("const float* __restrict__ acc_sc", "acc_sc", "ptr"),
+        ("const int8_t* __restrict__ src_q", "src_q", "ptr"),
+        ("const float* __restrict__ src_sc", "src_sc", "ptr"),
+        ("const float* __restrict__ row_weights", "row_weights", "ptr"),
+        ("int8_t* __restrict__ out_q", "out_q", "ptr"),
+        ("float* __restrict__ out_sc", "out_sc", "ptr"),
+        ("int32_t rows", "rows", "i32"),
+        ("int32_t dim", "dim", "i32"),
+        ("float alpha", "alpha", "f32"),
+        ("uint32_t prng_seed", "prng_seed", "u32"),
+    ]
+    body = [
+        f"    constexpr uint32_t INV127_M15 = {inv127_m15}u; constexpr int32_t INV127_E = {inv127_e};",
+        f"    __shared__ uint32_t sm_max[{n_warps}];",
+        "    __shared__ int32_t sm_wa, sm_wb, sm_emax, sm_q_sh;",
+        "    __shared__ uint32_t sm_q_mul, sm_row_max;",
+        "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+        "    if (row >= rows || dim <= 0) return;",
+        "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
+        "    const int64_t row_off = static_cast<int64_t>(row) * dim;",
+        "    if (tid == 0) {",
+        "        uint32_t sa_m, sb_m; int32_t sa_e, sb_e, sa_sgn, sb_sgn;",
+        "        const bool sa_nz = sm120_swar_f32_decompose_q15_signed(acc_sc[row], sa_m, sa_e, sa_sgn);",
+        "        bool sb_nz = sm120_swar_f32_decompose_q15_signed(src_sc[row], sb_m, sb_e, sb_sgn);",
+        "        uint32_t al_m; int32_t al_e, al_sgn;",
+        "        if (sm120_swar_f32_decompose_q15_signed(alpha, al_m, al_e, al_sgn)) {",
+        "            sb_sgn *= al_sgn;",
+        "            if (sb_nz) sm120_swar_mul_q15(sb_m, sb_e, al_m, al_e, sb_m, sb_e);",
+        "        } else { sb_nz = false; sb_m = 0u; }",
+        "        if (row_weights != nullptr && sb_nz) {",
+        "            uint32_t rw_m; int32_t rw_e, rw_sgn;",
+        "            if (sm120_swar_f32_decompose_q15_signed(row_weights[row], rw_m, rw_e, rw_sgn)) {",
+        "                sb_sgn *= rw_sgn;",
+        "                sm120_swar_mul_q15(sb_m, sb_e, rw_m, rw_e, sb_m, sb_e);",
+        "            } else { sb_nz = false; sb_m = 0u; }",
+        "        }",
+        "        const int32_t emax = (sa_nz && sb_nz) ? ((sa_e > sb_e) ? sa_e : sb_e) : (sa_nz ? sa_e : sb_e);",
+        "        const int32_t da = emax - sa_e, db = emax - sb_e;",
+        "        sm_emax = emax;",
+        "        sm_wa = (sa_nz && da >= 0 && da < 21) ? (sa_sgn * static_cast<int32_t>((sa_m << 6) >> da)) : 0;",
+        "        sm_wb = (sb_nz && db >= 0 && db < 21) ? (sb_sgn * static_cast<int32_t>((sb_m << 6) >> db)) : 0;",
+        "    }",
+        "    __syncthreads();",
+        "    const int32_t wa = sm_wa, wb = sm_wb, emax = sm_emax;",
+        "    if (wa == 0 && wb == 0) {",
+        "        if (tid == 0) out_sc[row] = 0.0f;",
+        f"        for (int32_t c4 = tid * 4; c4 < dim; c4 += {threads * 4}) sm120_swar_store_u32(out_q + row_off + c4, 0u, dim - c4);",
+        "        return;",
+        "    }",
+        "    uint32_t lmax = 0u;",
+        f"    for (int32_t c4 = tid * 4; c4 < dim; c4 += {threads * 4}) {{",
+        "        const uint32_t a4 = (wa != 0) ? sm120_swar_load_u32(acc_q + row_off + c4, dim - c4) : 0u;",
+        "        const uint32_t b4 = (wb != 0) ? sm120_swar_load_u32(src_q + row_off + c4, dim - c4) : 0u;",
+        "        #pragma unroll",
+        "        for (int l = 0; l < 4; ++l) {",
+        "            if (c4 + l < dim) {",
+        "                const int32_t acc = static_cast<int32_t>(static_cast<int8_t>((a4 >> (l * 8)) & 0xFFu)) * wa + static_cast<int32_t>(static_cast<int8_t>((b4 >> (l * 8)) & 0xFFu)) * wb;",
+        "                const uint32_t mag = (acc < 0) ? (0u - static_cast<uint32_t>(acc)) : static_cast<uint32_t>(acc);",
+        "                if (mag > lmax) lmax = mag;",
+        "            }",
+        "        }",
+        "    }",
+        "    lmax = sm120_swar_warp_max_u32(lmax);",
+        "    if (lane == 0) sm_max[warp] = lmax;",
+        "    __syncthreads();",
+        "    if (warp == 0) {",
+        f"        const uint32_t rmax = sm120_swar_warp_max_u32((lane < {n_warps}) ? sm_max[lane] : 0u);",
+        "        if (lane == 0) {",
+        "            sm_row_max = rmax;",
+        "            if (rmax == 0u) {",
+        "                out_sc[row] = 0.0f; sm_q_mul = 0u; sm_q_sh = 16;",
+        "            } else {",
+        "                uint32_t inv_m; int32_t inv_e;",
+        "                sm120_swar_recip_u64(static_cast<uint64_t>(rmax), 0, inv_m, inv_e);",
+        "                sm_q_mul = 127u * inv_m;",
+        "                sm_q_sh = 15 - inv_e;",
+        "                uint32_t rm_m, os_m; int32_t rm_e, os_e;",
+        "                sm120_swar_u32_decompose_q15(rmax, rm_m, rm_e);",
+        "                sm120_swar_mul_q15(rm_m, rm_e, INV127_M15, INV127_E, os_m, os_e);",
+        "                out_sc[row] = sm120_swar_u32_exp_to_f32(os_m, os_e + emax - 36);",
+        "            }",
+        "        }",
+        "    }",
+        "    __syncthreads();",
+        "    const uint32_t row_max = sm_row_max, q_mul = sm_q_mul;",
+        "    const int32_t q_sh = sm_q_sh;",
+        "    const uint32_t row_seed = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(row) * 0x9E3779B9u));",
+        f"    for (int32_t c4 = tid * 4; c4 < dim; c4 += {threads * 4}) {{",
+        "        uint32_t o4 = 0u;",
+        "        if (row_max > 0u) {",
+        "            const uint32_t a4 = (wa != 0) ? sm120_swar_load_u32(acc_q + row_off + c4, dim - c4) : 0u;",
+        "            const uint32_t b4 = (wb != 0) ? sm120_swar_load_u32(src_q + row_off + c4, dim - c4) : 0u;",
+        "            int32_t av[4];",
+        "            #pragma unroll",
+        "            for (int l = 0; l < 4; ++l) {",
+        "                av[l] = (c4 + l < dim) ? (static_cast<int32_t>(static_cast<int8_t>((a4 >> (l * 8)) & 0xFFu)) * wa + static_cast<int32_t>(static_cast<int8_t>((b4 >> (l * 8)) & 0xFFu)) * wb) : 0;",
+        "            }",
+        "            const uint32_t h0 = sm120_swar_hash32(row_seed ^ (static_cast<uint32_t>(c4 >> 2) * 0x85EBCA6Bu));",
+        "            const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+        "            o4 = sm120_swar_sr_quant_full_i8x4(av[0], av[1], av[2], av[3], q_mul, q_sh, h0, h1);",
+        "        }",
+        "        sm120_swar_store_u32(out_q + row_off + c4, o4, dim - c4);",
+        "    }",
+    ]
+    return _emit_kernel(
+        kernel_name=kname, params=params, body_stmts=body, program_kind="swar_i8_residual_add_wire",
+        monoid_kind=MonoidKind.C0_ADD, epilogue_ops=(), default_block=(threads, 1, 1), smem_bytes=0,
+        features=("swar_i8", "swar_sr_residual_add", "residual_add_wire", "zero_i2f", "zero_f2i"),
+        stage_role=StageRole.POINTWISE, output_param_names=("out_q", "out_sc"),
+        extra_helpers=(_SM120_SWAR_I8_HELPERS,), bf16=False,
+        tile_config=(("num_warps", n_warps),),
+        ptr_bindings=(("acc_q", "in_edge", "0"), ("acc_sc", "in_edge", "1"), ("src_q", "in_edge", "2"), ("src_sc", "in_edge", "3"), ("row_weights", "in_edge", "4"), ("out_q", "out_edge", "0"), ("out_sc", "out_edge", "1")),
+    )
+
+
+def emit_sm120_swar_i8_weighted_sum_k_cuda(
+    *,
+    max_k: int = 8,
+    out_mode: Literal["i8", "bf16"] = "i8",
+    kernel_name: str | None = None,
+) -> Sm120JitKernelSource:
+    """Emit standalone SM 120 Tier-2 4x_i8 SWAR K-way weighted sum kernel (0 I2F/F2I/f32_to_bf16_rn)."""
+    mk = int(max_k)
+    if mk < 1 or mk > 16:
+        raise ValueError(f"max_k must be in [1, 16], got {max_k}")
+    if out_mode not in ("i8", "bf16"):
+        raise ValueError(f"Unsupported out_mode={out_mode!r}; expected 'i8' or 'bf16'")
+    inv127_m15, inv127_e = _f32_to_q15_consts(1.0 / 127.0)
+    n_warps = 4
+    threads = n_warps * _SM120_WARP_SIZE
+    kname = _sanitize_ident(kernel_name or f"sm120_swar_i8_weighted_sum_k{mk}_{out_mode}")
+
+    if out_mode == "i8":
+        params = [
+            ("const int8_t* __restrict__ X_q", "X_q", "ptr"),
+            ("const float* __restrict__ X_sc", "X_sc", "ptr"),
+            ("const float* __restrict__ weights", "weights", "ptr"),
+            ("int8_t* __restrict__ out_q", "out_q", "ptr"),
+            ("float* __restrict__ out_sc", "out_sc", "ptr"),
+            ("int32_t rows", "rows", "i32"),
+            ("int32_t k_active", "k_active", "i32"),
+            ("int32_t dim", "dim", "i32"),
+            ("uint32_t prng_seed", "prng_seed", "u32"),
+        ]
+        out_pnames = ("out_q", "out_sc")
+        pbinds = (("X_q", "in_edge", "0"), ("X_sc", "in_edge", "1"), ("weights", "in_edge", "2"), ("out_q", "out_edge", "0"), ("out_sc", "out_edge", "1"))
+    else:
+        params = [
+            ("const int8_t* __restrict__ X_q", "X_q", "ptr"),
+            ("const float* __restrict__ X_sc", "X_sc", "ptr"),
+            ("const float* __restrict__ weights", "weights", "ptr"),
+            ("uint16_t* __restrict__ out_bf16", "out_bf16", "ptr"),
+            ("int32_t rows", "rows", "i32"),
+            ("int32_t k_active", "k_active", "i32"),
+            ("int32_t dim", "dim", "i32"),
+        ]
+        out_pnames = ("out_bf16",)
+        pbinds = (("X_q", "in_edge", "0"), ("X_sc", "in_edge", "1"), ("weights", "in_edge", "2"), ("out_bf16", "out_edge", "0"))
+
+    body = [
+        f"    constexpr int32_t MAX_K = {mk};",
+        f"    constexpr uint32_t INV127_M15 = {inv127_m15}u; constexpr int32_t INV127_E = {inv127_e};",
+        "    (void)INV127_M15; (void)INV127_E;",
+        f"    __shared__ int32_t sm_wk[MAX_K];",
+        "    __shared__ int32_t sm_emax, sm_any;",
+        *(
+            [
+                f"    __shared__ uint32_t sm_max[{n_warps}];",
+                "    __shared__ uint32_t sm_q_mul, sm_row_max;",
+                "    __shared__ int32_t sm_q_sh;",
+            ]
+            if out_mode == "i8"
+            else []
+        ),
+        "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+        "    if (row >= rows || dim <= 0) return;",
+        "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
+        "    (void)warp; (void)lane;",
+        "    const int32_t k_eff = (k_active < MAX_K) ? k_active : MAX_K;",
+        "    const int64_t row_off = static_cast<int64_t>(row) * dim;",
+        "    const int64_t rk_base = static_cast<int64_t>(row) * k_active;",
+        "    if (tid == 0) {",
+        "        uint32_t em[MAX_K]; int32_t ee[MAX_K], es[MAX_K]; bool enz[MAX_K];",
+        "        int32_t emax = -126; int32_t any_nz = 0;",
+        "        for (int32_t k = 0; k < k_eff; ++k) {",
+        "            uint32_t sm; int32_t se, ss;",
+        "            bool nz = sm120_swar_f32_decompose_q15_signed(X_sc[rk_base + k], sm, se, ss);",
+        "            if (nz && weights != nullptr) {",
+        "                uint32_t wm; int32_t we, ws;",
+        "                if (sm120_swar_f32_decompose_q15_signed(weights[rk_base + k], wm, we, ws)) {",
+        "                    ss *= ws;",
+        "                    sm120_swar_mul_q15(sm, se, wm, we, sm, se);",
+        "                } else { nz = false; sm = 0u; }",
+        "            }",
+        "            em[k] = sm; ee[k] = se; es[k] = ss; enz[k] = nz;",
+        "            if (nz) { if (!any_nz || se > emax) emax = se; any_nz = 1; }",
+        "        }",
+        "        sm_emax = emax; sm_any = any_nz;",
+        "        for (int32_t k = 0; k < k_eff; ++k) {",
+        "            const int32_t de = emax - ee[k];",
+        "            sm_wk[k] = (enz[k] && de >= 0 && de < 18) ? (es[k] * static_cast<int32_t>((em[k] << 3) >> de)) : 0;",
+        "        }",
+        "    }",
+        "    __syncthreads();",
+        "    if (sm_any == 0 || k_eff <= 0) {",
+        *(
+            [
+                "        if (tid == 0) out_sc[row] = 0.0f;",
+                f"        for (int32_t c4 = tid * 4; c4 < dim; c4 += {threads * 4}) sm120_swar_store_u32(out_q + row_off + c4, 0u, dim - c4);",
+            ]
+            if out_mode == "i8"
+            else [
+                f"        for (int32_t c = tid; c < dim; c += {threads}) out_bf16[row_off + c] = static_cast<uint16_t>(0u);",
+            ]
+        ),
+        "        return;",
+        "    }",
+        "    const int32_t emax = sm_emax;",
+    ]
+    accum_loop = [
+        "        int32_t av[4] = {0, 0, 0, 0};",
+        "        for (int32_t k = 0; k < k_eff; ++k) {",
+        "            const int32_t wk = sm_wk[k];",
+        "            if (wk == 0) continue;",
+        "            const int64_t x_off = (rk_base + k) * dim + c4;",
+        "            const uint32_t x4 = sm120_swar_load_u32(X_q + x_off, dim - c4);",
+        "            #pragma unroll",
+        "            for (int l = 0; l < 4; ++l) {",
+        "                av[l] += static_cast<int32_t>(static_cast<int8_t>((x4 >> (l * 8)) & 0xFFu)) * wk;",
+        "            }",
+        "        }",
+    ]
+    if out_mode == "i8":
+        body.extend([
+            "    uint32_t lmax = 0u;",
+            f"    for (int32_t c4 = tid * 4; c4 < dim; c4 += {threads * 4}) {{",
+            *accum_loop,
+            "        #pragma unroll",
+            "        for (int l = 0; l < 4; ++l) {",
+            "            if (c4 + l < dim) {",
+            "                const uint32_t mag = (av[l] < 0) ? (0u - static_cast<uint32_t>(av[l])) : static_cast<uint32_t>(av[l]);",
+            "                if (mag > lmax) lmax = mag;",
+            "            }",
+            "        }",
+            "    }",
+            "    lmax = sm120_swar_warp_max_u32(lmax);",
+            "    if (lane == 0) sm_max[warp] = lmax;",
+            "    __syncthreads();",
+            "    if (warp == 0) {",
+            f"        const uint32_t rmax = sm120_swar_warp_max_u32((lane < {n_warps}) ? sm_max[lane] : 0u);",
+            "        if (lane == 0) {",
+            "            sm_row_max = rmax;",
+            "            if (rmax == 0u) {",
+            "                out_sc[row] = 0.0f; sm_q_mul = 0u; sm_q_sh = 16;",
+            "            } else {",
+            "                uint32_t inv_m; int32_t inv_e;",
+            "                sm120_swar_recip_u64(static_cast<uint64_t>(rmax), 0, inv_m, inv_e);",
+            "                sm_q_mul = 127u * inv_m;",
+            "                sm_q_sh = 15 - inv_e;",
+            "                uint32_t rm_m, os_m; int32_t rm_e, os_e;",
+            "                sm120_swar_u32_decompose_q15(rmax, rm_m, rm_e);",
+            "                sm120_swar_mul_q15(rm_m, rm_e, INV127_M15, INV127_E, os_m, os_e);",
+            "                out_sc[row] = sm120_swar_u32_exp_to_f32(os_m, os_e + emax - 33);",
+            "            }",
+            "        }",
+            "    }",
+            "    __syncthreads();",
+            "    const uint32_t row_max = sm_row_max, q_mul = sm_q_mul;",
+            "    const int32_t q_sh = sm_q_sh;",
+            "    const uint32_t row_seed = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(row) * 0x9E3779B9u));",
+            f"    for (int32_t c4 = tid * 4; c4 < dim; c4 += {threads * 4}) {{",
+            "        uint32_t o4 = 0u;",
+            "        if (row_max > 0u) {",
+            *accum_loop,
+            "            const uint32_t h0 = sm120_swar_hash32(row_seed ^ (static_cast<uint32_t>(c4 >> 2) * 0x85EBCA6Bu));",
+            "            const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+            "            o4 = sm120_swar_sr_quant_full_i8x4(av[0], av[1], av[2], av[3], q_mul, q_sh, h0, h1);",
+            "        }",
+            "        sm120_swar_store_u32(out_q + row_off + c4, o4, dim - c4);",
+            "    }",
+        ])
+    else:
+        body.extend([
+            f"    for (int32_t c4 = tid * 4; c4 < dim; c4 += {threads * 4}) {{",
+            *accum_loop,
+            "        #pragma unroll",
+            "        for (int l = 0; l < 4; ++l) {",
+            "            if (c4 + l < dim) out_bf16[row_off + c4 + l] = sm120_swar_i32_exp_to_bf16(av[l], emax - 18);",
+            "        }",
+            "    }",
+        ])
+
+    return _emit_kernel(
+        kernel_name=kname, params=params, body_stmts=body, program_kind="swar_i8_weighted_sum_k",
+        monoid_kind=MonoidKind.C0_ADD, epilogue_ops=(), default_block=(threads, 1, 1), smem_bytes=0,
+        features=("swar_i8", f"weighted_sum_k{mk}", f"out_{out_mode}", "zero_i2f", "zero_f2i"),
+        stage_role=StageRole.POINTWISE, output_param_names=out_pnames,
+        extra_helpers=(_SM120_SWAR_I8_HELPERS,), bf16=False,
+        tile_config=(("num_warps", n_warps), ("max_k", mk)),
+        ptr_bindings=pbinds,
+    )
+
+
+def emit_sm120_swar_i8_gumbel_max_wire_cuda(
+    *,
+    kernel_name: str | None = None,
+) -> Sm120JitKernelSource:
+    """Emit standalone SM 120 Tier-2 clipped-window 4x_i8 SWAR Gumbel-Max / greedy argmax wire kernel (0 I2F/F2I)."""
+    n_warps = 8
+    threads = n_warps * _SM120_WARP_SIZE
+    kname = _sanitize_ident(kernel_name or "sm120_swar_i8_gumbel_max_wire")
+
+    params = [
+        ("const int8_t* __restrict__ X", "X", "ptr"),
+        ("const float* __restrict__ x_scale", "x_scale", "ptr"),
+        ("int32_t* __restrict__ O", "O", "ptr"),
+        ("int32_t rows", "rows", "i32"),
+        ("int32_t vocab_size", "vocab_size", "i32"),
+        ("float temperature", "temperature", "f32"),
+        ("float gumbel_window", "gumbel_window", "f32"),
+        ("uint32_t prng_seed", "prng_seed", "u32"),
+    ]
+    body = [
+        f"    __shared__ int32_t sm_key[{n_warps}];",
+        f"    __shared__ int32_t sm_id[{n_warps}];",
+        "    __shared__ uint32_t sm_r_m15;",
+        "    __shared__ int32_t sm_r_e, sm_win_q44, sm_sx_sgn, sm_sx_nz, sm_row_max;",
+        "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+        "    if (row >= rows || vocab_size <= 0) return;",
+        "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
+        "    const int64_t row_off = static_cast<int64_t>(row) * vocab_size;",
+        "    const uint32_t t_bits = __float_as_uint(temperature);",
+        "    const bool is_greedy = ((t_bits & 0x80000000u) != 0u) || ((t_bits & 0x7FFFFFFFu) == 0u);",
+        "    if (tid == 0) {",
+        "        uint32_t sx_m; int32_t sx_e, sx_sgn;",
+        "        const bool sx_nz = sm120_swar_f32_decompose_q15_signed(x_scale[row], sx_m, sx_e, sx_sgn);",
+        "        sm_sx_sgn = sx_sgn; sm_sx_nz = sx_nz ? 1 : 0;",
+        "        if (!is_greedy) {",
+        "            uint32_t tm; int32_t te;",
+        "            uint32_t inv_tm = 0x8000u; int32_t inv_te = 0;",
+        "            if (sm120_swar_f32_decompose_q15(temperature, tm, te)) {",
+        "                sm120_swar_recip_u64(static_cast<uint64_t>(tm), te - 15, inv_tm, inv_te);",
+        "            }",
+        "            uint32_t rm; int32_t re;",
+        "            sm120_swar_mul_q15(sx_m, sx_e, inv_tm, inv_te, rm, re);",
+        "            sm_r_m15 = rm; sm_r_e = re;",
+        "            uint32_t wm; int32_t we;",
+        "            if (!sm120_swar_f32_decompose_q15(gumbel_window, wm, we)) { wm = 0x8000u; we = 4; }",
+        "            const int32_t win_sh = 11 - we;",
+        "            sm_win_q44 = (win_sh <= 0) ? 256 : ((win_sh < 31) ? static_cast<int32_t>((wm + (1u << (win_sh - 1))) >> win_sh) : 16);",
+        "        }",
+        "    }",
+        "    __syncthreads();",
+        "    const int32_t sx_sgn = sm_sx_sgn;",
+        "    if (is_greedy) {",
+        "        int32_t best_v = -2147483647, best_id = 0;",
+        f"        for (int32_t c4 = tid * 4; c4 < vocab_size; c4 += {threads * 4}) {{",
+        "            const uint32_t x4 = sm120_swar_load_u32(X + row_off + c4, vocab_size - c4);",
+        "            #pragma unroll",
+        "            for (int l = 0; l < 4; ++l) {",
+        "                const int32_t col = c4 + l;",
+        "                if (col < vocab_size) {",
+        "                    const int32_t v = static_cast<int32_t>(static_cast<int8_t>((x4 >> (l * 8)) & 0xFFu)) * sx_sgn;",
+        "                    if (v > best_v || (v == best_v && col < best_id)) { best_v = v; best_id = col; }",
+        "                }",
+        "            }",
+        "        }",
+        "        #pragma unroll",
+        "        for (int off = 16; off > 0; off >>= 1) {",
+        "            const int32_t pv = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);",
+        "            const int32_t pi = __shfl_xor_sync(0xFFFFFFFFu, best_id, off);",
+        "            if (pv > best_v || (pv == best_v && pi < best_id)) { best_v = pv; best_id = pi; }",
+        "        }",
+        "        if (lane == 0) { sm_key[warp] = best_v; sm_id[warp] = best_id; }",
+        "        __syncthreads();",
+        "        if (warp == 0) {",
+        f"            int32_t wv = (lane < {n_warps}) ? sm_key[lane] : -2147483647;",
+        f"            int32_t wi = (lane < {n_warps}) ? sm_id[lane] : 2147483647;",
+        "            #pragma unroll",
+        "            for (int off = 16; off > 0; off >>= 1) {",
+        "                const int32_t pv = __shfl_xor_sync(0xFFFFFFFFu, wv, off);",
+        "                const int32_t pi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);",
+        "                if (pv > wv || (pv == wv && pi < wi)) { wv = pv; wi = pi; }",
+        "            }",
+        "            if (lane == 0) O[row] = wi;",
+        "        }",
+        "        return;",
+        "    }",
+        "    int32_t loc_max = -2147483647;",
+        f"    for (int32_t c4 = tid * 4; c4 < vocab_size; c4 += {threads * 4}) {{",
+        "        const uint32_t x4 = sm120_swar_load_u32(X + row_off + c4, vocab_size - c4);",
+        "        #pragma unroll",
+        "        for (int l = 0; l < 4; ++l) {",
+        "            if (c4 + l < vocab_size) {",
+        "                const int32_t v = static_cast<int32_t>(static_cast<int8_t>((x4 >> (l * 8)) & 0xFFu)) * sx_sgn;",
+        "                if (v > loc_max) loc_max = v;",
+        "            }",
+        "        }",
+        "    }",
+        "    loc_max = sm120_swar_warp_max_i32(loc_max);",
+        "    if (lane == 0) sm_key[warp] = loc_max;",
+        "    __syncthreads();",
+        "    if (warp == 0) {",
+        f"        const int32_t rm = sm120_swar_warp_max_i32((lane < {n_warps}) ? sm_key[lane] : -2147483647);",
+        "        if (lane == 0) sm_row_max = rm;",
+        "    }",
+        "    __syncthreads();",
+        "    const int32_t row_max_q = sm_row_max, win_q44 = sm_win_q44, sx_nz = sm_sx_nz;",
+        "    const uint32_t r_m15 = sm_r_m15;",
+        "    const int32_t q44_sh = 11 - sm_r_e;",
+        "    const uint32_t row_seed = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(row) * 0x9E3779B9u));",
+        "    int32_t best_key = -2147483647, best_id = 0;",
+        f"    for (int32_t c4 = tid * 4; c4 < vocab_size; c4 += {threads * 4}) {{",
+        "        const uint32_t x4 = sm120_swar_load_u32(X + row_off + c4, vocab_size - c4);",
+        "        const uint32_t u_rand4 = sm120_swar_hash32(row_seed ^ (static_cast<uint32_t>(c4 >> 2) * 0x85EBCA6Bu));",
+        "        const uint32_t g_q44_4 = sm120_swar_gumbel_q44_4x(u_rand4);",
+        "        #pragma unroll",
+        "        for (int l = 0; l < 4; ++l) {",
+        "            const int32_t col = c4 + l;",
+        "            if (col < vocab_size) {",
+        "                const int32_t v = static_cast<int32_t>(static_cast<int8_t>((x4 >> (l * 8)) & 0xFFu)) * sx_sgn;",
+        "                const uint32_t diff = static_cast<uint32_t>(row_max_q - v);",
+        "                int32_t diff_q44 = 0;",
+        "                if (sx_nz != 0) {",
+        "                    if (q44_sh <= 0) diff_q44 = (diff == 0u) ? 0 : (win_q44 + 1);",
+        "                    else if (q44_sh < 40) {",
+        "                        const uint64_t dq = (static_cast<uint64_t>(diff) * static_cast<uint64_t>(r_m15) + (1ull << (q44_sh - 1))) >> q44_sh;",
+        "                        diff_q44 = (dq > static_cast<uint64_t>(win_q44 + 1)) ? (win_q44 + 1) : static_cast<int32_t>(dq);",
+        "                    }",
+        "                }",
+        "                if (diff_q44 <= win_q44) {",
+        "                    const int32_t g_val = static_cast<int32_t>(static_cast<int8_t>((g_q44_4 >> (l * 8)) & 0xFFu));",
+        "                    const int32_t key_i = -diff_q44 + g_val;",
+        "                    if (key_i > best_key || (key_i == best_key && col < best_id)) { best_key = key_i; best_id = col; }",
+        "                }",
+        "            }",
+        "        }",
+        "    }",
+        "    #pragma unroll",
+        "    for (int off = 16; off > 0; off >>= 1) {",
+        "        const int32_t pk = __shfl_xor_sync(0xFFFFFFFFu, best_key, off);",
+        "        const int32_t pi = __shfl_xor_sync(0xFFFFFFFFu, best_id, off);",
+        "        if (pk > best_key || (pk == best_key && pi < best_id)) { best_key = pk; best_id = pi; }",
+        "    }",
+        "    if (lane == 0) { sm_key[warp] = best_key; sm_id[warp] = best_id; }",
+        "    __syncthreads();",
+        "    if (warp == 0) {",
+        f"        int32_t wk = (lane < {n_warps}) ? sm_key[lane] : -2147483647;",
+        f"        int32_t wi = (lane < {n_warps}) ? sm_id[lane] : 2147483647;",
+        "        #pragma unroll",
+        "        for (int off = 16; off > 0; off >>= 1) {",
+        "            const int32_t pk = __shfl_xor_sync(0xFFFFFFFFu, wk, off);",
+        "            const int32_t pi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);",
+        "            if (pk > wk || (pk == wk && pi < wi)) { wk = pk; wi = pi; }",
+        "        }",
+        "        if (lane == 0) O[row] = wi;",
+        "    }",
+    ]
+    return _emit_kernel(
+        kernel_name=kname, params=params, body_stmts=body, program_kind="swar_i8_gumbel_max_wire",
+        monoid_kind=MonoidKind.GUMBEL_MAX, epilogue_ops=(), default_block=(threads, 1, 1), smem_bytes=0,
+        features=("swar_i8", "clipped_window_gumbel_max", "prmt_inv_cdf", "zero_i2f", "zero_f2i"),
+        stage_role=StageRole.MONOID_FOLD, output_param_names=("O",),
+        extra_helpers=(_SM120_SWAR_I8_HELPERS,), bf16=False,
+        tile_config=(("num_warps", n_warps),),
+        ptr_bindings=(("X", "in_edge", "0"), ("x_scale", "in_edge", "1"), ("O", "out_edge", "0")),
+    )
+
+
+def emit_sm120_hc_sinkhorn_cuda(
+    *,
+    hc_mult: int = 4,
+    sinkhorn_iters: int = 20,
+    eps: float = 1e-6,
+    kernel_name: str | None = None,
+) -> Sm120JitKernelSource:
+    """Emit native SM 120 CUDA kernel matching DeepSeek-1214 hc_split_sinkhorn bit-exact (zero TileLang)."""
+    hc = int(hc_mult)
+    iters = int(sinkhorn_iters)
+    if hc < 1 or hc > 8:
+        raise ValueError(f"hc_mult must be in [1, 8], got {hc_mult}")
+    if iters < 1:
+        raise ValueError(f"sinkhorn_iters must be >= 1, got {sinkhorn_iters}")
+    if float(eps) < 0.0:
+        raise ValueError(f"eps must be >= 0, got {eps}")
+    mix_hc = (2 + hc) * hc
+    threads = 128
+    kname = _sanitize_ident(kernel_name or f"sm120_hc_sinkhorn_hc{hc}_it{iters}")
+    params = [
+        ("const float* __restrict__ mixes", "mixes", "ptr"),
+        ("const float* __restrict__ hc_scale", "hc_scale", "ptr"),
+        ("const float* __restrict__ hc_base", "hc_base", "ptr"),
+        ("float* __restrict__ pre", "pre", "ptr"),
+        ("float* __restrict__ post", "post", "ptr"),
+        ("float* __restrict__ comb", "comb", "ptr"),
+        ("int32_t n", "n", "i32"),
+    ]
+    body = [
+        f"    constexpr int32_t HC = {hc}, MIX_HC = {mix_hc}, ITERS = {iters};",
+        f"    constexpr float EPS = {_fmt_f32(float(eps))};",
+        "    const int32_t i = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);",
+        "    if (i >= n) return;",
+        "    const float* m_row = mixes + static_cast<int64_t>(i) * MIX_HC;",
+        "    const float s0 = hc_scale[0], s1 = hc_scale[1], s2 = hc_scale[2];",
+        "    #pragma unroll",
+        "    for (int j = 0; j < HC; ++j) {",
+        "        const float vp = m_row[j] * s0 + hc_base[j];",
+        "        pre[static_cast<int64_t>(i) * HC + j] = (1.0f / (1.0f + expf(-vp))) + EPS;",
+        "    }",
+        "    #pragma unroll",
+        "    for (int j = 0; j < HC; ++j) {",
+        "        const float vq = m_row[j + HC] * s1 + hc_base[j + HC];",
+        "        post[static_cast<int64_t>(i) * HC + j] = 2.0f / (1.0f + expf(-vq));",
+        "    }",
+        "    float c[HC * HC];",
+        "    #pragma unroll",
+        "    for (int j = 0; j < HC; ++j) {",
+        "        #pragma unroll",
+        "        for (int k = 0; k < HC; ++k) {",
+        "            const int idx = j * HC + k + HC * 2;",
+        "            c[j * HC + k] = m_row[idx] * s2 + hc_base[idx];",
+        "        }",
+        "    }",
+        "    #pragma unroll",
+        "    for (int j = 0; j < HC; ++j) {",
+        "        float rmax = c[j * HC];",
+        "        #pragma unroll",
+        "        for (int k = 1; k < HC; ++k) rmax = fmaxf(rmax, c[j * HC + k]);",
+        "        float rsum = 0.0f;",
+        "        #pragma unroll",
+        "        for (int k = 0; k < HC; ++k) {",
+        "            c[j * HC + k] = expf(c[j * HC + k] - rmax);",
+        "            rsum += c[j * HC + k];",
+        "        }",
+        "        const float inv_rs = 1.0f / rsum;",
+        "        #pragma unroll",
+        "        for (int k = 0; k < HC; ++k) c[j * HC + k] = c[j * HC + k] * inv_rs + EPS;",
+        "    }",
+        "    #pragma unroll",
+        "    for (int k = 0; k < HC; ++k) {",
+        "        float csum = 0.0f;",
+        "        #pragma unroll",
+        "        for (int j = 0; j < HC; ++j) csum += c[j * HC + k];",
+        "        const float inv_cs = 1.0f / (csum + EPS);",
+        "        #pragma unroll",
+        "        for (int j = 0; j < HC; ++j) c[j * HC + k] *= inv_cs;",
+        "    }",
+        "    for (int it = 0; it < ITERS - 1; ++it) {",
+        "        #pragma unroll",
+        "        for (int j = 0; j < HC; ++j) {",
+        "            float rsum = 0.0f;",
+        "            #pragma unroll",
+        "            for (int k = 0; k < HC; ++k) rsum += c[j * HC + k];",
+        "            const float inv_rs = 1.0f / (rsum + EPS);",
+        "            #pragma unroll",
+        "            for (int k = 0; k < HC; ++k) c[j * HC + k] *= inv_rs;",
+        "        }",
+        "        #pragma unroll",
+        "        for (int k = 0; k < HC; ++k) {",
+        "            float csum = 0.0f;",
+        "            #pragma unroll",
+        "            for (int j = 0; j < HC; ++j) csum += c[j * HC + k];",
+        "            const float inv_cs = 1.0f / (csum + EPS);",
+        "            #pragma unroll",
+        "            for (int j = 0; j < HC; ++j) c[j * HC + k] *= inv_cs;",
+        "        }",
+        "    }",
+        "    float* c_out = comb + static_cast<int64_t>(i) * (HC * HC);",
+        "    #pragma unroll",
+        "    for (int idx = 0; idx < HC * HC; ++idx) c_out[idx] = c[idx];",
+    ]
+    return _emit_kernel(
+        kernel_name=kname, params=params, body_stmts=body, program_kind="hc_split_sinkhorn",
+        monoid_kind=MonoidKind.ONLINE_SOFTMAX, epilogue_ops=(), default_block=(threads, 1, 1), smem_bytes=0,
+        features=("sm120_hc_sinkhorn", f"hc_mult={hc}", f"sinkhorn_iters={iters}"),
+        stage_role=StageRole.POINTWISE, output_param_names=("pre", "post", "comb"), bf16=False,
+        tile_config=(("hc_mult", hc), ("sinkhorn_iters", iters)),
+        ptr_bindings=(("mixes", "in_edge", "0"), ("hc_scale", "in_edge", "1"), ("hc_base", "in_edge", "2"), ("pre", "out_edge", "0"), ("post", "out_edge", "1"), ("comb", "out_edge", "2")),
+    )
+
+
+def emit_sm120_sparse_attn_cuda(
+    *,
+    head_dim: int = 512,
+    kernel_name: str | None = None,
+) -> Sm120JitKernelSource:
+    """Emit native SM 120 CUDA sparse MQA attention with attn_sink + topk_idxs (zero TileLang)."""
+    d_val = int(head_dim)
+    if d_val <= 0:
+        raise ValueError(f"head_dim must be > 0, got {head_dim}")
+    threads = 128
+    ept = (d_val + threads - 1) // threads
+    vec4 = (d_val % (threads * 4)) == 0
+    kname = _sanitize_ident(kernel_name or f"sm120_sparse_attn_d{d_val}")
+    params = [
+        ("const uint16_t* __restrict__ Q", "Q", "ptr"),
+        ("const uint16_t* __restrict__ KV", "KV", "ptr"),
+        ("const float* __restrict__ attn_sink", "attn_sink", "ptr"),
+        ("const int32_t* __restrict__ topk_idxs", "topk_idxs", "ptr"),
+        ("uint16_t* __restrict__ O", "O", "ptr"),
+        ("int32_t B", "B", "i32"),
+        ("int32_t M", "M", "i32"),
+        ("int32_t H", "H", "i32"),
+        ("int32_t N_kv", "N_kv", "i32"),
+        ("int32_t topk", "topk", "i32"),
+        ("float softmax_scale", "softmax_scale", "f32"),
+    ]
+    if vec4:
+        n_v4 = d_val // (threads * 4)
+        load_q = [
+            f"    float q_reg[{n_v4 * 4}]; float o_reg[{n_v4 * 4}];",
+            f"    const uint2* q_v4 = reinterpret_cast<const uint2*>(Q + q_off);",
+            "    #pragma unroll",
+            f"    for (int v = 0; v < {n_v4}; ++v) {{",
+            f"        const uint2 raw = q_v4[v * {threads} + tid];",
+            "        q_reg[v * 4 + 0] = bf16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu));",
+            "        q_reg[v * 4 + 1] = bf16_to_f32(static_cast<uint16_t>(raw.x >> 16));",
+            "        q_reg[v * 4 + 2] = bf16_to_f32(static_cast<uint16_t>(raw.y & 0xFFFFu));",
+            "        q_reg[v * 4 + 3] = bf16_to_f32(static_cast<uint16_t>(raw.y >> 16));",
+            "        o_reg[v * 4 + 0] = 0.0f; o_reg[v * 4 + 1] = 0.0f; o_reg[v * 4 + 2] = 0.0f; o_reg[v * 4 + 3] = 0.0f;",
+            "    }",
+        ]
+        step_kv = [
+            f"            float kv_reg[{n_v4 * 4}];",
+            "            const uint2* kv_v4 = reinterpret_cast<const uint2*>(KV + kv_b_off + static_cast<int64_t>(idx) * D);",
+            "            float dot = 0.0f;",
+            "            #pragma unroll",
+            f"            for (int v = 0; v < {n_v4}; ++v) {{",
+            f"                const uint2 raw = kv_v4[v * {threads} + tid];",
+            "                kv_reg[v * 4 + 0] = bf16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu));",
+            "                kv_reg[v * 4 + 1] = bf16_to_f32(static_cast<uint16_t>(raw.x >> 16));",
+            "                kv_reg[v * 4 + 2] = bf16_to_f32(static_cast<uint16_t>(raw.y & 0xFFFFu));",
+            "                kv_reg[v * 4 + 3] = bf16_to_f32(static_cast<uint16_t>(raw.y >> 16));",
+            "                dot = fmaf(q_reg[v * 4 + 0], kv_reg[v * 4 + 0], dot);",
+            "                dot = fmaf(q_reg[v * 4 + 1], kv_reg[v * 4 + 1], dot);",
+            "                dot = fmaf(q_reg[v * 4 + 2], kv_reg[v * 4 + 2], dot);",
+            "                dot = fmaf(q_reg[v * 4 + 3], kv_reg[v * 4 + 3], dot);",
+            "            }",
+        ]
+        acc_count = n_v4 * 4
+        store_o = [
+            "    uint2* o_v4 = reinterpret_cast<uint2*>(O + q_off);",
+            "    #pragma unroll",
+            f"    for (int v = 0; v < {n_v4}; ++v) {{",
+            "        const uint32_t b0 = static_cast<uint32_t>(f32_to_bf16_rn(o_reg[v * 4 + 0] * inv_l));",
+            "        const uint32_t b1 = static_cast<uint32_t>(f32_to_bf16_rn(o_reg[v * 4 + 1] * inv_l));",
+            "        const uint32_t b2 = static_cast<uint32_t>(f32_to_bf16_rn(o_reg[v * 4 + 2] * inv_l));",
+            "        const uint32_t b3 = static_cast<uint32_t>(f32_to_bf16_rn(o_reg[v * 4 + 3] * inv_l));",
+            f"        o_v4[v * {threads} + tid] = make_uint2(b0 | (b1 << 16), b2 | (b3 << 16));",
+            "    }",
+        ]
+    else:
+        load_q = [
+            f"    float q_reg[{ept}]; float o_reg[{ept}];",
+            "    #pragma unroll",
+            f"    for (int e = 0; e < {ept}; ++e) {{",
+            f"        const int32_t d = tid + e * {threads};",
+            "        q_reg[e] = (d < D) ? bf16_to_f32(Q[q_off + d]) : 0.0f;",
+            "        o_reg[e] = 0.0f;",
+            "    }",
+        ]
+        step_kv = [
+            f"            float kv_reg[{ept}];",
+            "            const uint16_t* kv_row = KV + kv_b_off + static_cast<int64_t>(idx) * D;",
+            "            float dot = 0.0f;",
+            "            #pragma unroll",
+            f"            for (int e = 0; e < {ept}; ++e) {{",
+            f"                const int32_t d = tid + e * {threads};",
+            "                kv_reg[e] = (d < D) ? bf16_to_f32(kv_row[d]) : 0.0f;",
+            "                dot = fmaf(q_reg[e], kv_reg[e], dot);",
+            "            }",
+        ]
+        acc_count = ept
+        store_o = [
+            "    #pragma unroll",
+            f"    for (int e = 0; e < {ept}; ++e) {{",
+            f"        const int32_t d = tid + e * {threads};",
+            "        if (d < D) O[q_off + d] = f32_to_bf16_rn(o_reg[e] * inv_l);",
+            "    }",
+        ]
+
+    body = [
+        f"    constexpr int32_t D = {d_val};",
+        "    __shared__ float sm_red[4];",
+        f"    __shared__ int32_t sm_idx[{threads}];",
+        "    const int32_t h = static_cast<int32_t>(blockIdx.x), m = static_cast<int32_t>(blockIdx.y), b = static_cast<int32_t>(blockIdx.z);",
+        "    if (h >= H || m >= M || b >= B) return;",
+        "    const int32_t tid = static_cast<int32_t>(threadIdx.x);",
+        "    const int64_t q_off = ((static_cast<int64_t>(b) * M + m) * H + h) * D;",
+        "    const int64_t kv_b_off = static_cast<int64_t>(b) * N_kv * D;",
+        "    const int64_t idx_off = (static_cast<int64_t>(b) * M + m) * topk;",
+        *load_q,
+        "    float m_cur = -1.0e30f, l_cur = 0.0f;",
+        f"    for (int32_t t0 = 0; t0 < topk; t0 += {threads}) {{",
+        f"        const int32_t chunk = (topk - t0 < {threads}) ? (topk - t0) : {threads};",
+        "        sm_idx[tid] = (tid < chunk) ? topk_idxs[idx_off + t0 + tid] : -1;",
+        "        __syncthreads();",
+        "        for (int32_t u = 0; u < chunk; ++u) {",
+        "            const int32_t idx = sm_idx[u];",
+        "            if (idx < 0 || idx >= N_kv) continue;",
+        *step_kv,
+        "            const float score = sm120_block_reduce_sum<128>(dot, sm_red) * softmax_scale;",
+        "            const float m_new = fmaxf(m_cur, score);",
+        "            const float alpha = (l_cur > 0.0f) ? expf(m_cur - m_new) : 0.0f;",
+        "            const float w = expf(score - m_new);",
+        "            l_cur = l_cur * alpha + w;",
+        "            m_cur = m_new;",
+        "            #pragma unroll",
+        f"            for (int e = 0; e < {acc_count}; ++e) o_reg[e] = fmaf(w, kv_reg[e], o_reg[e] * alpha);",
+        "        }",
+        "        __syncthreads();",
+        "    }",
+        "    float inv_l = 0.0f;",
+        "    if (l_cur > 0.0f) {",
+        "        const float sink_v = attn_sink[h];",
+        "        const float m_fin = fmaxf(m_cur, sink_v);",
+        "        const float s_old = expf(m_cur - m_fin);",
+        "        const float l_fin = l_cur * s_old + expf(sink_v - m_fin);",
+        "        inv_l = (l_fin > 0.0f) ? (s_old / l_fin) : 0.0f;",
+        "    }",
+        *store_o,
+    ]
+    return _emit_kernel(
+        kernel_name=kname, params=params, body_stmts=body, program_kind="sm120_sparse_attn",
+        monoid_kind=MonoidKind.ONLINE_SOFTMAX, epilogue_ops=(), default_block=(threads, 1, 1), smem_bytes=0,
+        features=("sm120_sparse_attn", f"head_dim={d_val}", "attn_sink", "online_softmax"),
+        stage_role=StageRole.SIMT_SOFTMAX, output_param_names=("O",), bf16=True,
+        tile_config=(("head_dim", d_val), ("threads", threads)),
+        ptr_bindings=(("Q", "in_edge", "0"), ("KV", "in_edge", "1"), ("attn_sink", "in_edge", "2"), ("topk_idxs", "in_edge", "3"), ("O", "out_edge", "0")),
+    )
+
+
 __all__ = [
     "EpilogueOp", "Sm120CompiledKernel", "Sm120JitCache", "Sm120JitKernelSource",
-    "emit_sm120_i8_transfer_fold_cuda", "emit_sm120_monoid_fold_cuda", "emit_sm120_wire_codec_kernels",
+    "emit_sm120_hc_sinkhorn_cuda", "emit_sm120_i8_transfer_fold_cuda", "emit_sm120_monoid_fold_cuda",
+    "emit_sm120_sparse_attn_cuda", "emit_sm120_swar_i8_gumbel_max_wire_cuda",
+    "emit_sm120_swar_i8_residual_add_wire_cuda", "emit_sm120_swar_i8_rmsnorm_wire_cuda",
+    "emit_sm120_swar_i8_swiglu_wire_cuda", "emit_sm120_swar_i8_weighted_sum_k_cuda",
+    "emit_sm120_wire_codec_kernels",
     "get_default_sm120_jit_cache", "lower_chunked_c2_affine_scan_to_sm120_cuda",
     "lower_tile_monoid_to_sm120_cuda", "normalize_epilogue_ops",
 ]
