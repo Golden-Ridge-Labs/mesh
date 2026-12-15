@@ -1323,7 +1323,12 @@ class DSparkSpeculativeEngine:
         }
 
     def close(self) -> None:
+        if self._closed:
+            return
         self._closed = True
+        self.stages = ()
+        self._staging_slots = ()
+        self._h2d_stream = None
 
     def __enter__(self) -> DSparkSpeculativeEngine:
         return self
