@@ -1214,3 +1214,196 @@ __device__ __forceinline__ void sm120_swar_tans_decode_row64_mul(
         w[step] = q0 | (q1 << 8U) | (q2 << 16U) | (q3 << 24U);
     }
 }
+
+// ============================================================================
+// Block-64 UE8M0, Q1.14 RoPE, Zero-F2I Opt-SR & Fast RSQRT Primitives
+// ============================================================================
+
+__device__ __forceinline__ float sm120_ue8m0_to_f32(uint8_t e8) {
+    return (e8 == 0U) ? 0.0f : __uint_as_float(static_cast<uint32_t>(e8) << 23U);
+}
+
+__device__ __forceinline__ void sm120_amax_to_ue8m0_inv(
+    float amax, uint8_t& exp_u8, float& inv_s) {
+    if (!(amax > 1e-30f)) {
+        exp_u8 = 0U;
+        inv_s = 0.0f;
+        return;
+    }
+    const uint32_t sc_u = __float_as_uint(fmaxf(amax * (1.0f / 127.0f), 1.17549435e-38f));
+    const uint32_t raw_e = ((sc_u + 0x007FFFFFU) >> 23U) & 0xFFU;
+    const uint32_t exp_u = (raw_e < 1U) ? 1U : ((raw_e > 253U) ? 253U : raw_e);
+    exp_u8 = static_cast<uint8_t>(exp_u);
+    inv_s = __uint_as_float((254U - exp_u) << 23U);
+}
+
+__device__ __forceinline__ int8_t sm120_f32_rn_to_i8_no_f2i(float val_scaled) {
+    const float cl = fmaxf(-127.0f, fminf(127.0f, val_scaled));
+    const uint32_t bits = __float_as_uint(__fadd_rn(cl, 12582912.0f));
+    const int32_t qi = static_cast<int32_t>(bits - 0x4B400000U);
+    return static_cast<int8_t>(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+}
+
+__device__ __forceinline__ int8_t sm120_f32_opt_sr_to_i8_no_f2i(
+    float val_scaled, uint32_t prng_seed, uint32_t rand_u32) {
+    return (prng_seed == 0U)
+        ? sm120_f32_rn_to_i8_no_f2i(val_scaled)
+        : sm120_f32_sr_to_i8_no_f2i(val_scaled, rand_u32);
+}
+
+__device__ __forceinline__ float sm120_q14_to_f32(int16_t v) {
+    return fmaf(__uint_as_float(0x4B400000U + static_cast<uint32_t>(static_cast<int32_t>(v))), 6.103515625e-5f, -768.0f);
+}
+
+__device__ __forceinline__ float sm120_rsqrtf_approx(float x) {
+    float y;
+    asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(fmaxf(x, 1.17549435e-38f)));
+    return y;
+}
+
+// ============================================================================
+// Pass #5: Bitplane-Ternary (bitplane2) Zero-LUT LOP3 Register Decode
+// Row layout (16B = 1 uint4): [pos_u64 (lo, hi), neg_u64 (lo, hi)], (pos & neg) == 0.
+// ============================================================================
+
+__device__ __forceinline__ uint32_t sm120_bitplane2_nibble_to_i8x4(
+    uint32_t p4, uint32_t n4, int32_t w_mul) {
+    const uint32_t nm = (n4 * 0x00204081U) & 0x01010101U;
+    if (w_mul == 16) {
+        const uint32_t p_raw = p4 * 0x02040810U;
+        const uint32_t n_val = nm * 0xF0U;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 500)
+        uint32_t out;
+        asm("lop3.b32 %0, %1, %2, %3, 0xEA;\n" : "=r"(out) : "r"(p_raw), "r"(0x10101010U), "r"(n_val));
+        return out;
+#else
+        return (p_raw & 0x10101010U) | n_val;
+#endif
+    }
+    const uint32_t p_raw = p4 * 0x00204081U;
+    const uint32_t n_val = nm * 0xFFU;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 500)
+    uint32_t out;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;\n" : "=r"(out) : "r"(p_raw), "r"(0x01010101U), "r"(n_val));
+    return out;
+#else
+    return (p_raw & 0x01010101U) | n_val;
+#endif
+}
+
+__device__ __forceinline__ void sm120_bitplane2_decode_half(
+    const uint8_t* row16, int half, int32_t w_mul, uint32_t w[8]) {
+    const uint4 u = *reinterpret_cast<const uint4*>(row16);
+    const uint32_t pos = (half == 0) ? u.x : u.y;
+    const uint32_t neg = (half == 0) ? u.z : u.w;
+    #pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        w[g] = sm120_bitplane2_nibble_to_i8x4((pos >> (g << 2)) & 0xFU, (neg >> (g << 2)) & 0xFU, w_mul);
+    }
+}
+
+__device__ __forceinline__ uint32_t sm120_bitplane2_decode_k4(
+    const uint8_t* row16, uint32_t k0, int32_t w_mul) {
+    const uint32_t* u32 = reinterpret_cast<const uint32_t*>(row16);
+    const uint32_t hi = (k0 >> 5U) & 1U;
+    const uint32_t sh = k0 & 31U;
+    return sm120_bitplane2_nibble_to_i8x4((u32[hi] >> sh) & 0xFU, (u32[2U + hi] >> sh) & 0xFU, w_mul);
+}
+
+__device__ __forceinline__ int8_t sm120_bitplane2_elem(
+    const uint8_t* row16, uint32_t k, int32_t w_mul) {
+    const uint32_t* u32 = reinterpret_cast<const uint32_t*>(row16);
+    const uint32_t hi = (k >> 5U) & 1U;
+    const uint32_t bit = k & 31U;
+    const int32_t p = static_cast<int32_t>((u32[hi] >> bit) & 1U);
+    const int32_t n = static_cast<int32_t>((u32[2U + hi] >> bit) & 1U);
+    return static_cast<int8_t>((p - n) * w_mul);
+}
+
+// ============================================================================
+// Pass #4: Blackwell SM 120a TMA (cp.async.bulk) + mbarrier + Warp Specialization
+// ============================================================================
+
+__device__ __forceinline__ void sm120_mbarrier_init(uint64_t* mbar, uint32_t arrive_count) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(smem_addr), "r"(arrive_count) : "memory");
+#else
+    (void)mbar; (void)arrive_count;
+#endif
+}
+
+__device__ __forceinline__ void sm120_mbarrier_arrive_expect_tx(uint64_t* mbar, uint32_t tx_bytes) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" :: "r"(smem_addr), "r"(tx_bytes) : "memory");
+#else
+    (void)mbar; (void)tx_bytes;
+#endif
+}
+
+__device__ __forceinline__ void sm120_mbarrier_arrive(uint64_t* mbar) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" :: "r"(smem_addr) : "memory");
+#else
+    (void)mbar;
+#endif
+}
+
+__device__ __forceinline__ void sm120_mbarrier_wait_parity(uint64_t* mbar, uint32_t parity) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    uint32_t complete = 0U;
+    do {
+        asm volatile(
+            "{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }\n"
+            : "=r"(complete) : "r"(smem_addr), "r"(parity) : "memory");
+    } while (complete == 0U);
+#else
+    (void)mbar; (void)parity;
+#endif
+}
+
+__device__ __forceinline__ void sm120_cp_async_bulk_g2s(
+    void* smem_dst, const void* gmem_src, uint32_t num_bytes, uint64_t* mbar) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    const uint32_t dst_u32 = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    const uint32_t mbar_u32 = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    const uint64_t src_u64 = static_cast<uint64_t>(__cvta_generic_to_global(gmem_src));
+    asm volatile(
+        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
+        :: "r"(dst_u32), "l"(src_u64), "r"(num_bytes), "r"(mbar_u32) : "memory");
+#else
+    (void)smem_dst; (void)gmem_src; (void)num_bytes; (void)mbar;
+#endif
+}
+
+template <int REGS>
+__device__ __forceinline__ void sm120_setmaxnreg_dec() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" :: "n"(REGS) : "memory");
+#endif
+}
+
+template <int REGS>
+__device__ __forceinline__ void sm120_setmaxnreg_inc() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" :: "n"(REGS) : "memory");
+#endif
+}
+
+template <int BAR_ID, int THREAD_COUNT>
+__device__ __forceinline__ void sm120_bar_sync() {
+    asm volatile("bar.sync %0, %1;\n" :: "n"(BAR_ID), "n"(THREAD_COUNT) : "memory");
+}
+
+__device__ __forceinline__ bool sm120_elect_one_sync() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    uint32_t pred = 0U;
+    asm volatile("{ .reg .pred p; elect.sync _|p, 0xFFFFFFFF; selp.u32 %0, 1, 0, p; }\n" : "=r"(pred));
+    return pred != 0U;
+#else
+    return (threadIdx.x & 31) == 0;
+#endif
+}

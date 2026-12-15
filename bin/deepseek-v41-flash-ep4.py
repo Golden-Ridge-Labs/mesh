@@ -70,6 +70,13 @@ from mesh_compiler.sm120_ep_transport import (
     SM120Ep4NodeTransport,
     enable_sm120_peer_access,
 )
+from mesh_compiler.sm120_compiler_passes import (
+    FusedEpilogueGemm,
+    FusedHorizontalGemm,
+    FusionPassResult,
+    execute_dual_microbatch_plan,
+    run_sm120_fusion_pass,
+)
 from mesh_compiler.sm120_jit_codegen import (
     Sm120CompiledKernel,
     emit_sm120_compressor_i8_cuda,
@@ -85,6 +92,8 @@ from mesh_compiler.sm120_jit_codegen import (
     emit_sm120_quant_blk64_i8_cuda,
     emit_sm120_swar_i8_residual_add_wire_cuda,
     emit_sm120_swar_i8_rmsnorm_wire_cuda,
+    emit_sm120_swar_rmsnorm_blk64_cuda,
+    emit_sm120_swar_weighted_sum_k_blk64_i8_cuda,
     emit_sm120_swar_weighted_sum_k_i8_cuda,
     get_default_sm120_jit_cache,
     precompute_rope_q14_tables,
@@ -100,6 +109,8 @@ from mesh_compiler.sm120_jit_codegen import (
     run_sm120_nvfp4_sparse_attn_i8,
     run_sm120_q_rope_i8,
     run_sm120_quant_blk64_i8,
+    run_sm120_swar_rmsnorm_blk64,
+    run_sm120_swar_weighted_sum_k_blk64_i8,
     run_sm120_swar_weighted_sum_k_i8,
 )
 from mesh_compiler.sm120_moe_offload import (
@@ -108,6 +119,7 @@ from mesh_compiler.sm120_moe_offload import (
     Safetensors1214MoECache,
     require_sm120_cuda,
 )
+import mesh_compiler.sm120_tc_jit as _sm120_tc_jit_mod
 from mesh_compiler.sm120_tc_jit import (
     Sm120WireGemmWorkspace,
     audit_sm120_ptx_zero_dequant,
@@ -121,6 +133,12 @@ from mesh_compiler.sm120_tc_jit import (
     run_sm120_moe_grouped_w13_swiglu,
     run_sm120_moe_grouped_w2_reduce,
     run_sm120_mxfp8_gemm,
+)
+from mesh_compiler.tile_morphism_ir import (
+    WireFormat,
+    WireOpKind,
+    WireOpNode,
+    plan_microbatch_comm_overlap,
 )
 
 DEFAULT_WS1_SSH_HOST = "user@10.77.12.1"
@@ -368,9 +386,194 @@ def _get_window_topk_idxs(
     return idxs.to(torch.int32).unsqueeze(0).expand(bsz, -1, -1).contiguous()
 
 
-_EMIT_GROUPED_W13_HAS_COPACKED: bool = "copacked" in inspect.signature(emit_sm120_moe_grouped_w13_swiglu_cuda).parameters
-_EMIT_GROUPED_W2_HAS_COPACKED: bool = "copacked" in inspect.signature(emit_sm120_moe_grouped_w2_reduce_cuda).parameters
+_ALL_SUB4_CODECS: tuple[str, ...] = (
+    "lut3b",
+    "lut2b",
+    "trit5_mr2x2",
+    "swar_tans_mr2x2",
+    "trit5_sparse_outlier",
+    "lut2b_sparse_outlier",
+    "bitplane_ternary_sparse_outlier",
+    "bitplane_ternary",
+)
+_PHASE3_ROTATED_CODECS: tuple[str, ...] = (
+    "trit5_mr2x2",
+    "swar_tans_mr2x2",
+    "trit5_sparse_outlier",
+    "lut2b_sparse_outlier",
+    "bitplane_ternary_sparse_outlier",
+    "bitplane_ternary",
+)
+
+_EMIT_MXFP8_PARAMS = inspect.signature(emit_sm120_mxfp8_gemm_cuda).parameters
+_RUN_MXFP8_PARAMS = inspect.signature(run_sm120_mxfp8_gemm).parameters
+_EMIT_FUSED_W13_PARAMS = inspect.signature(emit_sm120_moe_fused_w13_swiglu_cuda).parameters
+_RUN_FUSED_W13_PARAMS = inspect.signature(run_sm120_moe_fused_w13_swiglu).parameters
+_EMIT_GROUPED_W13_PARAMS = inspect.signature(emit_sm120_moe_grouped_w13_swiglu_cuda).parameters
+_RUN_GROUPED_W13_PARAMS = inspect.signature(run_sm120_moe_grouped_w13_swiglu).parameters
+_EMIT_GROUPED_W2_PARAMS = inspect.signature(emit_sm120_moe_grouped_w2_reduce_cuda).parameters
+_RUN_GROUPED_W2_PARAMS = inspect.signature(run_sm120_moe_grouped_w2_reduce).parameters
+
+_EMIT_GROUPED_W13_HAS_COPACKED: bool = "copacked" in _EMIT_GROUPED_W13_PARAMS
+_EMIT_GROUPED_W2_HAS_COPACKED: bool = "copacked" in _EMIT_GROUPED_W2_PARAMS
+_TC_MXFP8_HAS_BLK64: bool = (
+    "blk64_i8" in str(_EMIT_MXFP8_PARAMS.get("out_mode", ""))
+    and "blk64_i8" in str(_EMIT_MXFP8_PARAMS.get("act_mode", ""))
+)
+_TC_MOE_HAS_BLK64: bool = (
+    "blk64_i8" in str(_EMIT_GROUPED_W13_PARAMS.get("out_mode", ""))
+    and "blk64_i8" in str(_EMIT_GROUPED_W2_PARAMS.get("act_mode", ""))
+)
+_TC_FUSED_W13_HAS_BLK64: bool = "blk64_i8" in str(_EMIT_FUSED_W13_PARAMS.get("out_mode", ""))
+_TC_MXFP8_HAS_EPILOGUE: bool = "epilogue" in _EMIT_MXFP8_PARAMS and "epilogue" in _RUN_MXFP8_PARAMS
+_TC_MXFP8_HAS_TMA_WS: bool = "use_tma_ws" in _EMIT_MXFP8_PARAMS
+_TC_SUB4_HAS_TMA_WS: bool = (
+    "use_tma_ws" in _EMIT_GROUPED_W13_PARAMS and "use_tma_ws" in _EMIT_GROUPED_W2_PARAMS
+)
+_TC_FUSED_W13_HAS_TMA_WS: bool = "use_tma_ws" in _EMIT_FUSED_W13_PARAMS
+_TC_HAS_FUSED_DUAL_GEMM: bool = (
+    hasattr(_sm120_tc_jit_mod, "emit_sm120_mxfp8_fused_dual_gemm_cuda")
+    and hasattr(_sm120_tc_jit_mod, "run_sm120_mxfp8_fused_dual_gemm")
+)
 _DEC_SCRATCH_MAX_M: int = 16
+
+
+def _build_ep4_attn_fusion_plan(
+    *,
+    dim: int,
+    q_lora_rank: int,
+    n_heads: int,
+    head_dim: int,
+    o_groups: int,
+    o_lora_rank: int,
+    tp2_attn: bool,
+    enable_blk64: bool,
+    enable_horizontal: bool = True,
+    enable_epilogue: bool = True,
+) -> FusionPassResult:
+    """Build the layer attention ``WireOpNode`` DAG and run compiler Pass #1 + Pass #3."""
+    n_h = n_heads // 2 if tp2_attn else n_heads
+    o_g = o_groups // 2 if tp2_attn else o_groups
+    wf_init = WireFormat.BLK64_I8_UE8M0 if enable_blk64 else WireFormat.ROW_I8_F32
+    nodes = [
+        WireOpNode(
+            op_id="wq_a",
+            kind=WireOpKind.GEMM,
+            inputs=("x_attn",),
+            outputs=("qr_raw",),
+            m=1,
+            n=q_lora_rank,
+            k=dim,
+            input_wire_format=wf_init,
+            output_wire_format=WireFormat.ROW_I8_F32,
+            weight_codec="mxfp8",
+            weight_id="attn.wq_a",
+        ),
+        WireOpNode(
+            op_id="q_norm",
+            kind=WireOpKind.NORM,
+            inputs=("qr_raw",),
+            outputs=("qr_norm",),
+            m=1,
+            n=q_lora_rank,
+            k=q_lora_rank,
+            input_wire_format=WireFormat.ROW_I8_F32,
+            output_wire_format=WireFormat.ROW_I8_F32,
+        ),
+        WireOpNode(
+            op_id="wkv",
+            kind=WireOpKind.GEMM,
+            inputs=("x_attn",),
+            outputs=("kv_raw",),
+            m=1,
+            n=head_dim,
+            k=dim,
+            input_wire_format=wf_init,
+            output_wire_format=WireFormat.ROW_I8_F32,
+            weight_codec="mxfp8",
+            weight_id="attn.wkv",
+        ),
+        WireOpNode(
+            op_id="kv_norm_rope",
+            kind=WireOpKind.KV_NORM_ROPE_PACK,
+            inputs=("kv_raw",),
+            outputs=("kv_nvfp4",),
+            m=1,
+            n=head_dim,
+            k=head_dim,
+            input_wire_format=WireFormat.ROW_I8_F32,
+            output_wire_format=WireFormat.BLK16_NVFP4,
+            can_fuse_epilogue=bool(enable_epilogue),
+            attrs=(("head_dim", head_dim),),
+        ),
+        WireOpNode(
+            op_id="wq_b",
+            kind=WireOpKind.GEMM,
+            inputs=("qr_norm",),
+            outputs=("q_raw",),
+            m=1,
+            n=n_h * head_dim,
+            k=q_lora_rank,
+            h_q=n_h,
+            input_wire_format=wf_init,
+            output_wire_format=WireFormat.ROW_I8_F32,
+            weight_codec="mxfp8",
+            weight_id="attn.wq_b",
+        ),
+        WireOpNode(
+            op_id="q_rope",
+            kind=WireOpKind.ROPE,
+            inputs=("q_raw",),
+            outputs=("q_rope",),
+            m=1,
+            n=n_h * head_dim,
+            k=n_h * head_dim,
+            h_q=n_h,
+            input_wire_format=WireFormat.ROW_I8_F32,
+            output_wire_format=WireFormat.ROW_I8_F32,
+            can_fuse_epilogue=bool(enable_epilogue),
+            attrs=(("head_dim", head_dim), ("q_sc_per_head", True)),
+        ),
+        WireOpNode(
+            op_id="wo_a",
+            kind=WireOpKind.GEMM,
+            inputs=("attn_o",),
+            outputs=("o_mid",),
+            m=1,
+            n=o_g * o_lora_rank,
+            k=n_h * head_dim,
+            input_wire_format=WireFormat.ROW_I8_F32,
+            output_wire_format=WireFormat.ROW_I8_F32,
+            weight_codec="mxfp8",
+            weight_id="attn.wo_a",
+        ),
+        WireOpNode(
+            op_id="wo_b",
+            kind=WireOpKind.GEMM,
+            inputs=("o_mid",),
+            outputs=("y_attn",),
+            m=1,
+            n=dim,
+            k=o_g * o_lora_rank,
+            input_wire_format=wf_init,
+            output_wire_format=WireFormat.ROW_I8_F32,
+            weight_codec="mxfp8",
+            weight_id="attn.wo_b",
+        ),
+        WireOpNode(
+            op_id="hc_post_attn",
+            kind=WireOpKind.HC_POST,
+            inputs=("y_attn", "h_stream"),
+            outputs=("h_stream_post_attn",),
+            m=1,
+            n=dim,
+            k=dim,
+            input_wire_format=WireFormat.ROW_I8_F32,
+            output_wire_format=WireFormat.BLK64_I8_UE8M0,
+            can_fuse_epilogue=bool(enable_epilogue and not tp2_attn),
+        ),
+    ]
+    return run_sm120_fusion_pass(nodes, promote_block64=enable_blk64)
 
 
 def _cache_slab_has_copack(cache: Any, *, protected: bool = False) -> bool:
@@ -567,6 +770,9 @@ class _Sm120DeviceKernelSuite:
         index_head_dim: int = 128,
         compress_ratios: Sequence[int] = (2,),
         dense_tp2: bool = False,
+        use_blk64_wires: bool = False,
+        use_tma_ws: bool | None = None,
+        fusion_plan: FusionPassResult | None = None,
         include_coordinator_kernels: bool = True,
     ) -> None:
         self.device = require_sm120_cuda(device)
@@ -581,9 +787,16 @@ class _Sm120DeviceKernelSuite:
         self.score_func = str(score_func)
         self.norm_topk_prob = bool(norm_topk_prob)
         self.route_scale = float(route_scale)
+        self.use_blk64_wires: bool = bool(use_blk64_wires and _TC_MXFP8_HAS_BLK64)
+        self.moe_mid_blk64: bool = bool(use_blk64_wires and _TC_MOE_HAS_BLK64)
+        self.shared_mid_blk64: bool = bool(use_blk64_wires and _TC_FUSED_W13_HAS_BLK64 and _TC_MXFP8_HAS_BLK64)
+        self.use_tma_ws: bool | None = use_tma_ws
+        self.attn_wire_mode: Literal["i8", "blk64_i8"] = "blk64_i8" if self.use_blk64_wires else "i8"
+        self.fusion_plan: FusionPassResult | None = fusion_plan
 
         with allow_compiler_frontend("deepseek_ep4.kernel_suite_init"):
             self.workspace = Sm120WireGemmWorkspace(self.device)
+            self.workspace_mb_b = Sm120WireGemmWorkspace(self.device)
             self.cg_workspace = Sm120WireGemmWorkspace(self.device)
         self.audit_records: dict[str, dict[str, int]] = {}
         self._base_prng_seed: int = 0x51A9C301 + int(self.device.index or 0) * 0x9E3779B9
@@ -611,6 +824,17 @@ class _Sm120DeviceKernelSuite:
             )
             return comp
 
+        mxfp8_tma_kw: dict[str, Any] = (
+            {"use_tma_ws": bool(use_tma_ws)} if (_TC_MXFP8_HAS_TMA_WS and use_tma_ws is not None) else {}
+        )
+        sub4_tma_kw: dict[str, Any] = {"use_tma_ws": use_tma_ws} if _TC_SUB4_HAS_TMA_WS else {}
+        fused_w13_tma_kw: dict[str, Any] = (
+            {"use_tma_ws": bool(use_tma_ws)} if (_TC_FUSED_W13_HAS_TMA_WS and use_tma_ws is not None) else {}
+        )
+        gw13_blk_kw: dict[str, Any] = {"out_mode": "blk64_i8"} if self.moe_mid_blk64 else {}
+        gw2_blk_kw: dict[str, Any] = {"act_mode": "blk64_i8"} if self.moe_mid_blk64 else {}
+        mid_tag = "_mblk64" if self.moe_mid_blk64 else ""
+
         # Tier-2 4xi8 SWAR reduction kernels (required on ALL 4 GPUs: ws-2 + ws-1).
         self.swar_residual_add = _compile_and_audit(
             "swar_i8_residual_add",
@@ -619,6 +843,14 @@ class _Sm120DeviceKernelSuite:
         self.swar_weighted_sum_i8 = _compile_and_audit(
             "swar_weighted_sum_k_i8",
             emit_sm120_swar_weighted_sum_k_i8_cuda(max_k=8),
+        )
+        self.swar_weighted_sum_blk64: Sm120CompiledKernel | None = (
+            _compile_and_audit(
+                "swar_weighted_sum_k_blk64",
+                emit_sm120_swar_weighted_sum_k_blk64_i8_cuda(max_k=8, act_mode="blk64_i8", out_mode="blk64_i8"),
+            )
+            if self.use_blk64_wires
+            else None
         )
 
         # Tier-1 2-Launch Zero-Sync Grouped Indirect MoE GEMM kernels (ALL 4 GPUs).
@@ -631,12 +863,16 @@ class _Sm120DeviceKernelSuite:
 
         if weight_mode == "mxfp4_native" or (weight_mode == "sm120_sub4" and layer0_mode == "mxfp4_native"):
             self.grouped_w13_mxfp4 = _compile_and_audit(
-                "grouped_w13_swiglu_mxfp4",
-                emit_sm120_moe_grouped_w13_swiglu_cuda(weight_kind="mxfp4", swiglu_limit=swiglu_limit),
+                f"grouped_w13_swiglu_mxfp4{mid_tag}",
+                emit_sm120_moe_grouped_w13_swiglu_cuda(
+                    weight_kind="mxfp4", swiglu_limit=swiglu_limit, **gw13_blk_kw, **sub4_tma_kw
+                ),
             )
             self.grouped_w2_mxfp4 = _compile_and_audit(
-                "grouped_w2_reduce_mxfp4_i8",
-                emit_sm120_moe_grouped_w2_reduce_cuda(weight_kind="mxfp4", out_mode="i8"),
+                f"grouped_w2_reduce_mxfp4_i8{mid_tag}",
+                emit_sm120_moe_grouped_w2_reduce_cuda(
+                    weight_kind="mxfp4", out_mode="i8", **gw2_blk_kw, **sub4_tma_kw
+                ),
             )
         self.sub4_copacked: bool = bool(
             sub4_copacked and _EMIT_GROUPED_W13_HAS_COPACKED and _EMIT_GROUPED_W2_HAS_COPACKED
@@ -650,96 +886,147 @@ class _Sm120DeviceKernelSuite:
             sub4_cp_kw: dict[str, Any] = {"copacked": True} if self.sub4_copacked else {}
             cp_tag = "_copack" if self.sub4_copacked else ""
             self.grouped_w13_sub4 = _compile_and_audit(
-                f"grouped_w13_swiglu_sub4{cp_tag}",
+                f"grouped_w13_swiglu_sub4{cp_tag}{mid_tag}",
                 emit_sm120_moe_grouped_w13_swiglu_cuda(
                     weight_kind="sub4",
                     weight_codec=sub4_codec_expr,
                     swiglu_limit=swiglu_limit,
                     fwht64_act=bool(fwht64_act),
                     **sub4_cp_kw,
+                    **gw13_blk_kw,
+                    **sub4_tma_kw,
                 ),
             )
             self.grouped_w2_sub4 = _compile_and_audit(
-                f"grouped_w2_reduce_sub4_i8{cp_tag}",
+                f"grouped_w2_reduce_sub4_i8{cp_tag}{mid_tag}",
                 emit_sm120_moe_grouped_w2_reduce_cuda(
                     weight_kind="sub4",
                     weight_codec=sub4_codec_expr,
                     out_mode="i8",
                     fwht64_act=bool(fwht64_act),
                     **sub4_cp_kw,
+                    **gw2_blk_kw,
+                    **sub4_tma_kw,
                 ),
             )
             if protected_codec_expr is not None:
                 prot_cp_kw: dict[str, Any] = {"copacked": True} if self.protected_copacked else {}
                 pcp_tag = "_copack" if self.protected_copacked else ""
                 self.grouped_w13_prot = _compile_and_audit(
-                    f"grouped_w13_swiglu_prot{pcp_tag}",
+                    f"grouped_w13_swiglu_prot{pcp_tag}{mid_tag}",
                     emit_sm120_moe_grouped_w13_swiglu_cuda(
                         weight_kind="sub4",
                         weight_codec=protected_codec_expr,
                         swiglu_limit=swiglu_limit,
                         fwht64_act=bool(fwht64_act),
                         **prot_cp_kw,
+                        **gw13_blk_kw,
+                        **sub4_tma_kw,
                     ),
                 )
                 self.grouped_w2_prot = _compile_and_audit(
-                    f"grouped_w2_reduce_prot_i8{pcp_tag}",
+                    f"grouped_w2_reduce_prot_i8{pcp_tag}{mid_tag}",
                     emit_sm120_moe_grouped_w2_reduce_cuda(
                         weight_kind="sub4",
                         weight_codec=protected_codec_expr,
                         out_mode="i8",
                         fwht64_act=bool(fwht64_act),
                         **prot_cp_kw,
+                        **gw2_blk_kw,
+                        **sub4_tma_kw,
                     ),
                 )
 
-        # Coordinator-only Boundary #1, #2, #3, #4 kernels (ZERO BF16 out anywhere!).
+        # Coordinator-only Boundary #1, #2, #3, #4 + Pass #1/#3/#4 kernels (ZERO BF16 out anywhere!).
         self.mxfp8_i8_i8: Sm120CompiledKernel | None = None
+        self.mxfp8_blk64_blk64: Sm120CompiledKernel | None = None
+        self.mxfp8_blk64_i8: Sm120CompiledKernel | None = None
         self.mxfp8_raw_i8: Sm120CompiledKernel | None = None
         self.mxfp8_i8_i8_g8: Sm120CompiledKernel | None = None
         self.mxfp8_i8_i8_g4: Sm120CompiledKernel | None = None
+        self.mxfp8_i8_blk64_g8: Sm120CompiledKernel | None = None
+        self.mxfp8_i8_blk64_g4: Sm120CompiledKernel | None = None
         self.fused_w13_mxfp8: Sm120CompiledKernel | None = None
+        self.fused_wq_a_wkv: Sm120CompiledKernel | None = None
+        self.fused_wq_a_wkv_ep2: str = "none"
+        self.fused_wkv_kvnorm: Sm120CompiledKernel | None = None
+        self.fused_wq_b_qrope: Sm120CompiledKernel | None = None
+        self.fused_wo_b_hc_post: Sm120CompiledKernel | None = None
         self.i8_pc_i8: Sm120CompiledKernel | None = None
         self.i8_pc_i32: Sm120CompiledKernel | None = None
         self.quant_blk64_bf16: Sm120CompiledKernel | None = None
         self.hc_mix_pre_norm: Sm120CompiledKernel | None = None
+        self.hc_mix_pre_norm_blk64: Sm120CompiledKernel | None = None
         self.hc_post_blk64: Sm120CompiledKernel | None = None
+        self.hc_post_blk64_from_blk64: Sm120CompiledKernel | None = None
         self.swar_rmsnorm_q_i8: Sm120CompiledKernel | None = None
+        self.swar_rmsnorm_q_blk64: Sm120CompiledKernel | None = None
         self.swar_rmsnorm_idxk_i8: Sm120CompiledKernel | None = None
         self.q_rope_512: Sm120CompiledKernel | None = None
+        self.q_rope_512_blk64: Sm120CompiledKernel | None = None
         self.q_rope_idx: Sm120CompiledKernel | None = None
+        self.q_rope_idx_blk64: Sm120CompiledKernel | None = None
         self.kv_norm_rope_nvfp4: Sm120CompiledKernel | None = None
+        self.kv_norm_rope_nvfp4_blk64: Sm120CompiledKernel | None = None
         self.nvfp4_sparse_attn_i8: Sm120CompiledKernel | None = None
         self.moe_router_i8: Sm120CompiledKernel | None = None
         self.engram_qk_gate: Sm120CompiledKernel | None = None
         self.compressor_kernels: dict[int, Sm120CompiledKernel] = {}
+        self.compressor_kernels_blk64: dict[int, Sm120CompiledKernel] = {}
         self.indexer_i8: Sm120CompiledKernel | None = None
+        self.indexer_i8_blk64: Sm120CompiledKernel | None = None
         self.gumbel_max_i32: Sm120CompiledKernel | None = None
 
         if include_coordinator_kernels:
             # Boundary #3 TC Split-K decode GEMMs (bm=16, 0 BF16 out!)
             self.mxfp8_i8_i8 = _compile_and_audit(
                 "mxfp8_i8_to_i8_bm16",
-                emit_sm120_mxfp8_gemm_cuda(act_mode="i8", out_mode="i8", bm=16),
+                emit_sm120_mxfp8_gemm_cuda(act_mode="i8", out_mode="i8", bm=16, **mxfp8_tma_kw),
             )
+            if self.use_blk64_wires:
+                self.mxfp8_blk64_blk64 = _compile_and_audit(
+                    "mxfp8_blk64_to_blk64_bm16",
+                    emit_sm120_mxfp8_gemm_cuda(act_mode="blk64_i8", out_mode="blk64_i8", bm=16, **mxfp8_tma_kw),
+                )
+            if self.shared_mid_blk64:
+                self.mxfp8_blk64_i8 = _compile_and_audit(
+                    "mxfp8_blk64_to_i8_bm16",
+                    emit_sm120_mxfp8_gemm_cuda(act_mode="blk64_i8", out_mode="i8", bm=16, **mxfp8_tma_kw),
+                )
             self.mxfp8_raw_i8 = _compile_and_audit(
                 "mxfp8_raw_to_i8_bm16",
-                emit_sm120_mxfp8_gemm_cuda(act_mode="mxfp8_raw", out_mode="i8", bm=16),
+                emit_sm120_mxfp8_gemm_cuda(act_mode="mxfp8_raw", out_mode="i8", bm=16, **mxfp8_tma_kw),
             )
             if dense_tp2:
                 self.mxfp8_i8_i8_g4 = _compile_and_audit(
                     "mxfp8_i8_to_i8_g4_bm16",
-                    emit_sm120_mxfp8_gemm_cuda(act_mode="i8", out_mode="i8", groups=4, bm=16),
+                    emit_sm120_mxfp8_gemm_cuda(act_mode="i8", out_mode="i8", groups=4, bm=16, **mxfp8_tma_kw),
                 )
+                if self.use_blk64_wires:
+                    self.mxfp8_i8_blk64_g4 = _compile_and_audit(
+                        "mxfp8_i8_to_blk64_g4_bm16",
+                        emit_sm120_mxfp8_gemm_cuda(act_mode="i8", out_mode="blk64_i8", groups=4, bm=16, **mxfp8_tma_kw),
+                    )
             else:
                 self.mxfp8_i8_i8_g8 = _compile_and_audit(
                     "mxfp8_i8_to_i8_g8_bm16",
-                    emit_sm120_mxfp8_gemm_cuda(act_mode="i8", out_mode="i8", groups=8, bm=16),
+                    emit_sm120_mxfp8_gemm_cuda(act_mode="i8", out_mode="i8", groups=8, bm=16, **mxfp8_tma_kw),
                 )
+                if self.use_blk64_wires:
+                    self.mxfp8_i8_blk64_g8 = _compile_and_audit(
+                        "mxfp8_i8_to_blk64_g8_bm16",
+                        emit_sm120_mxfp8_gemm_cuda(act_mode="i8", out_mode="blk64_i8", groups=8, bm=16, **mxfp8_tma_kw),
+                    )
+            sh_w13_blk_kw: dict[str, Any] = {"out_mode": "blk64_i8"} if self.shared_mid_blk64 else {}
             self.fused_w13_mxfp8 = _compile_and_audit(
-                "fused_w13_swiglu_mxfp8",
+                f"fused_w13_swiglu_mxfp8{'_blk64' if self.shared_mid_blk64 else ''}",
                 emit_sm120_moe_fused_w13_swiglu_cuda(
-                    weight_kind="mxfp8", swiglu_limit=swiglu_limit, w_scale_row_block=32, bm=16
+                    weight_kind="mxfp8",
+                    swiglu_limit=swiglu_limit,
+                    w_scale_row_block=32,
+                    bm=16,
+                    **sh_w13_blk_kw,
+                    **fused_w13_tma_kw,
                 ),
             )
             self.i8_pc_i8 = _compile_and_audit(
@@ -750,6 +1037,109 @@ class _Sm120DeviceKernelSuite:
                 "i8_perchannel_to_i32",
                 emit_sm120_i8_perchannel_gemm_cuda(out_mode="i32", bm=16, i32_frac_bits=16),
             )
+
+            # Pass #3 Compiler-Driven Horizontal & Epilogue Fusion kernels (selected from fusion_plan!).
+            if fusion_plan is not None:
+                awm = self.attn_wire_mode
+                for step in fusion_plan.plan:
+                    if step.kind == "horizontal_gemm" and isinstance(step.node, FusedHorizontalGemm) and _TC_HAS_FUSED_DUAL_GEMM:
+                        b_ids = tuple(m.op_id for m in step.node.members)
+                        if b_ids == ("wq_a", "wkv"):
+                            ep2 = (
+                                "kv_norm_rope_nvfp4"
+                                if (
+                                    len(step.node.branch_epilogues) >= 2
+                                    and step.node.branch_epilogues[1] is not None
+                                    and step.node.branch_epilogues[1].epilogue_kind == WireOpKind.KV_NORM_ROPE_PACK
+                                    and _TC_MXFP8_HAS_EPILOGUE
+                                )
+                                else "none"
+                            )
+                            self.fused_wq_a_wkv_ep2 = ep2
+                            self.fused_wq_a_wkv = _compile_and_audit(
+                                f"mxfp8_dual_wq_a_wkv_{awm}_{ep2}",
+                                _sm120_tc_jit_mod.emit_sm120_mxfp8_fused_dual_gemm_cuda(
+                                    act_mode=awm,
+                                    out_mode1=awm,
+                                    out_mode2=awm,
+                                    epilogue1="none",
+                                    epilogue2=ep2,
+                                    head_dim2=head_dim,
+                                    norm_eps=norm_eps,
+                                    kv_norm_weight_mode="bf16",
+                                    bm=16,
+                                    **mxfp8_tma_kw,
+                                ),
+                            )
+                    elif step.kind == "epilogue_gemm" and isinstance(step.node, FusedEpilogueGemm):
+                        prod = step.node.producer
+                        ep_kind = step.node.epilogue_spec.epilogue_kind
+                        if isinstance(prod, FusedHorizontalGemm) and _TC_HAS_FUSED_DUAL_GEMM:
+                            b_ids = tuple(m.op_id for m in prod.members)
+                            if b_ids == ("wq_a", "wkv"):
+                                ep2 = (
+                                    "kv_norm_rope_nvfp4"
+                                    if (ep_kind == WireOpKind.KV_NORM_ROPE_PACK and _TC_MXFP8_HAS_EPILOGUE)
+                                    else "none"
+                                )
+                                self.fused_wq_a_wkv_ep2 = ep2
+                                self.fused_wq_a_wkv = _compile_and_audit(
+                                    f"mxfp8_dual_wq_a_wkv_{awm}_{ep2}",
+                                    _sm120_tc_jit_mod.emit_sm120_mxfp8_fused_dual_gemm_cuda(
+                                        act_mode=awm,
+                                        out_mode1=awm,
+                                        out_mode2=awm,
+                                        epilogue1="none",
+                                        epilogue2=ep2,
+                                        head_dim2=head_dim,
+                                        norm_eps=norm_eps,
+                                        kv_norm_weight_mode="bf16",
+                                        bm=16,
+                                        **mxfp8_tma_kw,
+                                    ),
+                                )
+                        elif isinstance(prod, WireOpNode) and _TC_MXFP8_HAS_EPILOGUE:
+                            base_id = prod.op_id
+                            if base_id == "wkv" and ep_kind == WireOpKind.KV_NORM_ROPE_PACK:
+                                self.fused_wkv_kvnorm = _compile_and_audit(
+                                    f"mxfp8_wkv_kvnorm_rope_{awm}",
+                                    emit_sm120_mxfp8_gemm_cuda(
+                                        act_mode=awm,
+                                        out_mode=awm,
+                                        epilogue="kv_norm_rope_nvfp4",
+                                        head_dim=head_dim,
+                                        norm_eps=norm_eps,
+                                        kv_norm_weight_mode="bf16",
+                                        bm=16,
+                                        **mxfp8_tma_kw,
+                                    ),
+                                )
+                            elif base_id == "wq_b" and ep_kind == WireOpKind.ROPE:
+                                self.fused_wq_b_qrope = _compile_and_audit(
+                                    f"mxfp8_wq_b_q14_rope_{awm}",
+                                    emit_sm120_mxfp8_gemm_cuda(
+                                        act_mode=awm,
+                                        out_mode="i8",
+                                        epilogue="q14_rope",
+                                        head_dim=head_dim,
+                                        q_sc_per_head=True,
+                                        rope_inverse=False,
+                                        bm=16,
+                                        **mxfp8_tma_kw,
+                                    ),
+                                )
+                            elif base_id == "wo_b" and ep_kind == WireOpKind.HC_POST:
+                                self.fused_wo_b_hc_post = _compile_and_audit(
+                                    f"mxfp8_wo_b_hc_post_{awm}",
+                                    emit_sm120_mxfp8_gemm_cuda(
+                                        act_mode=awm,
+                                        out_mode=awm,
+                                        epilogue="hc_post_blk64",
+                                        hc_mult=hc_mult,
+                                        bm=16,
+                                        **mxfp8_tma_kw,
+                                    ),
+                                )
 
             # Boundary #2: Block-64 INT8 + UE8M0 residual stream + fused HC
             self.quant_blk64_bf16 = _compile_and_audit(
@@ -765,34 +1155,77 @@ class _Sm120DeviceKernelSuite:
                     norm_eps=norm_eps,
                     hc_eps=hc_eps,
                     weight_mode="bf16",
+                    out_mode="i8",
                 ),
             )
+            if self.use_blk64_wires:
+                self.hc_mix_pre_norm_blk64 = _compile_and_audit(
+                    "hc_mix_pre_norm_blk64",
+                    emit_sm120_hc_mix_pre_norm_cuda(
+                        dim=dim,
+                        hc_mult=hc_mult,
+                        sinkhorn_iters=hc_sinkhorn_iters,
+                        norm_eps=norm_eps,
+                        hc_eps=hc_eps,
+                        weight_mode="bf16",
+                        out_mode="blk64_i8",
+                    ),
+                )
             self.hc_post_blk64 = _compile_and_audit(
                 "hc_post_blk64_i8",
-                emit_sm120_hc_post_blk64_i8_cuda(hc_mult=hc_mult),
+                emit_sm120_hc_post_blk64_i8_cuda(hc_mult=hc_mult, act_mode="i8"),
             )
+            if self.use_blk64_wires:
+                self.hc_post_blk64_from_blk64 = _compile_and_audit(
+                    "hc_post_blk64_from_blk64",
+                    emit_sm120_hc_post_blk64_i8_cuda(hc_mult=hc_mult, act_mode="blk64_i8"),
+                )
 
             # Boundary #1: Q1.14 RoPE + NVFP4 KV + INT8-Q Attention
             self.swar_rmsnorm_q_i8 = _compile_and_audit(
                 f"swar_rmsnorm_{q_lora_rank}_i8",
                 emit_sm120_swar_i8_rmsnorm_wire_cuda(q_lora_rank, norm_eps, in_mode="i8", weight_mode="bf16"),
             )
+            if self.use_blk64_wires:
+                self.swar_rmsnorm_q_blk64 = _compile_and_audit(
+                    f"swar_rmsnorm_{q_lora_rank}_blk64",
+                    emit_sm120_swar_rmsnorm_blk64_cuda(
+                        q_lora_rank, norm_eps, act_mode="blk64_i8", out_mode="blk64_i8", weight_mode="bf16"
+                    ),
+                )
             self.swar_rmsnorm_idxk_i8 = _compile_and_audit(
                 f"swar_rmsnorm_{index_head_dim}_i8",
                 emit_sm120_swar_i8_rmsnorm_wire_cuda(index_head_dim, norm_eps, in_mode="i8", weight_mode="bf16"),
             )
             self.q_rope_512 = _compile_and_audit(
                 f"q_rope_i8_d{head_dim}",
-                emit_sm120_q_rope_i8_cuda(head_dim=head_dim, inverse=False),
+                emit_sm120_q_rope_i8_cuda(head_dim=head_dim, inverse=False, act_mode="i8"),
             )
+            if self.use_blk64_wires:
+                self.q_rope_512_blk64 = _compile_and_audit(
+                    f"q_rope_blk64_d{head_dim}",
+                    emit_sm120_q_rope_i8_cuda(head_dim=head_dim, inverse=False, act_mode="blk64_i8"),
+                )
             self.q_rope_idx = _compile_and_audit(
                 f"q_rope_i8_d{index_head_dim}",
-                emit_sm120_q_rope_i8_cuda(head_dim=index_head_dim, inverse=False),
+                emit_sm120_q_rope_i8_cuda(head_dim=index_head_dim, inverse=False, act_mode="i8"),
             )
+            if self.use_blk64_wires:
+                self.q_rope_idx_blk64 = _compile_and_audit(
+                    f"q_rope_blk64_d{index_head_dim}",
+                    emit_sm120_q_rope_i8_cuda(head_dim=index_head_dim, inverse=False, act_mode="blk64_i8"),
+                )
             self.kv_norm_rope_nvfp4 = _compile_and_audit(
                 "kv_norm_rope_nvfp4",
-                emit_sm120_kv_norm_rope_nvfp4_cuda(head_dim=head_dim, eps=norm_eps, weight_mode="bf16"),
+                emit_sm120_kv_norm_rope_nvfp4_cuda(head_dim=head_dim, eps=norm_eps, weight_mode="bf16", act_mode="i8"),
             )
+            if self.use_blk64_wires:
+                self.kv_norm_rope_nvfp4_blk64 = _compile_and_audit(
+                    "kv_norm_rope_nvfp4_blk64",
+                    emit_sm120_kv_norm_rope_nvfp4_cuda(
+                        head_dim=head_dim, eps=norm_eps, weight_mode="bf16", act_mode="blk64_i8"
+                    ),
+                )
             self.nvfp4_sparse_attn_i8 = _compile_and_audit(
                 "nvfp4_sparse_attn_q_i8_q14",
                 emit_sm120_nvfp4_sparse_attn_cuda(
@@ -822,15 +1255,38 @@ class _Sm120DeviceKernelSuite:
                 self.compressor_kernels[r] = _compile_and_audit(
                     f"compressor_i8_r{r}",
                     emit_sm120_compressor_i8_cuda(
-                        dim=dim, head_dim=head_dim, compress_ratio=r, eps=norm_eps, weight_mode="bf16"
+                        dim=dim, head_dim=head_dim, compress_ratio=r, eps=norm_eps, weight_mode="bf16", act_mode="i8"
                     ),
                 )
+                if self.use_blk64_wires:
+                    self.compressor_kernels_blk64[r] = _compile_and_audit(
+                        f"compressor_blk64_r{r}",
+                        emit_sm120_compressor_i8_cuda(
+                            dim=dim,
+                            head_dim=head_dim,
+                            compress_ratio=r,
+                            eps=norm_eps,
+                            weight_mode="bf16",
+                            act_mode="blk64_i8",
+                        ),
+                    )
             self.indexer_i8 = _compile_and_audit(
                 "indexer_i8_fwp",
                 emit_sm120_indexer_i8_cuda(
-                    n_heads=index_n_heads, head_dim=index_head_dim, fuse_weights_proj=True, x_dim=dim
+                    n_heads=index_n_heads, head_dim=index_head_dim, fuse_weights_proj=True, x_dim=dim, x_act_mode="i8"
                 ),
             )
+            if self.use_blk64_wires:
+                self.indexer_i8_blk64 = _compile_and_audit(
+                    "indexer_blk64_fwp",
+                    emit_sm120_indexer_i8_cuda(
+                        n_heads=index_n_heads,
+                        head_dim=index_head_dim,
+                        fuse_weights_proj=True,
+                        x_dim=dim,
+                        x_act_mode="blk64_i8",
+                    ),
+                )
             self.gumbel_max_i32 = _compile_and_audit(
                 "gumbel_max_i32",
                 emit_sm120_gumbel_max_i32_cuda(),
@@ -976,6 +1432,37 @@ class _Sm120DeviceKernelSuite:
             out_scale=out_scale,
         )
 
+    def mxfp8_attn_gemm(
+        self,
+        x_i8: torch.Tensor,
+        x_sc: torch.Tensor,
+        w_fp8: torch.Tensor,
+        w_sc: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        out_scale: torch.Tensor | None = None,
+        prng_seed: int | None = None,
+        workspace: Sm120WireGemmWorkspace | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.use_blk64_wires:
+            assert self.mxfp8_blk64_blk64 is not None
+            return run_sm120_mxfp8_gemm(
+                self.mxfp8_blk64_blk64,
+                act_mode="blk64_i8",
+                out_mode="blk64_i8",
+                a=x_i8,
+                a_scale=x_sc,
+                w_fp8=w_fp8,
+                w_scale=w_sc,
+                prng_seed=self._next_seed() if prng_seed is None else prng_seed,
+                workspace=self.workspace if workspace is None else workspace,
+                out=out,
+                out_scale=out_scale,
+            )
+        return self.mxfp8_i8_to_i8(
+            x_i8, x_sc, w_fp8, w_sc, out=out, out_scale=out_scale, prng_seed=prng_seed, workspace=workspace
+        )
+
     def mxfp8_raw_to_i8(
         self,
         a_u8: torch.Tensor,
@@ -1007,12 +1494,17 @@ class _Sm120DeviceKernelSuite:
         out: torch.Tensor | None = None,
         out_scale: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        kern = self.mxfp8_i8_i8_g4 if groups == 4 else self.mxfp8_i8_i8_g8
+        if self.use_blk64_wires:
+            kern = self.mxfp8_i8_blk64_g4 if groups == 4 else self.mxfp8_i8_blk64_g8
+            out_m: Literal["i8", "blk64_i8"] = "blk64_i8"
+        else:
+            kern = self.mxfp8_i8_i8_g4 if groups == 4 else self.mxfp8_i8_i8_g8
+            out_m = "i8"
         assert kern is not None
         return run_sm120_mxfp8_gemm(
             kern,
             act_mode="i8",
-            out_mode="i8",
+            out_mode=out_m,
             a=o_i8_2d,
             a_scale=o_sc,
             w_fp8=w_fp8,
@@ -1046,6 +1538,9 @@ class _Sm120DeviceKernelSuite:
         ws = self.workspace if workspace is None else workspace
         s1 = self._next_seed() if prng_seed is None else (prng_seed & 0xFFFFFFFF)
         s2 = self._next_seed() if prng_seed is None else ((prng_seed ^ 0x9E3779B9) & 0xFFFFFFFF)
+        w13_extra: dict[str, Any] = (
+            {"out_mode": "blk64_i8"} if (self.shared_mid_blk64 and "out_mode" in _RUN_FUSED_W13_PARAMS) else {}
+        )
         m_q, m_sc = run_sm120_moe_fused_w13_swiglu(
             self.fused_w13_mxfp8,
             a_i8=x_i8,
@@ -1058,7 +1553,22 @@ class _Sm120DeviceKernelSuite:
             workspace=ws,
             out=mid_i8,
             out_scale=mid_sc,
+            **w13_extra,
         )
+        if self.shared_mid_blk64 and self.mxfp8_blk64_i8 is not None:
+            return run_sm120_mxfp8_gemm(
+                self.mxfp8_blk64_i8,
+                act_mode="blk64_i8",
+                out_mode="i8",
+                a=m_q,
+                a_scale=m_sc,
+                w_fp8=w2_w,
+                w_scale=w2_s,
+                prng_seed=s2,
+                workspace=ws,
+                out=out_i8,
+                out_scale=out_sc,
+            )
         return self.mxfp8_i8_to_i8(m_q, m_sc, w2_w, w2_s, out=out_i8, out_scale=out_sc, prng_seed=s2, workspace=ws)
 
     def grouped_moe_kernels_for_slab(self, slab: Any) -> tuple[Sm120CompiledKernel, Sm120CompiledKernel]:
@@ -1130,7 +1640,12 @@ class _RankMoEExecutor:
         # Pre-allocated M<=16 decode scratch buffers (zero alloc in M=1 decode, M=6 DSpark verify & CUDA Graphs).
         with allow_compiler_frontend("deepseek_ep4.rank_scratch"), torch.cuda.device(self.device):
             self._dec_mid_i8 = torch.empty((_DEC_SCRATCH_MAX_M, self.topk, self.moe_inter_dim), dtype=torch.int8, device=self.device)
-            self._dec_mid_sc = torch.empty((_DEC_SCRATCH_MAX_M, self.topk), dtype=torch.float32, device=self.device)
+            if self.kernels.moe_mid_blk64:
+                self._dec_mid_sc = torch.empty(
+                    (_DEC_SCRATCH_MAX_M, self.topk, self.moe_inter_dim // 64), dtype=torch.uint8, device=self.device
+                )
+            else:
+                self._dec_mid_sc = torch.empty((_DEC_SCRATCH_MAX_M, self.topk), dtype=torch.float32, device=self.device)
             self._dec_out_i8 = torch.empty((_DEC_SCRATCH_MAX_M, self.hidden_dim), dtype=torch.int8, device=self.device)
             self._dec_out_sc = torch.empty((_DEC_SCRATCH_MAX_M,), dtype=torch.float32, device=self.device)
 
@@ -1163,6 +1678,7 @@ class _RankMoEExecutor:
         out_sc: torch.Tensor | None = None,
         prng_seed: int | None = None,
         workspace: Sm120WireGemmWorkspace | None = None,
+        row_slice_offset: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, bool, float]:
         """2-launch grouped indirect MoE -> ``(y_i8, y_sc, all_hit_vram, miss_ms)``.
 
@@ -1192,12 +1708,25 @@ class _RankMoEExecutor:
             slab = routing.slab
             k_w13, k_w2 = self.kernels.grouped_moe_kernels_for_slab(slab)
             m_tok = int(x_i8.size(0))
-            use_dec_mid = (m_tok <= _DEC_SCRATCH_MAX_M and int(topk_indices.size(1)) == self.topk)
+            lo_r = int(row_slice_offset)
+            hi_r = lo_r + m_tok
+            use_dec_mid = (hi_r <= _DEC_SCRATCH_MAX_M and int(topk_indices.size(1)) == self.topk)
             use_dec_out = (use_dec_mid and out_i8 is None and out_sc is None)
 
             ws = self.kernels.workspace if workspace is None else workspace
             s1 = (0x51A9C301 ^ ((layer * 0x9E3779B9) & 0xFFFFFFFF) ^ (self.rank * 0x85EBCA6B)) & 0xFFFFFFFF if prng_seed is None else (prng_seed & 0xFFFFFFFF)
             s2 = (s1 ^ 0xA5A5A5A5) & 0xFFFFFFFF
+
+            w13_extra: dict[str, Any] = (
+                {"out_mode": "blk64_i8"}
+                if (self.kernels.moe_mid_blk64 and "out_mode" in _RUN_GROUPED_W13_PARAMS)
+                else {}
+            )
+            w2_extra: dict[str, Any] = (
+                {"act_mode": "blk64_i8"}
+                if (self.kernels.moe_mid_blk64 and "act_mode" in _RUN_GROUPED_W2_PARAMS)
+                else {}
+            )
 
             mid_q, mid_sc = run_sm120_moe_grouped_w13_swiglu(
                 k_w13,
@@ -1211,8 +1740,9 @@ class _RankMoEExecutor:
                 rank_expert_end=self.expert_hi,
                 prng_seed=s1,
                 workspace=ws,
-                out=self._dec_mid_i8[:m_tok] if use_dec_mid else None,
-                out_scale=self._dec_mid_sc[:m_tok] if use_dec_mid else None,
+                out=self._dec_mid_i8[lo_r:hi_r] if use_dec_mid else None,
+                out_scale=self._dec_mid_sc[lo_r:hi_r] if use_dec_mid else None,
+                **w13_extra,
             )
             y_i8, y_sc = run_sm120_moe_grouped_w2_reduce(
                 k_w2,
@@ -1230,8 +1760,9 @@ class _RankMoEExecutor:
                 shared_scale=shared_scale,
                 prng_seed=s2,
                 workspace=ws,
-                out=self._dec_out_i8[:m_tok] if use_dec_out else out_i8,
-                out_scale=self._dec_out_sc[:m_tok] if use_dec_out else out_sc,
+                out=self._dec_out_i8[lo_r:hi_r] if use_dec_out else out_i8,
+                out_scale=self._dec_out_sc[lo_r:hi_r] if use_dec_out else out_sc,
+                **w2_extra,
             )
             if not routing.all_range_resident and not torch.cuda.is_current_stream_capturing():
                 self.cache.mark_compute_submitted(st)
@@ -1276,6 +1807,8 @@ class DeepSeekV41FlashEp4Worker:
         ram_expert_gb: float = 22.0,
         aot_cache_dir: str | Path | None = None,
         preload_experts: bool = False,
+        use_blk64_wires: bool | None = None,
+        use_tma_ws: bool | None = None,
         n_routed_experts: int = 384,
         swiglu_limit: float = 10.0,
         connect_timeout_s: float = 120.0,
@@ -1283,6 +1816,12 @@ class DeepSeekV41FlashEp4Worker:
     ) -> None:
         if len(devices) != 2:
             raise ValueError(f"EP=4 worker expects exactly 2 RTX 5090 GPUs on ws-1, got {devices!r}")
+        if use_blk64_wires is True and not _TC_MOE_HAS_BLK64:
+            raise NotImplementedError("--blk64-wires explicitly requested, but sm120_tc_jit grouped MoE does not support blk64_i8 yet.")
+        if use_tma_ws is True and not _TC_SUB4_HAS_TMA_WS:
+            raise NotImplementedError("--tma-ws explicitly requested, but sm120_tc_jit grouped MoE does not support use_tma_ws yet.")
+        self.use_blk64_wires = _TC_MOE_HAS_BLK64 if use_blk64_wires is None else bool(use_blk64_wires)
+        self.use_tma_ws = use_tma_ws
         self.dev2 = require_sm120_cuda(devices[0])
         self.dev3 = require_sm120_cuda(devices[1])
         self.p2p_enabled = enable_sm120_peer_access(self.dev2, self.dev3)
@@ -1361,6 +1900,8 @@ class DeepSeekV41FlashEp4Worker:
                         dim=self.transport.hidden_dim,
                         swiglu_limit=swiglu_limit,
                         n_activated_experts=self.transport.topk,
+                        use_blk64_wires=self.use_blk64_wires,
+                        use_tma_ws=self.use_tma_ws,
                         include_coordinator_kernels=False,
                     )
                     self.kernels[rank] = ks
@@ -1864,7 +2405,12 @@ class DeepSeekV41FlashEp4Coordinator:
         use_dspark: bool = False,
         dspark_ram_offload: bool = False,
         dspark_weight_mode: Literal["sm120_sub4", "mxfp4_native"] = "sm120_sub4",
+        dspark_sub4_codec: str | None = None,
         dspark_confidence_threshold: float | None = None,
+        use_blk64_wires: bool | None = None,
+        use_fusion_pass: bool | None = None,
+        use_tma_ws: bool | None = None,
+        microbatch_overlap: bool = True,
         vram_expert_gb: float = 20.0,
         ram_expert_gb: float = 18.0,
         engram_io_backend: EngramIoBackendKind = "io_uring",
@@ -1911,7 +2457,40 @@ class DeepSeekV41FlashEp4Coordinator:
         self.use_dspark = bool(use_dspark)
         self.dspark_ram_offload = bool(dspark_ram_offload)
         self.dspark_weight_mode = dspark_weight_mode
+        self.dspark_sub4_codec = dspark_sub4_codec
         self.dspark_confidence_threshold = dspark_confidence_threshold
+        if use_blk64_wires is True and not _TC_MXFP8_HAS_BLK64:
+            raise NotImplementedError(
+                "--blk64-wires explicitly requested, but sm120_tc_jit does not support blk64_i8 wires yet."
+            )
+        self.use_blk64_wires: bool = _TC_MXFP8_HAS_BLK64 if use_blk64_wires is None else bool(use_blk64_wires)
+        tc_can_fuse = _TC_MXFP8_HAS_EPILOGUE or _TC_HAS_FUSED_DUAL_GEMM
+        if use_fusion_pass is True and not tc_can_fuse:
+            raise NotImplementedError(
+                "--fusion-pass explicitly requested, but sm120_tc_jit does not expose epilogue/dual-GEMM fusion yet."
+            )
+        self.use_fusion_pass: bool = tc_can_fuse if use_fusion_pass is None else bool(use_fusion_pass)
+        if use_tma_ws is True and not (_TC_MXFP8_HAS_TMA_WS or _TC_SUB4_HAS_TMA_WS):
+            raise NotImplementedError(
+                "--tma-ws explicitly requested, but sm120_tc_jit does not support use_tma_ws yet."
+            )
+        self.use_tma_ws: bool | None = use_tma_ws
+        self.microbatch_overlap: bool = bool(microbatch_overlap)
+        self._mb_dual_steps: int = 0
+        self._mb_single_steps: int = 0
+        self._mb_overlap_hidden_ms: float = 0.0
+        self.attn_fusion_plan: FusionPassResult = _build_ep4_attn_fusion_plan(
+            dim=self.cfg.dim,
+            q_lora_rank=self.cfg.q_lora_rank,
+            n_heads=self.cfg.n_heads,
+            head_dim=self.cfg.head_dim,
+            o_groups=self.cfg.o_groups,
+            o_lora_rank=self.cfg.o_lora_rank,
+            tp2_attn=self.tp2_attn,
+            enable_blk64=self.use_blk64_wires,
+            enable_horizontal=(self.use_fusion_pass and _TC_HAS_FUSED_DUAL_GEMM),
+            enable_epilogue=(self.use_fusion_pass and _TC_MXFP8_HAS_EPILOGUE),
+        )
         self.aot_cache_dir = Path(aot_cache_dir).expanduser().resolve() if aot_cache_dir else None
         self.max_seq_len = int(max_seq_len)
         self._closed = False
@@ -1967,18 +2546,40 @@ class DeepSeekV41FlashEp4Coordinator:
         self.non_expert_bytes_loaded: int = 0
         self.load_seconds: float = 0.0
 
-        # Dedicated streams & CUDA Events for zero-sync cross-GPU coordination on ws-2.
+        # Dedicated streams & CUDA Events for zero-sync cross-GPU coordination + Pass #6 dual-microbatch overlap on ws-2.
         self._peer_streams: dict[torch.device, torch.cuda.Stream] = {}
+        self._mb_stream_a: dict[torch.device, torch.cuda.Stream] = {}
+        self._mb_stream_b: dict[torch.device, torch.cuda.Stream] = {}
+        self._mb_peer_stream_a: dict[torch.device, torch.cuda.Stream] = {}
+        self._mb_peer_stream_b: dict[torch.device, torch.cuda.Stream] = {}
         self._ev_in_ready: dict[torch.device, torch.cuda.Event] = {}
         self._ev_peer_done: dict[torch.device, torch.cuda.Event] = {}
+        self._mb_ev_router: dict[torch.device, torch.cuda.Event] = {}
+        self._mb_ev_in_a: dict[torch.device, torch.cuda.Event] = {}
+        self._mb_ev_in_b: dict[torch.device, torch.cuda.Event] = {}
+        self._mb_ev_peer_done_a: dict[torch.device, torch.cuda.Event] = {}
+        self._mb_ev_peer_done_b: dict[torch.device, torch.cuda.Event] = {}
+        self._mb_ev_done_a: dict[torch.device, torch.cuda.Event] = {}
+        self._mb_ev_done_b: dict[torch.device, torch.cuda.Event] = {}
         self._ev_xfer: dict[torch.device, torch.cuda.Event] = {}
         self._ev_head_ready: torch.cuda.Event | None = None
         self._ev_head_done: torch.cuda.Event | None = None
         for dev in self.devices:
             with torch.cuda.device(dev):
                 self._peer_streams[dev] = torch.cuda.Stream(device=dev)
+                self._mb_stream_a[dev] = torch.cuda.Stream(device=dev)
+                self._mb_stream_b[dev] = torch.cuda.Stream(device=dev)
+                self._mb_peer_stream_a[dev] = torch.cuda.Stream(device=dev)
+                self._mb_peer_stream_b[dev] = torch.cuda.Stream(device=dev)
                 self._ev_in_ready[dev] = torch.cuda.Event(enable_timing=False)
                 self._ev_peer_done[dev] = torch.cuda.Event(enable_timing=False)
+                self._mb_ev_router[dev] = torch.cuda.Event(enable_timing=False)
+                self._mb_ev_in_a[dev] = torch.cuda.Event(enable_timing=False)
+                self._mb_ev_in_b[dev] = torch.cuda.Event(enable_timing=False)
+                self._mb_ev_peer_done_a[dev] = torch.cuda.Event(enable_timing=False)
+                self._mb_ev_peer_done_b[dev] = torch.cuda.Event(enable_timing=False)
+                self._mb_ev_done_a[dev] = torch.cuda.Event(enable_timing=False)
+                self._mb_ev_done_b[dev] = torch.cuda.Event(enable_timing=False)
                 self._ev_xfer[dev] = torch.cuda.Event(enable_timing=False)
         with torch.cuda.device(self.dev1):
             self._ev_head_ready = torch.cuda.Event(enable_timing=False)
@@ -2083,6 +2684,9 @@ class DeepSeekV41FlashEp4Coordinator:
                         index_head_dim=self.cfg.index_head_dim,
                         compress_ratios=self.cfg.compress_ratios,
                         dense_tp2=self.tp2_attn,
+                        use_blk64_wires=self.use_blk64_wires,
+                        use_tma_ws=self.use_tma_ws,
+                        fusion_plan=self.attn_fusion_plan if self.use_fusion_pass else None,
                         include_coordinator_kernels=True,
                     )
                     self.kernels[dev] = ks
@@ -2179,11 +2783,17 @@ class DeepSeekV41FlashEp4Coordinator:
         if "mtp_weight_mode" in fc_params:
             kwargs["mtp_weight_mode"] = self.dspark_weight_mode
         if "mtp_sub4_codec" in fc_params:
-            kwargs["mtp_sub4_codec"] = self.sub4_codec or "trit5_sparse_outlier"
+            kwargs["mtp_sub4_codec"] = self.dspark_sub4_codec or self.sub4_codec or "trit5_sparse_outlier"
         if "mtp_sub4_sparse_k" in fc_params:
             kwargs["mtp_sub4_sparse_k"] = self.sub4_sparse_k
         if "mtp_fwht64" in fc_params:
             kwargs["mtp_fwht64"] = self.use_fwht64
+        if "use_blk64_wires" in fc_params:
+            kwargs["use_blk64_wires"] = self.use_blk64_wires
+        if "use_fusion_pass" in fc_params:
+            kwargs["use_fusion_pass"] = self.use_fusion_pass
+        if "use_tma_ws" in fc_params:
+            kwargs["use_tma_ws"] = self.use_tma_ws
         if "aot_cache_dir" in fc_params:
             kwargs["aot_cache_dir"] = self.aot_cache_dir
         if "zero_bf16_wire" in fc_params:
@@ -2208,17 +2818,28 @@ class DeepSeekV41FlashEp4Coordinator:
                 self._m1_cslot_buf[dev] = torch.zeros((1,), dtype=torch.int32, device=dev)
                 r0 = torch.arange(cfg.window_size, dtype=torch.int32, device=dev)
                 self._win_ring_buf[dev] = torch.cat([r0, r0], dim=0).view(1, 1, 2 * cfg.window_size).contiguous()
+                ks_dev = self.kernels[dev]
+                attn_b64 = ks_dev.use_blk64_wires
+                sh_mid_b64 = ks_dev.shared_mid_blk64
                 self._m1_peer_p2p[dev] = {
                     "x_i8": torch.empty((mmax, cfg.dim), dtype=torch.int8, device=dev),
                     "x_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
                     "idx": torch.empty((mmax, cfg.n_activated_experts), dtype=torch.int32, device=dev),
                     "w": torch.empty((mmax, cfg.n_activated_experts), dtype=torch.float32, device=dev),
                     "qr_i8": torch.empty((mmax, cfg.q_lora_rank), dtype=torch.int8, device=dev),
-                    "qr_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "qr_sc": (
+                        torch.empty((mmax, cfg.q_lora_rank // 64), dtype=torch.uint8, device=dev)
+                        if attn_b64
+                        else torch.empty((mmax,), dtype=torch.float32, device=dev)
+                    ),
                     "y_i8": torch.empty((mmax, cfg.dim), dtype=torch.int8, device=dev),
                     "y_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
                     "y_attn_i8": torch.empty((mmax, cfg.dim), dtype=torch.int8, device=dev),
-                    "y_attn_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "y_attn_sc": (
+                        torch.empty((mmax, cfg.dim // 64), dtype=torch.uint8, device=dev)
+                        if attn_b64
+                        else torch.empty((mmax,), dtype=torch.float32, device=dev)
+                    ),
                     "topk": torch.empty((1, mmax, topk_cat_cap), dtype=torch.int32, device=dev),
                     "n_fp4": torch.empty((1, mmax, cfg.head_dim // 2), dtype=torch.uint8, device=dev),
                     "n_sf": torch.empty((1, mmax, cfg.head_dim // 16), dtype=torch.uint8, device=dev),
@@ -2227,26 +2848,55 @@ class DeepSeekV41FlashEp4Coordinator:
                 self._dec_bufs[dev] = {
                     "hc_x_i8": torch.empty((1, mmax, cfg.dim), dtype=torch.int8, device=dev),
                     "hc_x_sc": torch.empty((1, mmax), dtype=torch.float32, device=dev),
+                    "hc_x_attn_sc": (
+                        torch.empty((1, mmax, cfg.dim // 64), dtype=torch.uint8, device=dev)
+                        if attn_b64
+                        else torch.empty((1, mmax), dtype=torch.float32, device=dev)
+                    ),
                     "hc_pre_a": torch.empty((1, mmax, cfg.hc_mult), dtype=torch.float32, device=dev),
                     "hc_pre_b": torch.empty((1, mmax, cfg.hc_mult), dtype=torch.float32, device=dev),
                     "hc_post": torch.empty((1, mmax, cfg.hc_mult), dtype=torch.float32, device=dev),
                     "hc_comb": torch.empty((1, mmax, cfg.hc_mult, cfg.hc_mult), dtype=torch.float32, device=dev),
                     "qr_i8": torch.empty((mmax, cfg.q_lora_rank), dtype=torch.int8, device=dev),
-                    "qr_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "qr_sc": (
+                        torch.empty((mmax, cfg.q_lora_rank // 64), dtype=torch.uint8, device=dev)
+                        if attn_b64
+                        else torch.empty((mmax,), dtype=torch.float32, device=dev)
+                    ),
                     "qr_norm_i8": torch.empty((mmax, cfg.q_lora_rank), dtype=torch.int8, device=dev),
-                    "qr_norm_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "qr_norm_sc": (
+                        torch.empty((mmax, cfg.q_lora_rank // 64), dtype=torch.uint8, device=dev)
+                        if attn_b64
+                        else torch.empty((mmax,), dtype=torch.float32, device=dev)
+                    ),
                     "kv_raw_i8": torch.empty((mmax, cfg.head_dim), dtype=torch.int8, device=dev),
-                    "kv_raw_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "kv_raw_sc": (
+                        torch.empty((mmax, cfg.head_dim // 64), dtype=torch.uint8, device=dev)
+                        if attn_b64
+                        else torch.empty((mmax,), dtype=torch.float32, device=dev)
+                    ),
                     "q_i8": torch.empty((mmax, n_h_loc * cfg.head_dim), dtype=torch.int8, device=dev),
-                    "q_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "q_sc": (
+                        torch.empty((mmax, (n_h_loc * cfg.head_dim) // 64), dtype=torch.uint8, device=dev)
+                        if attn_b64
+                        else torch.empty((mmax,), dtype=torch.float32, device=dev)
+                    ),
                     "q_rope_i8": torch.empty((1, mmax, n_h_loc, cfg.head_dim), dtype=torch.int8, device=dev),
                     "q_rope_sc": torch.empty((1, mmax, n_h_loc), dtype=torch.float32, device=dev),
                     "attn_o_i8": torch.empty((1, mmax, n_h_loc, cfg.head_dim), dtype=torch.int8, device=dev),
                     "attn_o_sc": torch.empty((1, mmax), dtype=torch.float32, device=dev),
                     "wo_a_i8": torch.empty((mmax, o_g_loc * cfg.o_lora_rank), dtype=torch.int8, device=dev),
-                    "wo_a_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "wo_a_sc": (
+                        torch.empty((mmax, (o_g_loc * cfg.o_lora_rank) // 64), dtype=torch.uint8, device=dev)
+                        if attn_b64
+                        else torch.empty((mmax,), dtype=torch.float32, device=dev)
+                    ),
                     "wo_b_i8": torch.empty((mmax, cfg.dim), dtype=torch.int8, device=dev),
-                    "wo_b_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "wo_b_sc": (
+                        torch.empty((mmax, cfg.dim // 64), dtype=torch.uint8, device=dev)
+                        if attn_b64
+                        else torch.empty((mmax,), dtype=torch.float32, device=dev)
+                    ),
                     "kv_cat_fp4": torch.empty((1, kv_cat_cap, cfg.head_dim // 2), dtype=torch.uint8, device=dev),
                     "kv_cat_sf": torch.empty((1, kv_cat_cap, cfg.head_dim // 16), dtype=torch.uint8, device=dev),
                     "kv_cat_gs": torch.empty((1, kv_cat_cap), dtype=torch.float32, device=dev),
@@ -2254,7 +2904,11 @@ class DeepSeekV41FlashEp4Coordinator:
                     "router_idx": torch.empty((mmax, cfg.n_activated_experts), dtype=torch.int32, device=dev),
                     "router_w": torch.empty((mmax, cfg.n_activated_experts), dtype=torch.float32, device=dev),
                     "sh_mid_i8": torch.empty((mmax, sh_inter_loc), dtype=torch.int8, device=dev),
-                    "sh_mid_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "sh_mid_sc": (
+                        torch.empty((mmax, sh_inter_loc // 64), dtype=torch.uint8, device=dev)
+                        if sh_mid_b64
+                        else torch.empty((mmax,), dtype=torch.float32, device=dev)
+                    ),
                     "sh_out_i8": torch.empty((mmax, cfg.dim), dtype=torch.int8, device=dev),
                     "sh_out_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
                     "comb_xq": torch.empty((mmax, 3, cfg.dim), dtype=torch.int8, device=dev),
@@ -2592,7 +3246,15 @@ class DeepSeekV41FlashEp4Coordinator:
                         wgate_i8=cwgate_i8,
                         wgate_sc=cwgate_sc,
                         x_buf_i8=torch.zeros((1, ratio, cfg.dim), dtype=torch.int8, device=dev) if ratio > 1 else None,
-                        x_buf_sc=torch.zeros((1, ratio), dtype=torch.float32, device=dev) if ratio > 1 else None,
+                        x_buf_sc=(
+                            (
+                                torch.zeros((1, ratio, cfg.dim // 64), dtype=torch.uint8, device=dev)
+                                if self.use_blk64_wires
+                                else torch.zeros((1, ratio), dtype=torch.float32, device=dev)
+                            )
+                            if ratio > 1
+                            else None
+                        ),
                     )
 
                 idx_mod: _IndexerState | None = None
@@ -2712,6 +3374,9 @@ class DeepSeekV41FlashEp4Coordinator:
     def reset_telemetry(self) -> None:
         self._profiler.reset()
         self._cuda_graphs_replays = 0
+        self._mb_dual_steps = 0
+        self._mb_single_steps = 0
+        self._mb_overlap_hidden_ms = 0.0
         for c in self.local_caches.values():
             c.reset_stats()
         for ex in self.local_executors.values():
@@ -2878,7 +3543,12 @@ class DeepSeekV41FlashEp4Coordinator:
         assert comp is not None and lw.compress_kv_nvfp4 is not None
         assert lw.comp_cos_i16 is not None and lw.comp_sin_i16 is not None
         ks = self.kernels[lw.device]
-        kern = ks.compressor_kernels[comp.compress_ratio]
+        is_blk64 = x_sc.dtype == torch.uint8
+        kern = (
+            ks.compressor_kernels_blk64[comp.compress_ratio]
+            if (is_blk64 and comp.compress_ratio in ks.compressor_kernels_blk64)
+            else ks.compressor_kernels[comp.compress_ratio]
+        )
         bsz, seqlen, dim = int(x_i8.size(0)), int(x_i8.size(1)), int(x_i8.size(2))
         ratio = comp.compress_ratio
         rd = self.cfg.rope_head_dim
@@ -2896,6 +3566,7 @@ class DeepSeekV41FlashEp4Coordinator:
                 comp.wkv_i8,
                 comp.wkv_sc,
                 comp.norm_w,
+                act_mode="blk64_i8" if is_blk64 else "i8",
                 cos_i16=c_cos,
                 sin_i16=c_sin,
                 rope_dim=rd,
@@ -2918,7 +3589,11 @@ class DeepSeekV41FlashEp4Coordinator:
                 n_new = cutoff // ratio
                 first_blk = 0
                 x_blk_i8 = x_i8[:, :cutoff].reshape(bsz, n_new, ratio, dim)
-                x_blk_sc = x_sc[:, :cutoff].reshape(bsz, n_new, ratio)
+                x_blk_sc = (
+                    x_sc[:, :cutoff].reshape(bsz, n_new, ratio, -1)
+                    if is_blk64
+                    else x_sc[:, :cutoff].reshape(bsz, n_new, ratio)
+                )
             elif seqlen == 1:
                 slot = start_pos % ratio
                 comp.x_buf_i8[:bsz, slot].copy_(x_i8[:, 0])
@@ -2960,6 +3635,7 @@ class DeepSeekV41FlashEp4Coordinator:
                 comp.norm_w,
                 wgate_i8=comp.wgate_i8,
                 wgate_sc=comp.wgate_sc,
+                act_mode="blk64_i8" if is_blk64 else "i8",
                 cos_i16=c_cos,
                 sin_i16=c_sin,
                 rope_dim=rd,
@@ -3041,17 +3717,19 @@ class DeepSeekV41FlashEp4Coordinator:
                 self._shared_attn.index_k_i8 = idx_mod.k_cache_i8
                 self._shared_attn.index_k_sc = idx_mod.k_cache_sc
 
-            q_idx_i8, q_idx_sc = ks.mxfp8_i8_to_i8(qr_i8, qr_sc, idx_mod.wq_b_w, idx_mod.wq_b_s)
+            q_idx_i8, q_idx_sc = ks.mxfp8_attn_gemm(qr_i8, qr_sc, idx_mod.wq_b_w, idx_mod.wq_b_s)
             cos_s = lw.cos_i16[start_pos:end_pos]
             sin_s = lw.sin_i16[start_pos:end_pos]
+            q_idx_is_blk64 = q_idx_sc.dtype == torch.uint8
             q_idx_i8, q_idx_sc = run_sm120_q_rope_i8(
                 q_idx_i8.view(bsz, seqlen, idx_mod.n_heads, idx_mod.index_head_dim),
-                q_idx_sc.view(bsz, seqlen),
+                q_idx_sc.view(bsz, seqlen, idx_mod.n_heads, idx_mod.index_head_dim // 64) if q_idx_is_blk64 else q_idx_sc.view(bsz, seqlen),
                 cos_s,
                 sin_s,
                 rope_dim=rd,
+                act_mode="blk64_i8" if q_idx_is_blk64 else "i8",
                 prng_seed=ks._next_seed(),
-                compiled=ks.q_rope_idx,
+                compiled=ks.q_rope_idx_blk64 if (q_idx_is_blk64 and ks.q_rope_idx_blk64 is not None) else ks.q_rope_idx,
             )
 
             assert self._shared_attn.index_k_i8 is not None and self._shared_attn.index_k_sc is not None
@@ -3085,6 +3763,7 @@ class DeepSeekV41FlashEp4Coordinator:
 
             topk_eff = min(idx_mod.index_topk, compress_len)
             w_scale = idx_mod.softmax_scale * (idx_mod.n_heads ** -0.5)
+            x_is_blk64 = x_sc.dtype == torch.uint8
             out = run_sm120_indexer_i8(
                 q_idx_i8,
                 q_idx_sc,
@@ -3092,6 +3771,7 @@ class DeepSeekV41FlashEp4Coordinator:
                 k_slice_sc,
                 x_i8=x_i8,
                 x_sc=x_sc,
+                x_act_mode="blk64_i8" if x_is_blk64 else "i8",
                 wp_i8=idx_mod.wp_i8,
                 wp_sc=idx_mod.wp_sc,
                 weight_scale=w_scale,
@@ -3102,7 +3782,7 @@ class DeepSeekV41FlashEp4Coordinator:
                 cand_topk_blocks=idx_mod.candidate_topk_blocks if idx_mod.is_candidate_source else 0,
                 cand_block_size=idx_mod.candidate_block_size if idx_mod.is_candidate_source else 0,
                 return_cand=idx_mod.is_candidate_source,
-                compiled=ks.indexer_i8,
+                compiled=ks.indexer_i8_blk64 if (x_is_blk64 and ks.indexer_i8_blk64 is not None) else ks.indexer_i8,
             )
             if idx_mod.is_candidate_source:
                 topk_idxs, cand_out = out
@@ -3118,9 +3798,14 @@ class DeepSeekV41FlashEp4Coordinator:
         self,
         lw: _LayerWeightsAndCache,
         x_i8: torch.Tensor,  # [B, S, D] int8 (directly from hc_mix_pre_norm!)
-        x_sc: torch.Tensor,  # [B, S] float32
+        x_sc: torch.Tensor,  # [B, S] float32 or [B, S, D//64] uint8 (blk64_i8)
         start_pos: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        *,
+        h_q: torch.Tensor | None = None,
+        h_s: torch.Tensor | None = None,
+        attn_post: torch.Tensor | None = None,
+        attn_comb: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         cfg = self.cfg
         bsz, seqlen = int(x_i8.size(0)), int(x_i8.size(1))
         rows = bsz * seqlen
@@ -3135,40 +3820,155 @@ class DeepSeekV41FlashEp4Coordinator:
 
         use_dec = (bsz == 1 and rows <= _DEC_SCRATCH_MAX_M)
         db = self._dec_bufs[lw.device] if use_dec else None
+        attn_b64 = ks.use_blk64_wires
         x_2d = x_i8.reshape(rows, cfg.dim)
-        x_sc_1d = x_sc.reshape(rows)
+        x_sc_2d = x_sc.reshape(rows, cfg.dim // 64) if attn_b64 else x_sc.reshape(rows)
+        is_m1_ring_inplace = (start_pos > 0 and seqlen == 1 and bsz == 1)
+        slot_m1 = (start_pos % win) if is_m1_ring_inplace else 0
+        slot_t = self._m1_slot_buf[lw.device] if is_m1_ring_inplace else None
+        if slot_t is not None:
+            slot_t.fill_(slot_m1)
 
         with torch.cuda.device(lw.device):
-            # 1. wq_a (i8->i8) -> q_norm (i8->i8) & wkv (i8->i8) -> kv_norm_rope_nvfp4 (ZERO BF16, zero alloc in decode!)
-            qr_i8, qr_sc = ks.mxfp8_i8_to_i8(
-                x_2d,
-                x_sc_1d,
-                lw.wq_a_w,
-                lw.wq_a_s,
-                out=db["qr_i8"][:rows] if db is not None else None,
-                out_scale=db["qr_sc"][:rows] if db is not None else None,
-            )
-            qr_i8, qr_sc = ks.rmsnorm_i8(
-                ks.swar_rmsnorm_q_i8,
-                qr_i8,
-                qr_sc,
-                lw.q_norm_w,
-                cfg.q_lora_rank,
-                out_q=db["qr_norm_i8"][:rows] if db is not None else None,
-                out_sc=db["qr_norm_sc"][:rows] if db is not None else None,
-            )
+            # 1. Pass #3 Horizontal dual-GEMM (wq_a + wkv [+ kv_norm_rope_nvfp4]) OR unfused Pass #1 blk64_i8 / i8!
+            kv_already_packed = False
+            n_fp4_fused: torch.Tensor | None = None
+            n_sf_fused: torch.Tensor | None = None
+            n_gs_fused: torch.Tensor | None = None
+            kv_raw_i8: torch.Tensor | None = None
+            kv_raw_sc: torch.Tensor | None = None
 
-            kv_raw_i8, kv_raw_sc = ks.mxfp8_i8_to_i8(
-                x_2d,
-                x_sc_1d,
-                lw.wkv_w,
-                lw.wkv_s,
-                out=db["kv_raw_i8"][:rows] if db is not None else None,
-                out_scale=db["kv_raw_sc"][:rows] if db is not None else None,
-            )
+            if ks.fused_wq_a_wkv is not None:
+                awm = ks.attn_wire_mode
+                if ks.fused_wq_a_wkv_ep2 == "kv_norm_rope_nvfp4":
+                    res1, res2 = _sm120_tc_jit_mod.run_sm120_mxfp8_fused_dual_gemm(
+                        ks.fused_wq_a_wkv,
+                        act_mode=awm,
+                        out_mode1=awm,
+                        out_mode2=awm,
+                        a=x_2d,
+                        a_scale=x_sc_2d,
+                        w1_fp8=lw.wq_a_w,
+                        w1_scale=lw.wq_a_s,
+                        w2_fp8=lw.wkv_w,
+                        w2_scale=lw.wkv_s,
+                        epilogue1="none",
+                        epilogue2="kv_norm_rope_nvfp4",
+                        prng_seed=ks._next_seed(),
+                        workspace=ks.workspace,
+                        out1=db["qr_i8"][:rows] if db is not None else None,
+                        out1_scale=db["qr_sc"][:rows] if db is not None else None,
+                        cos_i16=cos_s,
+                        sin_i16=sin_s,
+                        rope_dim=rd,
+                        kv_norm_w=lw.kv_norm_w,
+                        dst_slots=slot_t,
+                        out2_fp4=lw.window_kv_nvfp4.fp4 if is_m1_ring_inplace else None,
+                        out2_sf=lw.window_kv_nvfp4.sf if is_m1_ring_inplace else None,
+                        out2_gscale=lw.window_kv_nvfp4.gs if is_m1_ring_inplace else None,
+                    )
+                    qr_i8, qr_sc = res1
+                    if not is_m1_ring_inplace:
+                        n_fp4_fused = res2[0].view(bsz, seqlen, cfg.head_dim // 2)
+                        n_sf_fused = res2[1].view(bsz, seqlen, cfg.head_dim // 16)
+                        n_gs_fused = res2[2].view(bsz, seqlen)
+                    kv_already_packed = True
+                else:
+                    res1, res2 = _sm120_tc_jit_mod.run_sm120_mxfp8_fused_dual_gemm(
+                        ks.fused_wq_a_wkv,
+                        act_mode=awm,
+                        out_mode1=awm,
+                        out_mode2=awm,
+                        a=x_2d,
+                        a_scale=x_sc_2d,
+                        w1_fp8=lw.wq_a_w,
+                        w1_scale=lw.wq_a_s,
+                        w2_fp8=lw.wkv_w,
+                        w2_scale=lw.wkv_s,
+                        epilogue1="none",
+                        epilogue2="none",
+                        prng_seed=ks._next_seed(),
+                        workspace=ks.workspace,
+                        out1=db["qr_i8"][:rows] if db is not None else None,
+                        out1_scale=db["qr_sc"][:rows] if db is not None else None,
+                        out2=db["kv_raw_i8"][:rows] if db is not None else None,
+                        out2_scale=db["kv_raw_sc"][:rows] if db is not None else None,
+                    )
+                    qr_i8, qr_sc = res1
+                    kv_raw_i8, kv_raw_sc = res2
+            else:
+                qr_i8, qr_sc = ks.mxfp8_attn_gemm(
+                    x_2d,
+                    x_sc_2d,
+                    lw.wq_a_w,
+                    lw.wq_a_s,
+                    out=db["qr_i8"][:rows] if db is not None else None,
+                    out_scale=db["qr_sc"][:rows] if db is not None else None,
+                )
+                if ks.fused_wkv_kvnorm is not None:
+                    res_kv = run_sm120_mxfp8_gemm(
+                        ks.fused_wkv_kvnorm,
+                        act_mode=ks.attn_wire_mode,
+                        out_mode=ks.attn_wire_mode,
+                        a=x_2d,
+                        a_scale=x_sc_2d,
+                        w_fp8=lw.wkv_w,
+                        w_scale=lw.wkv_s,
+                        epilogue="kv_norm_rope_nvfp4",
+                        head_dim=cfg.head_dim,
+                        cos_i16=cos_s,
+                        sin_i16=sin_s,
+                        rope_dim=rd,
+                        kv_norm_w=lw.kv_norm_w,
+                        dst_slots=slot_t,
+                        out_fp4=lw.window_kv_nvfp4.fp4 if is_m1_ring_inplace else None,
+                        out_sf=lw.window_kv_nvfp4.sf if is_m1_ring_inplace else None,
+                        out_gscale=lw.window_kv_nvfp4.gs if is_m1_ring_inplace else None,
+                        prng_seed=ks._next_seed(),
+                        workspace=ks.workspace,
+                    )
+                    if not is_m1_ring_inplace:
+                        n_fp4_fused = res_kv[0].view(bsz, seqlen, cfg.head_dim // 2)
+                        n_sf_fused = res_kv[1].view(bsz, seqlen, cfg.head_dim // 16)
+                        n_gs_fused = res_kv[2].view(bsz, seqlen)
+                    kv_already_packed = True
+                else:
+                    kv_raw_i8, kv_raw_sc = ks.mxfp8_attn_gemm(
+                        x_2d,
+                        x_sc_2d,
+                        lw.wkv_w,
+                        lw.wkv_s,
+                        out=db["kv_raw_i8"][:rows] if db is not None else None,
+                        out_scale=db["kv_raw_sc"][:rows] if db is not None else None,
+                    )
+
+            if attn_b64 and ks.swar_rmsnorm_q_blk64 is not None:
+                qr_i8, qr_sc = run_sm120_swar_rmsnorm_blk64(
+                    qr_i8,
+                    qr_sc,
+                    lw.q_norm_w,
+                    eps=cfg.norm_eps,
+                    act_mode="blk64_i8",
+                    out_mode="blk64_i8",
+                    prng_seed=ks._next_seed(),
+                    out_i8=db["qr_norm_i8"][:rows] if db is not None else None,
+                    out_sc=db["qr_norm_sc"][:rows] if db is not None else None,
+                    compiled=ks.swar_rmsnorm_q_blk64,
+                )
+            else:
+                qr_i8, qr_sc = ks.rmsnorm_i8(
+                    ks.swar_rmsnorm_q_i8,
+                    qr_i8,
+                    qr_sc,
+                    lw.q_norm_w,
+                    cfg.q_lora_rank,
+                    out_q=db["qr_norm_i8"][:rows] if db is not None else None,
+                    out_sc=db["qr_norm_sc"][:rows] if db is not None else None,
+                )
+
             topk_idxs = self._step_win_topk_by_dev.get(lw.device)
             if topk_idxs is None:
-                if start_pos > 0 and seqlen == 1 and bsz == 1:
+                if is_m1_ring_inplace:
                     if start_pos < win:
                         topk_idxs = self._win_ring_buf[lw.device][:, :, : start_pos + 1]
                     else:
@@ -3183,43 +3983,49 @@ class DeepSeekV41FlashEp4Coordinator:
             n_gs_new: torch.Tensor | None = None
             win_in_kv_cat = False
             win_len = win
-            if start_pos > 0 and seqlen == 1 and bsz == 1:
-                slot = start_pos % win
-                slot_t = self._m1_slot_buf[lw.device]
-                slot_t.fill_(slot)
-                run_sm120_kv_norm_rope_nvfp4(
-                    kv_raw_i8.view(1, 1, cfg.head_dim),
-                    kv_raw_sc.view(1, 1),
-                    lw.kv_norm_w,
-                    cos_s,
-                    sin_s,
-                    eps=cfg.norm_eps,
-                    rope_dim=rd,
-                    dst_slots=slot_t,
-                    out_fp4=lw.window_kv_nvfp4.fp4,
-                    out_sf=lw.window_kv_nvfp4.sf,
-                    out_gscale=lw.window_kv_nvfp4.gs,
-                    compiled=ks.kv_norm_rope_nvfp4,
-                )
+            if is_m1_ring_inplace:
+                if not kv_already_packed:
+                    assert kv_raw_i8 is not None and kv_raw_sc is not None and slot_t is not None
+                    run_sm120_kv_norm_rope_nvfp4(
+                        kv_raw_i8.view(1, 1, cfg.head_dim),
+                        kv_raw_sc.view(1, 1, cfg.head_dim // 64) if attn_b64 else kv_raw_sc.view(1, 1),
+                        lw.kv_norm_w,
+                        cos_s,
+                        sin_s,
+                        eps=cfg.norm_eps,
+                        act_mode="blk64_i8" if attn_b64 else "i8",
+                        rope_dim=rd,
+                        dst_slots=slot_t,
+                        out_fp4=lw.window_kv_nvfp4.fp4,
+                        out_sf=lw.window_kv_nvfp4.sf,
+                        out_gscale=lw.window_kv_nvfp4.gs,
+                        compiled=ks.kv_norm_rope_nvfp4_blk64 if (attn_b64 and ks.kv_norm_rope_nvfp4_blk64 is not None) else ks.kv_norm_rope_nvfp4,
+                    )
                 win_fp4 = lw.window_kv_nvfp4.fp4[:1]
                 win_sf = lw.window_kv_nvfp4.sf[:1]
                 win_gs = lw.window_kv_nvfp4.gs[:1]
                 win_len = win
                 if lw.tp2_peer is not None and lw.tp2_peer.window_kv_nvfp4 is not None:
-                    lw.tp2_peer.window_kv_nvfp4.fp4[:1, slot].copy_(lw.window_kv_nvfp4.fp4[:1, slot], non_blocking=True)
-                    lw.tp2_peer.window_kv_nvfp4.sf[:1, slot].copy_(lw.window_kv_nvfp4.sf[:1, slot], non_blocking=True)
-                    lw.tp2_peer.window_kv_nvfp4.gs[:1, slot].copy_(lw.window_kv_nvfp4.gs[:1, slot], non_blocking=True)
+                    lw.tp2_peer.window_kv_nvfp4.fp4[:1, slot_m1].copy_(lw.window_kv_nvfp4.fp4[:1, slot_m1], non_blocking=True)
+                    lw.tp2_peer.window_kv_nvfp4.sf[:1, slot_m1].copy_(lw.window_kv_nvfp4.sf[:1, slot_m1], non_blocking=True)
+                    lw.tp2_peer.window_kv_nvfp4.gs[:1, slot_m1].copy_(lw.window_kv_nvfp4.gs[:1, slot_m1], non_blocking=True)
             else:
-                n_fp4, n_sf, n_gs = run_sm120_kv_norm_rope_nvfp4(
-                    kv_raw_i8.view(bsz, seqlen, cfg.head_dim),
-                    kv_raw_sc.view(bsz, seqlen),
-                    lw.kv_norm_w,
-                    cos_s,
-                    sin_s,
-                    eps=cfg.norm_eps,
-                    rope_dim=rd,
-                    compiled=ks.kv_norm_rope_nvfp4,
-                )
+                if kv_already_packed:
+                    assert n_fp4_fused is not None and n_sf_fused is not None and n_gs_fused is not None
+                    n_fp4, n_sf, n_gs = n_fp4_fused, n_sf_fused, n_gs_fused
+                else:
+                    assert kv_raw_i8 is not None and kv_raw_sc is not None
+                    n_fp4, n_sf, n_gs = run_sm120_kv_norm_rope_nvfp4(
+                        kv_raw_i8.view(bsz, seqlen, cfg.head_dim),
+                        kv_raw_sc.view(bsz, seqlen, cfg.head_dim // 64) if attn_b64 else kv_raw_sc.view(bsz, seqlen),
+                        lw.kv_norm_w,
+                        cos_s,
+                        sin_s,
+                        eps=cfg.norm_eps,
+                        act_mode="blk64_i8" if attn_b64 else "i8",
+                        rope_dim=rd,
+                        compiled=ks.kv_norm_rope_nvfp4_blk64 if (attn_b64 and ks.kv_norm_rope_nvfp4_blk64 is not None) else ks.kv_norm_rope_nvfp4,
+                    )
                 if start_pos == 0:
                     if seqlen <= win:
                         lw.window_kv_nvfp4.fp4[:bsz, :seqlen].copy_(n_fp4)
@@ -3486,25 +4292,48 @@ class DeepSeekV41FlashEp4Coordinator:
 
                     p_cos_s = peer.cos_i16[start_pos:end_pos]
                     p_sin_s = peer.sin_i16[start_pos:end_pos]
-                    pq_i8, pq_sc = ks_peer.mxfp8_i8_to_i8(
-                        p_qr_i8,
-                        p_qr_sc,
-                        peer.wq_b_w,
-                        peer.wq_b_s,
-                        out=pdb["q_i8"][:rows] if pdb is not None else None,
-                        out_scale=pdb["q_sc"][:rows] if pdb is not None else None,
-                    )
-                    pq_i8, pq_sc = run_sm120_q_rope_i8(
-                        pq_i8.view(bsz, seqlen, half_h, cfg.head_dim),
-                        pq_sc.view(bsz, seqlen),
-                        p_cos_s,
-                        p_sin_s,
-                        rope_dim=rd,
-                        prng_seed=ks_peer._next_seed(),
-                        out_i8=pdb["q_rope_i8"][:1, :seqlen] if pdb is not None else None,
-                        out_sc=pdb["q_rope_sc"][:1, :seqlen] if pdb is not None else None,
-                        compiled=ks_peer.q_rope_512,
-                    )
+                    if ks_peer.fused_wq_b_qrope is not None:
+                        pq_i8, pq_sc = run_sm120_mxfp8_gemm(
+                            ks_peer.fused_wq_b_qrope,
+                            act_mode=ks_peer.attn_wire_mode,
+                            out_mode="i8",
+                            a=p_qr_i8,
+                            a_scale=p_qr_sc,
+                            w_fp8=peer.wq_b_w,
+                            w_scale=peer.wq_b_s,
+                            epilogue="q14_rope",
+                            head_dim=cfg.head_dim,
+                            cos_i16=p_cos_s,
+                            sin_i16=p_sin_s,
+                            rope_dim=rd,
+                            prng_seed=ks_peer._next_seed(),
+                            workspace=ks_peer.workspace,
+                            out=pdb["q_rope_i8"][:1, :seqlen].view(rows, half_h * cfg.head_dim) if pdb is not None else None,
+                            out_scale=pdb["q_rope_sc"][:1, :seqlen].view(rows, half_h) if pdb is not None else None,
+                        )
+                        pq_i8 = pq_i8.view(bsz, seqlen, half_h, cfg.head_dim)
+                        pq_sc = pq_sc.view(bsz, seqlen, half_h)
+                    else:
+                        pq_i8, pq_sc = ks_peer.mxfp8_attn_gemm(
+                            p_qr_i8,
+                            p_qr_sc,
+                            peer.wq_b_w,
+                            peer.wq_b_s,
+                            out=pdb["q_i8"][:rows] if pdb is not None else None,
+                            out_scale=pdb["q_sc"][:rows] if pdb is not None else None,
+                        )
+                        pq_i8, pq_sc = run_sm120_q_rope_i8(
+                            pq_i8.view(bsz, seqlen, half_h, cfg.head_dim),
+                            pq_sc.view(bsz, seqlen, half_h, cfg.head_dim // 64) if attn_b64 else pq_sc.view(bsz, seqlen),
+                            p_cos_s,
+                            p_sin_s,
+                            rope_dim=rd,
+                            act_mode="blk64_i8" if attn_b64 else "i8",
+                            prng_seed=ks_peer._next_seed(),
+                            out_i8=pdb["q_rope_i8"][:1, :seqlen] if pdb is not None else None,
+                            out_sc=pdb["q_rope_sc"][:1, :seqlen] if pdb is not None else None,
+                            compiled=ks_peer.q_rope_512_blk64 if (attn_b64 and ks_peer.q_rope_512_blk64 is not None) else ks_peer.q_rope_512,
+                        )
                     ptmp_f32, ptmp_amax, ptmp_done = ks_peer.ensure_sa_workspace(rows, half_h * cfg.head_dim)
                     po_attn_i8, po_attn_sc = run_sm120_nvfp4_sparse_attn_i8(
                         pq_i8,
@@ -3535,7 +4364,7 @@ class DeepSeekV41FlashEp4Coordinator:
                         out=pdb["wo_a_i8"][:rows] if pdb is not None else None,
                         out_scale=pdb["wo_a_sc"][:rows] if pdb is not None else None,
                     )
-                    py_i8, py_sc = ks_peer.mxfp8_i8_to_i8(
+                    py_i8, py_sc = ks_peer.mxfp8_attn_gemm(
                         po_i8,
                         po_sc,
                         peer.wo_b_w,
@@ -3546,25 +4375,48 @@ class DeepSeekV41FlashEp4Coordinator:
                     ev_done.record(peer_stream)
 
                 # Owner GPU half runs simultaneously on own_stream!
-                q_i8, q_sc = ks.mxfp8_i8_to_i8(
-                    qr_i8,
-                    qr_sc,
-                    lw.wq_b_w,
-                    lw.wq_b_s,
-                    out=db["q_i8"][:rows] if db is not None else None,
-                    out_scale=db["q_sc"][:rows] if db is not None else None,
-                )
-                q_i8, q_sc = run_sm120_q_rope_i8(
-                    q_i8.view(bsz, seqlen, half_h, cfg.head_dim),
-                    q_sc.view(bsz, seqlen),
-                    cos_s,
-                    sin_s,
-                    rope_dim=rd,
-                    prng_seed=ks._next_seed(),
-                    out_i8=db["q_rope_i8"][:1, :seqlen] if db is not None else None,
-                    out_sc=db["q_rope_sc"][:1, :seqlen] if db is not None else None,
-                    compiled=ks.q_rope_512,
-                )
+                if ks.fused_wq_b_qrope is not None:
+                    q_i8, q_sc = run_sm120_mxfp8_gemm(
+                        ks.fused_wq_b_qrope,
+                        act_mode=ks.attn_wire_mode,
+                        out_mode="i8",
+                        a=qr_i8,
+                        a_scale=qr_sc,
+                        w_fp8=lw.wq_b_w,
+                        w_scale=lw.wq_b_s,
+                        epilogue="q14_rope",
+                        head_dim=cfg.head_dim,
+                        cos_i16=cos_s,
+                        sin_i16=sin_s,
+                        rope_dim=rd,
+                        prng_seed=ks._next_seed(),
+                        workspace=ks.workspace,
+                        out=db["q_rope_i8"][:1, :seqlen].view(rows, half_h * cfg.head_dim) if db is not None else None,
+                        out_scale=db["q_rope_sc"][:1, :seqlen].view(rows, half_h) if db is not None else None,
+                    )
+                    q_i8 = q_i8.view(bsz, seqlen, half_h, cfg.head_dim)
+                    q_sc = q_sc.view(bsz, seqlen, half_h)
+                else:
+                    q_i8, q_sc = ks.mxfp8_attn_gemm(
+                        qr_i8,
+                        qr_sc,
+                        lw.wq_b_w,
+                        lw.wq_b_s,
+                        out=db["q_i8"][:rows] if db is not None else None,
+                        out_scale=db["q_sc"][:rows] if db is not None else None,
+                    )
+                    q_i8, q_sc = run_sm120_q_rope_i8(
+                        q_i8.view(bsz, seqlen, half_h, cfg.head_dim),
+                        q_sc.view(bsz, seqlen, half_h, cfg.head_dim // 64) if attn_b64 else q_sc.view(bsz, seqlen),
+                        cos_s,
+                        sin_s,
+                        rope_dim=rd,
+                        act_mode="blk64_i8" if attn_b64 else "i8",
+                        prng_seed=ks._next_seed(),
+                        out_i8=db["q_rope_i8"][:1, :seqlen] if db is not None else None,
+                        out_sc=db["q_rope_sc"][:1, :seqlen] if db is not None else None,
+                        compiled=ks.q_rope_512_blk64 if (attn_b64 and ks.q_rope_512_blk64 is not None) else ks.q_rope_512,
+                    )
                 tmp_f32, tmp_amax, tmp_done = ks.ensure_sa_workspace(rows, half_h * cfg.head_dim)
                 attn_o_i8, attn_o_sc = run_sm120_nvfp4_sparse_attn_i8(
                     q_i8,
@@ -3595,7 +4447,7 @@ class DeepSeekV41FlashEp4Coordinator:
                     out=db["wo_a_i8"][:rows] if db is not None else None,
                     out_scale=db["wo_a_sc"][:rows] if db is not None else None,
                 )
-                own_y_i8, own_y_sc = ks.mxfp8_i8_to_i8(
+                own_y_i8, own_y_sc = ks.mxfp8_attn_gemm(
                     o_i8,
                     o_sc,
                     lw.wo_b_w,
@@ -3604,7 +4456,7 @@ class DeepSeekV41FlashEp4Coordinator:
                     out_scale=db["wo_b_sc"][:rows] if db is not None else None,
                 )
 
-                # Event-sync peer partial + P2P copy + 4xi8 SWAR add (ZERO stream.synchronize()!)
+                # Event-sync peer partial + P2P copy + SWAR add (ZERO stream.synchronize()!)
                 own_stream.wait_event(ev_done)
                 if use_dec:
                     py_on_own_i8 = self._m1_peer_p2p[lw.device]["y_attn_i8"][:rows]
@@ -3614,29 +4466,63 @@ class DeepSeekV41FlashEp4Coordinator:
                 else:
                     py_on_own_i8 = py_i8.to(device=lw.device, non_blocking=True)
                     py_on_own_sc = py_sc.to(device=lw.device, non_blocking=True)
-                ks.residual_add_i8(own_y_i8, own_y_sc, py_on_own_i8, py_on_own_sc, inplace=True)
+                if attn_b64 and ks.swar_weighted_sum_blk64 is not None:
+                    own_y_i8, own_y_sc = run_sm120_swar_weighted_sum_k_blk64_i8(
+                        torch.stack([own_y_i8, py_on_own_i8], dim=1),
+                        torch.stack([own_y_sc, py_on_own_sc], dim=1),
+                        act_mode="blk64_i8",
+                        out_mode="blk64_i8",
+                        prng_seed=ks._next_seed(),
+                        max_k=8,
+                        compiled=ks.swar_weighted_sum_blk64,
+                    )
+                else:
+                    ks.residual_add_i8(own_y_i8, own_y_sc, py_on_own_i8, py_on_own_sc, inplace=True)
                 return own_y_i8, own_y_sc
 
-            # Non-TP2 single-GPU attention path (100% zero-BF16 INT8 wire, zero alloc in decode!)
-            q_i8, q_sc = ks.mxfp8_i8_to_i8(
-                qr_i8,
-                qr_sc,
-                lw.wq_b_w,
-                lw.wq_b_s,
-                out=db["q_i8"][:rows] if db is not None else None,
-                out_scale=db["q_sc"][:rows] if db is not None else None,
-            )
-            q_i8, q_sc = run_sm120_q_rope_i8(
-                q_i8.view(bsz, seqlen, cfg.n_heads, cfg.head_dim),
-                q_sc.view(bsz, seqlen),
-                cos_s,
-                sin_s,
-                rope_dim=rd,
-                prng_seed=ks._next_seed(),
-                out_i8=db["q_rope_i8"][:1, :seqlen] if db is not None else None,
-                out_sc=db["q_rope_sc"][:1, :seqlen] if db is not None else None,
-                compiled=ks.q_rope_512,
-            )
+            # Non-TP2 single-GPU attention path (Pass #1 blk64_i8 + Pass #3 fused wq_b+q14_rope & wo_b+hc_post_blk64!)
+            if ks.fused_wq_b_qrope is not None:
+                q_i8, q_sc = run_sm120_mxfp8_gemm(
+                    ks.fused_wq_b_qrope,
+                    act_mode=ks.attn_wire_mode,
+                    out_mode="i8",
+                    a=qr_i8,
+                    a_scale=qr_sc,
+                    w_fp8=lw.wq_b_w,
+                    w_scale=lw.wq_b_s,
+                    epilogue="q14_rope",
+                    head_dim=cfg.head_dim,
+                    cos_i16=cos_s,
+                    sin_i16=sin_s,
+                    rope_dim=rd,
+                    prng_seed=ks._next_seed(),
+                    workspace=ks.workspace,
+                    out=db["q_rope_i8"][:1, :seqlen].view(rows, cfg.n_heads * cfg.head_dim) if db is not None else None,
+                    out_scale=db["q_rope_sc"][:1, :seqlen].view(rows, cfg.n_heads) if db is not None else None,
+                )
+                q_i8 = q_i8.view(bsz, seqlen, cfg.n_heads, cfg.head_dim)
+                q_sc = q_sc.view(bsz, seqlen, cfg.n_heads)
+            else:
+                q_i8, q_sc = ks.mxfp8_attn_gemm(
+                    qr_i8,
+                    qr_sc,
+                    lw.wq_b_w,
+                    lw.wq_b_s,
+                    out=db["q_i8"][:rows] if db is not None else None,
+                    out_scale=db["q_sc"][:rows] if db is not None else None,
+                )
+                q_i8, q_sc = run_sm120_q_rope_i8(
+                    q_i8.view(bsz, seqlen, cfg.n_heads, cfg.head_dim),
+                    q_sc.view(bsz, seqlen, cfg.n_heads, cfg.head_dim // 64) if attn_b64 else q_sc.view(bsz, seqlen),
+                    cos_s,
+                    sin_s,
+                    rope_dim=rd,
+                    act_mode="blk64_i8" if attn_b64 else "i8",
+                    prng_seed=ks._next_seed(),
+                    out_i8=db["q_rope_i8"][:1, :seqlen] if db is not None else None,
+                    out_sc=db["q_rope_sc"][:1, :seqlen] if db is not None else None,
+                    compiled=ks.q_rope_512_blk64 if (attn_b64 and ks.q_rope_512_blk64 is not None) else ks.q_rope_512,
+                )
             tmp_f32, tmp_amax, tmp_done = ks.ensure_sa_workspace(rows, cfg.n_heads * cfg.head_dim)
             attn_o_i8, attn_o_sc = run_sm120_nvfp4_sparse_attn_i8(
                 q_i8,
@@ -3667,7 +4553,32 @@ class DeepSeekV41FlashEp4Coordinator:
                 out=db["wo_a_i8"][:rows] if db is not None else None,
                 out_scale=db["wo_a_sc"][:rows] if db is not None else None,
             )
-            return ks.mxfp8_i8_to_i8(
+            if (
+                ks.fused_wo_b_hc_post is not None
+                and h_q is not None
+                and h_s is not None
+                and attn_post is not None
+                and attn_comb is not None
+            ):
+                run_sm120_mxfp8_gemm(
+                    ks.fused_wo_b_hc_post,
+                    act_mode=ks.attn_wire_mode,
+                    out_mode=ks.attn_wire_mode,
+                    a=o_i8,
+                    a_scale=o_sc,
+                    w_fp8=lw.wo_b_w,
+                    w_scale=lw.wo_b_s,
+                    epilogue="hc_post_blk64",
+                    h_q=h_q,
+                    h_s=h_s,
+                    post=attn_post,
+                    comb=attn_comb,
+                    inplace=True,
+                    prng_seed=ks._next_seed(),
+                    workspace=ks.workspace,
+                )
+                return None, None
+            return ks.mxfp8_attn_gemm(
                 o_i8,
                 o_sc,
                 lw.wo_b_w,
@@ -3693,6 +4604,9 @@ class DeepSeekV41FlashEp4Coordinator:
         shared_from_peer: bool,
         compute_stream: torch.cuda.Stream,
         active_expert_ids_cpu: Sequence[int] | None = None,
+        allow_cuda_graph: bool = True,
+        workspace: Sm120WireGemmWorkspace | None = None,
+        row_slice_offset: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, float]:
         ex = self.local_executors[rank]
         ks = self.kernels[ex.device]
@@ -3703,7 +4617,7 @@ class DeepSeekV41FlashEp4Coordinator:
 
         # Per-layer M=1 CUDA Graph fast path when rank's 96 experts for this layer are 100% VRAM-resident!
         gkey = (lw.layer_id, rank)
-        if self.use_cuda_graph and m_tok == 1 and ex.is_layer_vram_resident(lw.layer_id):
+        if allow_cuda_graph and self.use_cuda_graph and m_tok == 1 and row_slice_offset == 0 and ex.is_layer_vram_resident(lw.layer_id):
             rec = self._moe_graphs.get(gkey)
             if rec is None:
                 with torch.cuda.device(ex.device):
@@ -3790,12 +4704,15 @@ class DeepSeekV41FlashEp4Coordinator:
             return rec.y_i8, rec.y_sc, 0.0
 
         with torch.cuda.device(ex.device), torch.cuda.stream(compute_stream):
-            db_r = self._dec_bufs.get(ex.device) if m_tok <= _DEC_SCRATCH_MAX_M else None
+            lo_r = int(row_slice_offset)
+            hi_r = lo_r + m_tok
+            db_r = self._dec_bufs.get(ex.device) if hi_r <= _DEC_SCRATCH_MAX_M else None
+            ws_use = ks.workspace if workspace is None else workspace
             if with_shared:
-                sh_mid_o = db_r["sh_mid_i8"][:m_tok] if db_r is not None else None
-                sh_mid_s = db_r["sh_mid_sc"][:m_tok] if db_r is not None else None
-                sh_out_o = db_r["sh_out_i8"][:m_tok] if db_r is not None else None
-                sh_out_s = db_r["sh_out_sc"][:m_tok] if db_r is not None else None
+                sh_mid_o = db_r["sh_mid_i8"][lo_r:hi_r] if db_r is not None else None
+                sh_mid_s = db_r["sh_mid_sc"][lo_r:hi_r] if db_r is not None else None
+                sh_out_o = db_r["sh_out_i8"][lo_r:hi_r] if db_r is not None else None
+                sh_out_s = db_r["sh_out_sc"][lo_r:hi_r] if db_r is not None else None
                 if shared_from_peer:
                     assert lw.tp2_peer is not None
                     sh_i8, sh_sc = ks.shared_expert_i8(
@@ -3803,7 +4720,7 @@ class DeepSeekV41FlashEp4Coordinator:
                         lw.tp2_peer.shared_w3_w, lw.tp2_peer.shared_w3_s,
                         lw.tp2_peer.shared_w2_w, lw.tp2_peer.shared_w2_s,
                         mid_i8=sh_mid_o, mid_sc=sh_mid_s, out_i8=sh_out_o, out_sc=sh_out_s,
-                        prng_seed=sh_seed,
+                        prng_seed=sh_seed, workspace=ws_use,
                     )
                 else:
                     sh_i8, sh_sc = ks.shared_expert_i8(
@@ -3811,7 +4728,7 @@ class DeepSeekV41FlashEp4Coordinator:
                         lw.shared_w3_w, lw.shared_w3_s,
                         lw.shared_w2_w, lw.shared_w2_s,
                         mid_i8=sh_mid_o, mid_sc=sh_mid_s, out_i8=sh_out_o, out_sc=sh_out_s,
-                        prng_seed=sh_seed,
+                        prng_seed=sh_seed, workspace=ws_use,
                     )
             else:
                 sh_i8 = sh_sc = None
@@ -3826,6 +4743,8 @@ class DeepSeekV41FlashEp4Coordinator:
                 active_expert_ids_cpu=active_expert_ids_cpu,
                 allow_sync=(active_expert_ids_cpu is None),
                 compute_stream=compute_stream,
+                workspace=ws_use,
+                row_slice_offset=lo_r,
             )
             # Async DDR5->VRAM prefetch for next layer behind compute!
             nxt = lw.layer_id + 1
@@ -3876,6 +4795,219 @@ class DeepSeekV41FlashEp4Coordinator:
             )
             self._profiler.stop_gpu("router", ev_rt, owner_dev, cur_stream)
 
+            # 2. Pass #6: Model-Agnostic Dual-Microbatch Comm-Overlap via plan_microbatch_comm_overlap + execute_dual_microbatch_plan!
+            mb_plan = None
+            if self.microbatch_overlap and rows >= 2:
+                ep_st = self.ep_transport.stats()
+                rtt_s = (ep_st.ep_rtt_min_ms * 1e-3) if ep_st.ep_rtt_min_ms > 0.0 else 200e-6
+                link_bw_Bps = 2.5e9 if ep_st.dual_rail_enabled else 1.25e9
+                payload_bpt = cfg.dim + 4 + cfg.n_activated_experts * 8
+                mb_plan = plan_microbatch_comm_overlap(
+                    rows,
+                    rtt_s=rtt_s,
+                    payload_bytes_per_tok=payload_bpt,
+                    link_bw_Bps=link_bw_Bps,
+                    t_remote_per_tok_s=15e-6,
+                    t_local_base_s=180e-6,
+                    t_local_per_tok_s=20e-6,
+                )
+
+            if mb_plan is not None and mb_plan.num_microbatches == 2:
+                self._mb_dual_steps += 1
+                self._mb_overlap_hidden_ms += float(mb_plan.overlap_hidden_ms)
+                stream_a = self._mb_stream_a[owner_dev]
+                stream_b = self._mb_stream_b[owner_dev]
+                ev_rt_done = self._mb_ev_router[owner_dev]
+                ev_rt_done.record(cur_stream)
+                stream_a.wait_event(ev_rt_done)
+                stream_b.wait_event(ev_rt_done)
+
+                peer_has_shared = lw.tp2_peer is not None
+                peer_all_vram = self.local_executors[peer_rank].is_layer_vram_resident(lw.layer_id)
+                ks_peer = self.kernels[peer_dev]
+                (lo_a, _hi_a) = mb_plan.slices[0]
+
+                def _mb_dispatch_remote(lo: int, hi: int) -> Any:
+                    st_now = torch.cuda.current_stream(owner_dev)
+                    return self.ep_transport.dispatch_remote_async(  # type: ignore[union-attr]
+                        lw.layer_id,
+                        x_flat_i8[lo:hi].contiguous(),
+                        x_flat_sc[lo:hi].contiguous(),
+                        indices[lo:hi].contiguous(),
+                        weights[lo:hi].contiguous(),
+                        compute_stream=st_now,
+                        target_device=owner_dev,
+                    )
+
+                def _mb_run_local(lo: int, hi: int) -> tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.cuda.Event]:
+                    is_a = (lo == lo_a)
+                    st_now = torch.cuda.current_stream(owner_dev)
+                    p_stream = self._mb_peer_stream_a[peer_dev] if is_a else self._mb_peer_stream_b[peer_dev]
+                    ev_in = self._mb_ev_in_a[owner_dev] if is_a else self._mb_ev_in_b[owner_dev]
+                    ev_pd = self._mb_ev_peer_done_a[peer_dev] if is_a else self._mb_ev_peer_done_b[peer_dev]
+                    ws_own = ks_owner.workspace if is_a else ks_owner.workspace_mb_b
+                    ws_peer = ks_peer.workspace if is_a else ks_peer.workspace_mb_b
+                    ev_in.record(st_now)
+
+                    x_sl = x_flat_i8[lo:hi]
+                    xsc_sl = x_flat_sc[lo:hi]
+                    idx_sl = indices[lo:hi]
+                    w_sl = weights[lo:hi]
+
+                    def _launch_peer_sl() -> tuple[torch.Tensor, torch.Tensor, float]:
+                        with allow_compiler_frontend("deepseek_ep4.coord_peer_rank_mb"), torch.cuda.device(peer_dev), torch.cuda.stream(p_stream):
+                            p_stream.wait_event(ev_in)
+                            if use_dec:
+                                pp = self._m1_peer_p2p[peer_dev]
+                                px = pp["x_i8"][lo:hi]
+                                psc = pp["x_sc"][lo:hi]
+                                pidx = pp["idx"][lo:hi]
+                                pw = pp["w"][lo:hi]
+                                px.copy_(x_sl, non_blocking=True)
+                                psc.copy_(xsc_sl, non_blocking=True)
+                                pidx.copy_(idx_sl, non_blocking=True)
+                                pw.copy_(w_sl, non_blocking=True)
+                            else:
+                                px = x_sl.to(device=peer_dev, non_blocking=True)
+                                psc = xsc_sl.to(device=peer_dev, non_blocking=True)
+                                pidx = idx_sl.to(device=peer_dev, non_blocking=True)
+                                pw = w_sl.to(device=peer_dev, non_blocking=True)
+                            py_i8, py_sc, p_miss = self._run_rank_moe_maybe_graph(
+                                lw,
+                                peer_rank,
+                                px,
+                                psc,
+                                pidx,
+                                pw,
+                                with_shared=peer_has_shared,
+                                shared_from_peer=True,
+                                compute_stream=p_stream,
+                                allow_cuda_graph=False,
+                                workspace=ws_peer,
+                                row_slice_offset=lo if use_dec else 0,
+                            )
+                            ev_pd.record(p_stream)
+                            return py_i8, py_sc, p_miss
+
+                    if peer_all_vram:
+                        yp_i8, yp_sc, p_miss_ms = _launch_peer_sl()
+                        yo_i8, yo_sc, o_miss_ms = self._run_rank_moe_maybe_graph(
+                            lw,
+                            owner_rank,
+                            x_sl,
+                            xsc_sl,
+                            idx_sl,
+                            w_sl,
+                            with_shared=True,
+                            shared_from_peer=False,
+                            compute_stream=st_now,
+                            allow_cuda_graph=False,
+                            workspace=ws_own,
+                            row_slice_offset=lo if use_dec else 0,
+                        )
+                    else:
+                        self._peer_worker.submit(_launch_peer_sl)
+                        yo_i8, yo_sc, o_miss_ms = self._run_rank_moe_maybe_graph(
+                            lw,
+                            owner_rank,
+                            x_sl,
+                            xsc_sl,
+                            idx_sl,
+                            w_sl,
+                            with_shared=True,
+                            shared_from_peer=False,
+                            compute_stream=st_now,
+                            allow_cuda_graph=False,
+                            workspace=ws_own,
+                            row_slice_offset=lo if use_dec else 0,
+                        )
+                        yp_i8, yp_sc, p_miss_ms = self._peer_worker.wait()
+                    self._profiler.add_host_ms("moe_miss", o_miss_ms + p_miss_ms)
+                    return lo, hi, yo_i8, yo_sc, yp_i8, yp_sc, ev_pd
+
+                def _mb_wait_remote(req: Any) -> tuple[bool, torch.Tensor | None, torch.Tensor | None]:
+                    st_now = torch.cuda.current_stream(owner_dev)
+                    t_w0 = time.perf_counter()
+                    yr_i8, yr_sc = req.wait(target_device=owner_dev, compute_stream=st_now)
+                    self._profiler.add_host_ms("ep4_wait", (time.perf_counter() - t_w0) * 1000.0)
+                    return bool(req.has_output), yr_i8, yr_sc
+
+                def _mb_combine(
+                    loc_t: tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.cuda.Event],
+                    rem_t: tuple[bool, torch.Tensor | None, torch.Tensor | None],
+                ) -> tuple[torch.Tensor, torch.Tensor]:
+                    lo, hi, yo_i8, yo_sc, yp_i8, yp_sc, ev_pd = loc_t
+                    has_rem, yr_i8, yr_sc = rem_t
+                    st_now = torch.cuda.current_stream(owner_dev)
+                    is_a = (lo == lo_a)
+                    ev_done = self._mb_ev_done_a[owner_dev] if is_a else self._mb_ev_done_b[owner_dev]
+                    if db_own is not None:
+                        cxq = db_own["comb_xq"][lo:hi]
+                        cxsc = db_own["comb_xsc"][lo:hi]
+                        cxq[:, 0].copy_(yo_i8, non_blocking=True)
+                        cxsc[:, 0].copy_(yo_sc, non_blocking=True)
+                        k_act = 1
+                        if yp_i8 is not None and yp_sc is not None:
+                            st_now.wait_event(ev_pd)
+                            cxq[:, k_act].copy_(yp_i8, non_blocking=True)
+                            cxsc[:, k_act].copy_(yp_sc, non_blocking=True)
+                            k_act += 1
+                        if has_rem and yr_i8 is not None and yr_sc is not None:
+                            cxq[:, k_act].copy_(yr_i8, non_blocking=True)
+                            cxsc[:, k_act].copy_(yr_sc, non_blocking=True)
+                            k_act += 1
+                        out_q_sl = db_own["comb_out_q"][lo:hi]
+                        out_sc_sl = db_own["comb_out_sc"][lo:hi]
+                        if k_act == 1:
+                            out_q_sl.copy_(yo_i8, non_blocking=True)
+                            out_sc_sl.copy_(yo_sc, non_blocking=True)
+                            res_q, res_sc = out_q_sl, out_sc_sl
+                        else:
+                            res_q, res_sc = run_sm120_swar_weighted_sum_k_i8(
+                                cxq[:, :k_act],
+                                cxsc[:, :k_act],
+                                prng_seed=ks_owner._next_seed(),
+                                max_k=8,
+                                out_q=out_q_sl,
+                                out_sc=out_sc_sl,
+                                compiled=ks_owner.swar_weighted_sum_i8,
+                            )
+                    else:
+                        partials: list[tuple[torch.Tensor, torch.Tensor]] = [(yo_i8, yo_sc)]
+                        if yp_i8 is not None and yp_sc is not None:
+                            st_now.wait_event(ev_pd)
+                            partials.append((yp_i8.to(device=owner_dev, non_blocking=True), yp_sc.to(device=owner_dev, non_blocking=True)))
+                        if has_rem and yr_i8 is not None and yr_sc is not None:
+                            partials.append((yr_i8, yr_sc))
+                        res_q, res_sc = ks_owner.weighted_sum_k_i8(partials)
+                    ev_done.record(st_now)
+                    return res_q, res_sc
+
+                def _mb_concat(parts: tuple[tuple[torch.Tensor, torch.Tensor], ...]) -> tuple[torch.Tensor, torch.Tensor]:
+                    cur_stream.wait_event(self._mb_ev_done_a[owner_dev])
+                    cur_stream.wait_event(self._mb_ev_done_b[owner_dev])
+                    if db_own is not None:
+                        return db_own["comb_out_q"][:rows], db_own["comb_out_sc"][:rows]
+                    return (
+                        torch.cat([p[0] for p in parts], dim=0).contiguous(),
+                        torch.cat([p[1] for p in parts], dim=0).contiguous(),
+                    )
+
+                ev_mb = self._profiler.start_gpu(owner_dev, cur_stream)
+                y_moe_i8, y_moe_sc = execute_dual_microbatch_plan(
+                    mb_plan,
+                    dispatch_remote_fn=_mb_dispatch_remote,
+                    run_local_fn=_mb_run_local,
+                    wait_remote_fn=_mb_wait_remote,
+                    combine_fn=_mb_combine,
+                    concat_fn=_mb_concat,
+                    stream_a=stream_a,
+                    stream_b=stream_b,
+                )
+                self._profiler.stop_gpu("moe_local", ev_mb, owner_dev, cur_stream)
+                return y_moe_i8, y_moe_sc
+
+            self._mb_single_steps += 1
             # 2. IMMEDIATELY dispatch compact INT8 wire (~5 KB/tok) via C busy-poll pthread BEFORE local compute!
             # For M=1, C H2D lands ws-1 combine output directly into combine slot 2 (zero extra GPU copy!).
             rem_dst_i8 = db_own["comb_xq"][:1, 2] if (rows == 1 and db_own is not None) else None
@@ -4057,8 +5189,9 @@ class DeepSeekV41FlashEp4Coordinator:
                     h_q, h_s = self._run_engram_raw_blk64(lw, h_q, h_s, raw_pair)
                     self._profiler.stop_gpu("engram", ev_en, lw.device, cur_stream)
 
-                # Attention sub-block: single-launch fused hc_mix_pre_norm -> INT8 Attn -> in-place hc_post_blk64_i8!
+                # Attention sub-block: single-launch fused hc_mix_pre_norm (blk64_i8 when enabled) -> Attn -> hc_post_blk64_i8 (or fused wo_b+hc_post)!
                 ev_hc1 = self._profiler.start_gpu(lw.device, cur_stream)
+                attn_b64 = ks.use_blk64_wires
                 x_attn_i8, x_attn_sc, attn_pre, attn_post, attn_comb = run_sm120_hc_mix_pre_norm(
                     h_q,
                     h_s,
@@ -4071,32 +5204,45 @@ class DeepSeekV41FlashEp4Coordinator:
                     sinkhorn_iters=self.cfg.hc_sinkhorn_iters,
                     norm_eps=self.cfg.norm_eps,
                     hc_eps=self.cfg.hc_eps,
+                    out_mode="blk64_i8" if attn_b64 else "i8",
                     prng_seed=ks._next_seed(),
                     x_i8=db["hc_x_i8"][:1, :seqlen] if db is not None else None,
-                    x_sc=db["hc_x_sc"][:1, :seqlen] if db is not None else None,
+                    x_sc=db["hc_x_attn_sc"][:1, :seqlen] if db is not None else None,
                     pre_out=db["hc_pre_a"][:1, :seqlen] if db is not None else None,
                     post_out=db["hc_post"][:1, :seqlen] if db is not None else None,
                     comb_out=db["hc_comb"][:1, :seqlen] if db is not None else None,
-                    compiled=ks.hc_mix_pre_norm,
+                    compiled=ks.hc_mix_pre_norm_blk64 if (attn_b64 and ks.hc_mix_pre_norm_blk64 is not None) else ks.hc_mix_pre_norm,
                 )
                 self._profiler.stop_gpu("hc_norm", ev_hc1, lw.device, cur_stream)
 
                 ev_at = self._profiler.start_gpu(lw.device, cur_stream)
-                y_attn_i8, y_attn_sc = self._run_attention_i8(lw, x_attn_i8, x_attn_sc, start_pos)
+                y_attn_i8, y_attn_sc = self._run_attention_i8(
+                    lw,
+                    x_attn_i8,
+                    x_attn_sc,
+                    start_pos,
+                    h_q=h_q,
+                    h_s=h_s,
+                    attn_post=attn_post,
+                    attn_comb=attn_comb,
+                )
                 self._profiler.stop_gpu("attn", ev_at, lw.device, cur_stream)
 
                 ev_hc2 = self._profiler.start_gpu(lw.device, cur_stream)
-                h_q, h_s = run_sm120_hc_post_blk64_i8(
-                    y_attn_i8,
-                    y_attn_sc,
-                    h_q,
-                    h_s,
-                    attn_post,
-                    attn_comb,
-                    inplace=True,
-                    prng_seed=ks._next_seed(),
-                    compiled=ks.hc_post_blk64,
-                )
+                if y_attn_i8 is not None and y_attn_sc is not None:
+                    y_is_b64 = y_attn_sc.dtype == torch.uint8
+                    h_q, h_s = run_sm120_hc_post_blk64_i8(
+                        y_attn_i8,
+                        y_attn_sc,
+                        h_q,
+                        h_s,
+                        attn_post,
+                        attn_comb,
+                        act_mode="blk64_i8" if y_is_b64 else "i8",
+                        inplace=True,
+                        prng_seed=ks._next_seed(),
+                        compiled=ks.hc_post_blk64_from_blk64 if (y_is_b64 and ks.hc_post_blk64_from_blk64 is not None) else ks.hc_post_blk64,
+                    )
 
                 # EP=4 MoE sub-block: single-launch fused hc_mix_pre_norm -> Router + EP4 MoE -> in-place hc_post_blk64_i8!
                 x_ffn_i8, x_ffn_sc, ffn_pre, ffn_post, ffn_comb = run_sm120_hc_mix_pre_norm(
@@ -4532,6 +5678,15 @@ class DeepSeekV41FlashEp4Coordinator:
             "phase3_codec": phase3_name,
             "sub4_copacked": any(ks.sub4_copacked for ks in self.kernels.values()),
             "c_transport_enabled": bool(self.ep_transport.stats().c_transport_enabled),
+            "blk64_wires_enabled": self.use_blk64_wires,
+            "fusion_pass_enabled": self.use_fusion_pass,
+            "fusion_launches_saved_per_layer": int(self.attn_fusion_plan.launches_saved) if self.use_fusion_pass else 0,
+            "fusion_barriers_eliminated_per_layer": int(self.attn_fusion_plan.barriers_eliminated),
+            "use_tma_ws": self.use_tma_ws,
+            "microbatch_overlap_enabled": self.microbatch_overlap,
+            "dual_microbatch_steps": self._mb_dual_steps,
+            "single_microbatch_steps": self._mb_single_steps,
+            "microbatch_overlap_hidden_ms": round(self._mb_overlap_hidden_ms, 3),
             "use_fwht64": self.use_fwht64 if self.weight_mode == "sm120_sub4" else False,
             "layer0_mode": self.layer0_mode if self.weight_mode == "sm120_sub4" else "mxfp4_native",
             "dspark_enabled": use_dspark,
@@ -4865,16 +6020,33 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--sub4-codec",
         type=str,
-        choices=(
-            "lut3b",
-            "lut2b",
-            "trit5_mr2x2",
-            "swar_tans_mr2x2",
-            "trit5_sparse_outlier",
-            "lut2b_sparse_outlier",
-        ),
+        choices=_ALL_SUB4_CODECS,
         default=None,
         help="Phase-3 sub-4-bit codec for sm120_sub4 (default: derived from --sub4-bits).",
+    )
+    p.add_argument(
+        "--blk64-wires",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable Pass #1 block-64 INT8+UE8M0 activation wires (default: auto when supported by sm120_tc_jit).",
+    )
+    p.add_argument(
+        "--fusion-pass",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable Pass #3 compiler-driven horizontal & epilogue fusion (default: auto when supported).",
+    )
+    p.add_argument(
+        "--tma-ws",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable Pass #4 SM 120 TMA + warp-specialized weight pipeline (default: auto on copacked sub4).",
+    )
+    p.add_argument(
+        "--microbatch-overlap",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Pass #6 model-agnostic dual-microbatch EP=4 comm-overlap on 2 CUDA streams.",
     )
     p.add_argument(
         "--fwht64",
@@ -4942,6 +6114,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default="sm120_sub4",
         help="Weight format for DSpark MTP experts (default: VRAM-resident sm120_sub4).",
     )
+    p.add_argument(
+        "--dspark-sub4-codec",
+        type=str,
+        choices=_ALL_SUB4_CODECS,
+        default=None,
+        help="Sub-4 codec for DSpark MTP experts (default: matches --sub4-codec or trit5_sparse_outlier).",
+    )
     p.add_argument("--dspark-confidence-threshold", type=float, default=None)
     p.add_argument("--devices", type=str, default="0,1")
     p.add_argument("--vram-expert-gb", type=float, default=20.0, help="Per-GPU VRAM budget on ws-2 (GiB).")
@@ -4981,7 +6160,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.fwht64 is None:
         use_fwht64 = bool(
             args.weight_mode == "sm120_sub4"
-            and args.sub4_codec in ("trit5_mr2x2", "swar_tans_mr2x2", "trit5_sparse_outlier", "lut2b_sparse_outlier")
+            and args.sub4_codec in _PHASE3_ROTATED_CODECS
         )
     else:
         use_fwht64 = bool(args.fwht64)
@@ -5005,6 +6184,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             ram_expert_gb=args.ws1_ram_expert_gb,
             aot_cache_dir=args.ws1_aot_cache_dir,
             preload_experts=bool(args.preload_experts),
+            use_blk64_wires=args.blk64_wires,
+            use_tma_ws=args.tma_ws,
             connect_timeout_s=args.connect_timeout,
             transport_only=bool(args.transport_only),
         ) as worker:
@@ -5040,6 +6221,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "--ws1-ram-expert-gb",
             str(args.ws1_ram_expert_gb),
         ]
+        if args.blk64_wires is not None:
+            w_args.append("--blk64-wires" if args.blk64_wires else "--no-blk64-wires")
+        if args.tma_ws is not None:
+            w_args.append("--tma-ws" if args.tma_ws else "--no-tma-ws")
         if args.sub4_codec is not None:
             w_args.extend(["--sub4-codec", args.sub4_codec])
         if args.dual_rail:
@@ -5081,7 +6266,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         use_dspark=bool(args.dspark),
         dspark_ram_offload=bool(args.dspark_ram_offload),
         dspark_weight_mode=args.dspark_weight_mode,
+        dspark_sub4_codec=args.dspark_sub4_codec,
         dspark_confidence_threshold=args.dspark_confidence_threshold,
+        use_blk64_wires=args.blk64_wires,
+        use_fusion_pass=args.fusion_pass,
+        use_tma_ws=args.tma_ws,
+        microbatch_overlap=bool(args.microbatch_overlap),
         vram_expert_gb=args.vram_expert_gb,
         ram_expert_gb=args.ram_expert_gb,
         engram_io_backend=args.engram_io_backend,

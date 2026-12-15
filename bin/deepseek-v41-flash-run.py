@@ -67,6 +67,12 @@ from mesh_compiler.engram_ssd_offload import (
     EngramSafetensors1214Prefetcher,
     EngramSafetensors1214Store,
 )
+from mesh_compiler.sm120_compiler_passes import (
+    FusedEpilogueGemm,
+    FusedHorizontalGemm,
+    FusionPassResult,
+    run_sm120_fusion_pass,
+)
 from mesh_compiler.sm120_jit_codegen import (
     Sm120CompiledKernel,
     Sm120JitKernelSource,
@@ -88,6 +94,7 @@ from mesh_compiler.sm120_jit_codegen import (
     emit_sm120_swar_i8_rmsnorm_wire_cuda,
     emit_sm120_swar_i8_swiglu_wire_cuda,
     emit_sm120_swar_i8_weighted_sum_k_cuda,
+    emit_sm120_swar_rmsnorm_blk64_cuda,
     get_default_sm120_jit_cache,
     precompute_rope_q14_tables,
     quantize_per_channel_i8,
@@ -102,6 +109,7 @@ from mesh_compiler.sm120_jit_codegen import (
     run_sm120_nvfp4_sparse_attn_i8,
     run_sm120_q_rope_i8,
     run_sm120_quant_blk64_i8,
+    run_sm120_swar_rmsnorm_blk64,
 )
 from mesh_compiler.sm120_moe_offload import (
     GpuMoESlabInfo,
@@ -109,6 +117,7 @@ from mesh_compiler.sm120_moe_offload import (
     Safetensors1214MoECacheStats,
     require_sm120_cuda,
 )
+import mesh_compiler.sm120_tc_jit as _sm120_tc_jit_mod
 from mesh_compiler.sm120_tc_jit import (
     Sm120WireGemmWorkspace,
     audit_sm120_ptx_zero_dequant,
@@ -125,6 +134,11 @@ from mesh_compiler.sm120_tc_jit import (
     run_sm120_moe_grouped_w2_reduce,
     run_sm120_mxfp8_gemm,
 )
+from mesh_compiler.tile_morphism_ir import (
+    WireFormat,
+    WireOpKind,
+    WireOpNode,
+)
 
 WeightMode = Literal["mxfp4_native", "sm120_sub4"]
 MoEIoBackend = Literal["io_uring", "pread"]
@@ -136,11 +150,20 @@ Sub4CodecName = Literal[
     "swar_tans_mr2x2",
     "trit5_sparse_outlier",
     "lut2b_sparse_outlier",
+    "bitplane_ternary_sparse_outlier",
+    "bitplane_ternary",
 ]
 Layer0Mode = Literal["mxfp4_native", "lut3b", "same"]
 
 _PHASE3_ROTATED_CODECS: frozenset[str] = frozenset(
-    {"trit5_mr2x2", "swar_tans_mr2x2", "trit5_sparse_outlier", "lut2b_sparse_outlier"}
+    {
+        "trit5_mr2x2",
+        "swar_tans_mr2x2",
+        "trit5_sparse_outlier",
+        "lut2b_sparse_outlier",
+        "bitplane_ternary_sparse_outlier",
+        "bitplane_ternary",
+    }
 )
 _ALL_SUB4_CODECS: tuple[str, ...] = (
     "lut3b",
@@ -149,6 +172,43 @@ _ALL_SUB4_CODECS: tuple[str, ...] = (
     "swar_tans_mr2x2",
     "trit5_sparse_outlier",
     "lut2b_sparse_outlier",
+    "bitplane_ternary_sparse_outlier",
+    "bitplane_ternary",
+)
+
+_EMIT_MXFP8_PARAMS = inspect.signature(emit_sm120_mxfp8_gemm_cuda).parameters
+_RUN_MXFP8_PARAMS = inspect.signature(run_sm120_mxfp8_gemm).parameters
+_EMIT_FUSED_W13_PARAMS = inspect.signature(emit_sm120_moe_fused_w13_swiglu_cuda).parameters
+_RUN_FUSED_W13_PARAMS = inspect.signature(run_sm120_moe_fused_w13_swiglu).parameters
+_EMIT_GROUPED_W13_PARAMS = inspect.signature(emit_sm120_moe_grouped_w13_swiglu_cuda).parameters
+_RUN_GROUPED_W13_PARAMS = inspect.signature(run_sm120_moe_grouped_w13_swiglu).parameters
+_EMIT_GROUPED_W2_PARAMS = inspect.signature(emit_sm120_moe_grouped_w2_reduce_cuda).parameters
+_RUN_GROUPED_W2_PARAMS = inspect.signature(run_sm120_moe_grouped_w2_reduce).parameters
+
+_TC_MXFP8_HAS_BLK64: bool = (
+    "blk64_i8" in str(_EMIT_MXFP8_PARAMS.get("out_mode", ""))
+    and "blk64_i8" in str(_EMIT_MXFP8_PARAMS.get("act_mode", ""))
+)
+_TC_MOE_HAS_BLK64: bool = (
+    "blk64_i8" in str(_EMIT_GROUPED_W13_PARAMS.get("out_mode", ""))
+    and "blk64_i8" in str(_EMIT_GROUPED_W13_PARAMS.get("act_mode", ""))
+    and "blk64_i8" in str(_EMIT_GROUPED_W2_PARAMS.get("act_mode", ""))
+    and "blk64_i8" in str(_EMIT_GROUPED_W2_PARAMS.get("out_mode", ""))
+)
+_TC_FUSED_W13_HAS_BLK64: bool = (
+    "blk64_i8" in str(_EMIT_FUSED_W13_PARAMS.get("act_mode", ""))
+    and "blk64_i8" in str(_EMIT_FUSED_W13_PARAMS.get("out_mode", ""))
+)
+_TC_MXFP8_HAS_EPILOGUE: bool = "epilogue" in _EMIT_MXFP8_PARAMS and "epilogue" in _RUN_MXFP8_PARAMS
+_TC_W2_HAS_EPILOGUE: bool = "epilogue" in _EMIT_GROUPED_W2_PARAMS and "epilogue" in _RUN_GROUPED_W2_PARAMS
+_TC_MXFP8_HAS_TMA_WS: bool = "use_tma_ws" in _EMIT_MXFP8_PARAMS
+_TC_SUB4_HAS_TMA_WS: bool = (
+    "use_tma_ws" in _EMIT_GROUPED_W13_PARAMS and "use_tma_ws" in _EMIT_GROUPED_W2_PARAMS
+)
+_TC_FUSED_W13_HAS_TMA_WS: bool = "use_tma_ws" in _EMIT_FUSED_W13_PARAMS
+_TC_HAS_FUSED_DUAL_GEMM: bool = (
+    hasattr(_sm120_tc_jit_mod, "emit_sm120_mxfp8_fused_dual_gemm_cuda")
+    and hasattr(_sm120_tc_jit_mod, "run_sm120_mxfp8_fused_dual_gemm")
 )
 
 FP8_BLOCK_SIZE = 32
@@ -697,6 +757,26 @@ class _DeviceKernelSuite:
     # Reusable tiny GPU scratch buffers
     dst_slot_buf: torch.Tensor
     q16_scale_buf: torch.Tensor
+    # Pass #1 blk64_i8 + Pass #3 fused kernels (compiled when enabled by fusion_plan / use_blk64_wires)
+    mxfp8_blk64_to_blk64: Sm120CompiledKernel | None = None
+    mxfp8_wo_a_i8_to_blk64: Sm120CompiledKernel | None = None
+    fused_wq_a_wkv: Sm120CompiledKernel | None = None
+    fused_wq_a_wkv_ep2: str = "none"
+    fused_wkv_kvnorm: Sm120CompiledKernel | None = None
+    fused_wq_b_qrope: Sm120CompiledKernel | None = None
+    fused_wo_b_hc_post: Sm120CompiledKernel | None = None
+    moe_grouped_w2_mxfp4_hc: Sm120CompiledKernel | None = None
+    moe_grouped_w2_sub4_hc: Sm120CompiledKernel | None = None
+    moe_grouped_w2_prot_sub4_hc: Sm120CompiledKernel | None = None
+    hc_mix_pre_norm_blk64: Sm120CompiledKernel | None = None
+    hc_post_blk64_from_blk64: Sm120CompiledKernel | None = None
+    swar_rmsnorm_blk64_q: Sm120CompiledKernel | None = None
+    kv_norm_rope_nvfp4_blk64: Sm120CompiledKernel | None = None
+    q_rope_blk64_attn: Sm120CompiledKernel | None = None
+    q_rope_blk64_idx: Sm120CompiledKernel | None = None
+    moe_router_blk64: Sm120CompiledKernel | None = None
+    compressor_blk64_by_ratio: dict[int, Sm120CompiledKernel] | None = None
+    indexer_blk64: Sm120CompiledKernel | None = None
     # Legacy bf16-mode kernels (only compiled if kv_cache_mode="bf16")
     mxfp8_i8_to_bf16: Sm120CompiledKernel | None = None
     mxfp8_wo_a_bf16_to_i8: Sm120CompiledKernel | None = None
@@ -961,6 +1041,80 @@ def _grouped_moe_emitter_accepts_copacked(fn: Any) -> bool:
     return "copacked" in inspect.signature(fn).parameters
 
 
+def _build_run_layer_fusion_plan(
+    cfg: DeepSeekV41Flash1214Config,
+    *,
+    enable_blk64: bool,
+    enable_horizontal: bool = True,
+    enable_epilogue: bool = True,
+) -> FusionPassResult:
+    """Build full layer (Attention + FFN) ``WireOpNode`` DAG and run compiler Pass #1 + Pass #3."""
+    wf_init = WireFormat.BLK64_I8_UE8M0 if enable_blk64 else WireFormat.ROW_I8_F32
+    nodes = [
+        WireOpNode(
+            op_id="wq_a", kind=WireOpKind.GEMM, inputs=("x_attn",), outputs=("qr_raw",),
+            m=1, n=cfg.q_lora_rank, k=cfg.dim, input_wire_format=wf_init, output_wire_format=WireFormat.ROW_I8_F32,
+            weight_codec="mxfp8", weight_id="attn.wq_a",
+        ),
+        WireOpNode(
+            op_id="q_norm", kind=WireOpKind.NORM, inputs=("qr_raw",), outputs=("qr_norm",),
+            m=1, n=cfg.q_lora_rank, k=cfg.q_lora_rank, input_wire_format=WireFormat.ROW_I8_F32, output_wire_format=WireFormat.ROW_I8_F32,
+        ),
+        WireOpNode(
+            op_id="wkv", kind=WireOpKind.GEMM, inputs=("x_attn",), outputs=("kv_raw",),
+            m=1, n=cfg.head_dim, k=cfg.dim, input_wire_format=wf_init, output_wire_format=WireFormat.ROW_I8_F32,
+            weight_codec="mxfp8", weight_id="attn.wkv",
+        ),
+        WireOpNode(
+            op_id="kv_norm_rope", kind=WireOpKind.KV_NORM_ROPE_PACK, inputs=("kv_raw",), outputs=("kv_nvfp4",),
+            m=1, n=cfg.head_dim, k=cfg.head_dim, input_wire_format=WireFormat.ROW_I8_F32, output_wire_format=WireFormat.BLK16_NVFP4,
+            can_fuse_epilogue=bool(enable_epilogue), attrs=(("head_dim", cfg.head_dim),),
+        ),
+        WireOpNode(
+            op_id="wq_b", kind=WireOpKind.GEMM, inputs=("qr_norm",), outputs=("q_raw",),
+            m=1, n=cfg.n_heads * cfg.head_dim, k=cfg.q_lora_rank, h_q=cfg.n_heads,
+            input_wire_format=wf_init, output_wire_format=WireFormat.ROW_I8_F32, weight_codec="mxfp8", weight_id="attn.wq_b",
+        ),
+        WireOpNode(
+            op_id="q_rope", kind=WireOpKind.ROPE, inputs=("q_raw",), outputs=("q_rope",),
+            m=1, n=cfg.n_heads * cfg.head_dim, k=cfg.n_heads * cfg.head_dim, h_q=cfg.n_heads,
+            input_wire_format=WireFormat.ROW_I8_F32, output_wire_format=WireFormat.ROW_I8_F32,
+            can_fuse_epilogue=bool(enable_epilogue), attrs=(("head_dim", cfg.head_dim), ("q_sc_per_head", True)),
+        ),
+        WireOpNode(
+            op_id="wo_a", kind=WireOpKind.GEMM, inputs=("attn_o",), outputs=("o_mid",),
+            m=1, n=cfg.o_groups * cfg.o_lora_rank, k=cfg.n_heads * cfg.head_dim,
+            input_wire_format=WireFormat.ROW_I8_F32, output_wire_format=WireFormat.ROW_I8_F32, weight_codec="mxfp8", weight_id="attn.wo_a",
+        ),
+        WireOpNode(
+            op_id="wo_b", kind=WireOpKind.GEMM, inputs=("o_mid",), outputs=("y_attn",),
+            m=1, n=cfg.dim, k=cfg.o_groups * cfg.o_lora_rank,
+            input_wire_format=wf_init, output_wire_format=WireFormat.ROW_I8_F32, weight_codec="mxfp8", weight_id="attn.wo_b",
+        ),
+        WireOpNode(
+            op_id="hc_post_attn", kind=WireOpKind.HC_POST, inputs=("y_attn", "h_stream"), outputs=("h_stream_1",),
+            m=1, n=cfg.dim, k=cfg.dim, input_wire_format=WireFormat.ROW_I8_F32, output_wire_format=WireFormat.BLK64_I8_UE8M0,
+            can_fuse_epilogue=bool(enable_epilogue),
+        ),
+        WireOpNode(
+            op_id="grouped_w13", kind=WireOpKind.GROUPED_MOE_W13, inputs=("x_ffn",), outputs=("moe_mid",),
+            m=1, n=cfg.moe_inter_dim, k=cfg.dim, input_wire_format=wf_init, output_wire_format=WireFormat.ROW_I8_F32,
+            weight_codec="sub4", weight_id="ffn.w13",
+        ),
+        WireOpNode(
+            op_id="grouped_w2", kind=WireOpKind.GROUPED_MOE_W2, inputs=("moe_mid",), outputs=("y_moe",),
+            m=1, n=cfg.dim, k=cfg.moe_inter_dim, input_wire_format=wf_init, output_wire_format=WireFormat.ROW_I8_F32,
+            weight_codec="sub4", weight_id="ffn.w2",
+        ),
+        WireOpNode(
+            op_id="hc_post_ffn", kind=WireOpKind.HC_POST, inputs=("y_moe", "h_stream_1"), outputs=("h_stream_2",),
+            m=1, n=cfg.dim, k=cfg.dim, input_wire_format=WireFormat.ROW_I8_F32, output_wire_format=WireFormat.BLK64_I8_UE8M0,
+            can_fuse_epilogue=bool(enable_epilogue),
+        ),
+    ]
+    return run_sm120_fusion_pass(nodes, promote_block64=enable_blk64)
+
+
 class DeepSeekV41Flash1214Runner:
     """Full 40-layer DeepSeek-V4.1-Flash-1214 100% compiler-emitted zero-float-dequant SM 120 engine."""
 
@@ -994,6 +1148,9 @@ class DeepSeekV41Flash1214Runner:
         preload_experts: bool = False,
         cuda_graph: bool = False,
         profile_breakdown: bool = False,
+        use_blk64_wires: bool | None = None,
+        use_fusion_pass: bool | None = None,
+        use_tma_ws: bool | None = None,
         max_seq_len: int = 2048,
         max_batch_size: int = 1,
         layer_range: tuple[int, int] | None = None,
@@ -1060,6 +1217,30 @@ class DeepSeekV41Flash1214Runner:
         self.preload_experts_enabled = bool(preload_experts)
         self.cuda_graph_enabled = bool(cuda_graph)
         self.profile_breakdown_enabled = bool(profile_breakdown)
+        tc_full_blk64 = _TC_MXFP8_HAS_BLK64 and _TC_MOE_HAS_BLK64 and _TC_FUSED_W13_HAS_BLK64
+        if use_blk64_wires is True and not tc_full_blk64:
+            raise NotImplementedError(
+                "--blk64-wires explicitly requested, but sm120_tc_jit does not support full blk64_i8 wires yet."
+            )
+        self.use_blk64_wires: bool = tc_full_blk64 if use_blk64_wires is None else bool(use_blk64_wires)
+        self.wire_mode: Literal["i8", "blk64_i8"] = "blk64_i8" if self.use_blk64_wires else "i8"
+        tc_can_fuse = _TC_MXFP8_HAS_EPILOGUE or _TC_HAS_FUSED_DUAL_GEMM or _TC_W2_HAS_EPILOGUE
+        if use_fusion_pass is True and not tc_can_fuse:
+            raise NotImplementedError(
+                "--fusion-pass explicitly requested, but sm120_tc_jit does not expose epilogue/dual-GEMM fusion yet."
+            )
+        self.use_fusion_pass: bool = tc_can_fuse if use_fusion_pass is None else bool(use_fusion_pass)
+        if use_tma_ws is True and not (_TC_MXFP8_HAS_TMA_WS or _TC_SUB4_HAS_TMA_WS):
+            raise NotImplementedError(
+                "--tma-ws explicitly requested, but sm120_tc_jit does not support use_tma_ws yet."
+            )
+        self.use_tma_ws: bool | None = use_tma_ws
+        self.layer_fusion_plan: FusionPassResult = _build_run_layer_fusion_plan(
+            self.cfg,
+            enable_blk64=self.use_blk64_wires,
+            enable_horizontal=(self.use_fusion_pass and _TC_HAS_FUSED_DUAL_GEMM),
+            enable_epilogue=(self.use_fusion_pass and (_TC_MXFP8_HAS_EPILOGUE or _TC_W2_HAS_EPILOGUE)),
+        )
         self.max_seq_len = int(max_seq_len)
         self.max_batch_size = int(max_batch_size)
         self.load_embed_head = bool(load_embed_head)
@@ -1194,6 +1375,15 @@ class DeepSeekV41Flash1214Runner:
                     assert self.head_w_i8 is not None and self.head_w_sc is not None
                     from deepseek_v41_dspark import DSparkSpeculativeEngine
 
+                    ds_fc_params = inspect.signature(DSparkSpeculativeEngine.from_checkpoint).parameters
+                    ds_extra: dict[str, Any] = {}
+                    if "use_blk64_wires" in ds_fc_params:
+                        ds_extra["use_blk64_wires"] = self.use_blk64_wires
+                    if "use_fusion_pass" in ds_fc_params:
+                        ds_extra["use_fusion_pass"] = self.use_fusion_pass
+                    if "use_tma_ws" in ds_fc_params:
+                        ds_extra["use_tma_ws"] = self.use_tma_ws
+
                     self.dspark = DSparkSpeculativeEngine.from_checkpoint(
                         self.checkpoint_dir,
                         device=self.devices[-1],
@@ -1211,6 +1401,7 @@ class DeepSeekV41Flash1214Runner:
                         zero_bf16_wire=True,
                         max_seq_len=self.max_seq_len,
                         max_batch_size=self.max_batch_size,
+                        **ds_extra,
                     )
                     self._merge_dspark_ptx_audit()
         except Exception:
@@ -1274,36 +1465,155 @@ class DeepSeekV41Flash1214Runner:
         )
 
         # Emit architecture-independent SM 120 CUDA sources once (all zero-I2F, zero-F2I, zero-BF16-out!).
+        wm = self.wire_mode
+        blk_tag = "_blk64" if self.use_blk64_wires else ""
+        mxfp8_tma_kw: dict[str, Any] = (
+            {"use_tma_ws": bool(self.use_tma_ws)} if (_TC_MXFP8_HAS_TMA_WS and self.use_tma_ws is not None) else {}
+        )
+        sub4_tma_kw: dict[str, Any] = {"use_tma_ws": self.use_tma_ws} if _TC_SUB4_HAS_TMA_WS else {}
+        fused_w13_tma_kw: dict[str, Any] = (
+            {"use_tma_ws": bool(self.use_tma_ws)} if (_TC_FUSED_W13_HAS_TMA_WS and self.use_tma_ws is not None) else {}
+        )
+        sh_w13_blk_kw: dict[str, Any] = (
+            {"act_mode": "blk64_i8", "out_mode": "blk64_i8"} if self.use_blk64_wires else {}
+        )
+        gw13_blk_kw: dict[str, Any] = (
+            {"act_mode": "blk64_i8", "out_mode": "blk64_i8"} if self.use_blk64_wires else {}
+        )
+        gw2_blk_kw: dict[str, Any] = (
+            {"act_mode": "blk64_i8", "shared_mode": "blk64_i8"} if self.use_blk64_wires else {}
+        )
+
+        # Inspect Pass #3 fusion plan to see which fused kernels the compiler selected.
+        plan_has_dual_wq_a_wkv = False
+        plan_dual_ep2 = "none"
+        plan_has_wkv_kvnorm = False
+        plan_has_wq_b_qrope = False
+        plan_has_wo_b_hc = False
+        plan_has_w2_hc = False
+        if self.use_fusion_pass:
+            for step in self.layer_fusion_plan.plan:
+                if step.kind == "horizontal_gemm" and isinstance(step.node, FusedHorizontalGemm) and _TC_HAS_FUSED_DUAL_GEMM:
+                    if tuple(m.op_id for m in step.node.members) == ("wq_a", "wkv"):
+                        plan_has_dual_wq_a_wkv = True
+                        if (
+                            len(step.node.branch_epilogues) >= 2
+                            and step.node.branch_epilogues[1] is not None
+                            and step.node.branch_epilogues[1].epilogue_kind == WireOpKind.KV_NORM_ROPE_PACK
+                            and _TC_MXFP8_HAS_EPILOGUE
+                        ):
+                            plan_dual_ep2 = "kv_norm_rope_nvfp4"
+                elif step.kind == "epilogue_gemm" and isinstance(step.node, FusedEpilogueGemm):
+                    prod = step.node.producer
+                    e_k = step.node.epilogue_spec.epilogue_kind
+                    if isinstance(prod, FusedHorizontalGemm) and _TC_HAS_FUSED_DUAL_GEMM:
+                        if tuple(m.op_id for m in prod.members) == ("wq_a", "wkv"):
+                            plan_has_dual_wq_a_wkv = True
+                            if e_k == WireOpKind.KV_NORM_ROPE_PACK and _TC_MXFP8_HAS_EPILOGUE:
+                                plan_dual_ep2 = "kv_norm_rope_nvfp4"
+                    elif isinstance(prod, WireOpNode):
+                        b_id = prod.op_id
+                        if b_id == "wkv" and e_k == WireOpKind.KV_NORM_ROPE_PACK and _TC_MXFP8_HAS_EPILOGUE:
+                            plan_has_wkv_kvnorm = True
+                        elif b_id == "wq_b" and e_k == WireOpKind.ROPE and _TC_MXFP8_HAS_EPILOGUE:
+                            plan_has_wq_b_qrope = True
+                        elif b_id == "wo_b" and e_k == WireOpKind.HC_POST and _TC_MXFP8_HAS_EPILOGUE:
+                            plan_has_wo_b_hc = True
+                        elif b_id == "grouped_w2" and e_k == WireOpKind.HC_POST and _TC_W2_HAS_EPILOGUE:
+                            plan_has_w2_hc = True
+
         src_mxfp8_i8_i8 = emit_sm120_mxfp8_gemm_cuda(
-            act_mode="i8", out_mode="i8", groups=1, bm=16, kernel_name="ds1214_mxfp8_i8_to_i8_bm16"
+            act_mode="i8", out_mode="i8", groups=1, bm=16, kernel_name="ds1214_mxfp8_i8_to_i8_bm16", **mxfp8_tma_kw
+        )
+        src_mxfp8_blk64: Sm120JitKernelSource | None = (
+            emit_sm120_mxfp8_gemm_cuda(
+                act_mode="blk64_i8", out_mode="blk64_i8", groups=1, bm=16,
+                kernel_name="ds1214_mxfp8_blk64_to_blk64_bm16", **mxfp8_tma_kw,
+            )
+            if self.use_blk64_wires
+            else None
         )
         src_mxfp8_raw_i8 = emit_sm120_mxfp8_gemm_cuda(
-            act_mode="mxfp8_raw", out_mode="i8", groups=1, bm=16, kernel_name="ds1214_mxfp8_raw_to_i8_bm16"
+            act_mode="mxfp8_raw", out_mode="i8", groups=1, bm=16, kernel_name="ds1214_mxfp8_raw_to_i8_bm16", **mxfp8_tma_kw
         )
         src_mxfp8_wo_a_i8 = emit_sm120_mxfp8_gemm_cuda(
             act_mode="i8", out_mode="i8", groups=cfg.o_groups, bm=16,
-            kernel_name=f"ds1214_mxfp8_wo_a_g{cfg.o_groups}_i8_to_i8_bm16",
+            kernel_name=f"ds1214_mxfp8_wo_a_g{cfg.o_groups}_i8_to_i8_bm16", **mxfp8_tma_kw,
+        )
+        src_mxfp8_wo_a_blk64: Sm120JitKernelSource | None = (
+            emit_sm120_mxfp8_gemm_cuda(
+                act_mode="i8", out_mode="blk64_i8", groups=cfg.o_groups, bm=16,
+                kernel_name=f"ds1214_mxfp8_wo_a_g{cfg.o_groups}_i8_to_blk64_bm16", **mxfp8_tma_kw,
+            )
+            if self.use_blk64_wires
+            else None
         )
         src_shared_w13 = emit_sm120_moe_fused_w13_swiglu_cuda(
             weight_kind="mxfp8", swiglu_limit=cfg.swiglu_limit, w_scale_row_block=FP8_BLOCK_SIZE, bm=16,
-            kernel_name="ds1214_shared_w13_swiglu_mxfp8",
+            kernel_name=f"ds1214_shared_w13_swiglu_mxfp8{blk_tag}", **sh_w13_blk_kw, **fused_w13_tma_kw,
+        )
+
+        # Pass #3 fused attention sources (compiled strictly per layer_fusion_plan).
+        src_fused_dual: Sm120JitKernelSource | None = (
+            _sm120_tc_jit_mod.emit_sm120_mxfp8_fused_dual_gemm_cuda(
+                act_mode=wm, out_mode1=wm, out_mode2=wm, epilogue1="none", epilogue2=plan_dual_ep2,
+                head_dim2=cfg.head_dim, norm_eps=cfg.norm_eps, kv_norm_weight_mode="bf16", bm=16,
+                kernel_name=f"ds1214_dual_wq_a_wkv_{wm}_{plan_dual_ep2}", **mxfp8_tma_kw,
+            )
+            if plan_has_dual_wq_a_wkv
+            else None
+        )
+        src_fused_wkv_kvnorm: Sm120JitKernelSource | None = (
+            emit_sm120_mxfp8_gemm_cuda(
+                act_mode=wm, out_mode=wm, epilogue="kv_norm_rope_nvfp4", head_dim=cfg.head_dim,
+                norm_eps=cfg.norm_eps, kv_norm_weight_mode="bf16", bm=16,
+                kernel_name=f"ds1214_wkv_kvnorm_rope_{wm}", **mxfp8_tma_kw,
+            )
+            if plan_has_wkv_kvnorm
+            else None
+        )
+        src_fused_wq_b_qrope: Sm120JitKernelSource | None = (
+            emit_sm120_mxfp8_gemm_cuda(
+                act_mode=wm, out_mode="i8", epilogue="q14_rope", head_dim=cfg.head_dim,
+                q_sc_per_head=True, rope_inverse=False, bm=16,
+                kernel_name=f"ds1214_wq_b_q14_rope_{wm}", **mxfp8_tma_kw,
+            )
+            if plan_has_wq_b_qrope
+            else None
+        )
+        src_fused_wo_b_hc: Sm120JitKernelSource | None = (
+            emit_sm120_mxfp8_gemm_cuda(
+                act_mode=wm, out_mode=wm, epilogue="hc_post_blk64", hc_mult=cfg.hc_mult, bm=16,
+                kernel_name=f"ds1214_wo_b_hc_post_{wm}", **mxfp8_tma_kw,
+            )
+            if plan_has_wo_b_hc
+            else None
         )
 
         need_mxfp4_grouped = (self.weight_mode == "mxfp4_native") or any_protected_mxfp4
         src_gw13_mxfp4: Sm120JitKernelSource | None = (
             emit_sm120_moe_grouped_w13_swiglu_cuda(
                 weight_kind="mxfp4", swiglu_limit=cfg.swiglu_limit, w_scale_row_block=1,
-                kernel_name="ds1214_moe_grouped_w13_mxfp4",
+                kernel_name=f"ds1214_moe_grouped_w13_mxfp4{blk_tag}", **gw13_blk_kw, **sub4_tma_kw,
             )
             if need_mxfp4_grouped
             else None
         )
         src_gw2_mxfp4: Sm120JitKernelSource | None = (
             emit_sm120_moe_grouped_w2_reduce_cuda(
-                weight_kind="mxfp4", out_mode="i8", w_scale_row_block=1,
-                kernel_name="ds1214_moe_grouped_w2_mxfp4_i8",
+                weight_kind="mxfp4", out_mode=wm, w_scale_row_block=1,
+                kernel_name=f"ds1214_moe_grouped_w2_mxfp4_{wm}", **gw2_blk_kw, **sub4_tma_kw,
             )
             if need_mxfp4_grouped
+            else None
+        )
+        src_gw2_mxfp4_hc: Sm120JitKernelSource | None = (
+            emit_sm120_moe_grouped_w2_reduce_cuda(
+                weight_kind="mxfp4", out_mode=wm, w_scale_row_block=1,
+                epilogue="hc_post_blk64", hc_mult=cfg.hc_mult,
+                kernel_name=f"ds1214_moe_grouped_w2_mxfp4_{wm}_hc", **gw2_blk_kw, **sub4_tma_kw,
+            )
+            if (need_mxfp4_grouped and plan_has_w2_hc)
             else None
         )
 
@@ -1321,51 +1631,73 @@ class DeepSeekV41Flash1214Runner:
 
         src_gw13_sub4: Sm120JitKernelSource | None = None
         src_gw2_sub4: Sm120JitKernelSource | None = None
+        src_gw2_sub4_hc: Sm120JitKernelSource | None = None
         if self.weight_mode == "sm120_sub4":
             gw13_sub4_kw: dict[str, Any] = {
                 "weight_kind": "sub4",
                 "weight_codec": sub4_codec_expr,
                 "swiglu_limit": cfg.swiglu_limit,
                 "fwht64_act": self.use_fwht64,
-                "kernel_name": f"ds1214_moe_grouped_w13_{codec_tag}{fwht_tag}{copack_tag}",
+                "kernel_name": f"ds1214_moe_grouped_w13_{codec_tag}{fwht_tag}{copack_tag}{blk_tag}",
+                **gw13_blk_kw,
+                **sub4_tma_kw,
             }
             if accepts_copacked_w13:
                 gw13_sub4_kw["copacked"] = bulk_copacked
             gw2_sub4_kw: dict[str, Any] = {
                 "weight_kind": "sub4",
                 "weight_codec": sub4_codec_expr,
-                "out_mode": "i8",
+                "out_mode": wm,
                 "fwht64_act": self.use_fwht64,
-                "kernel_name": f"ds1214_moe_grouped_w2_{codec_tag}{fwht_tag}{copack_tag}_i8",
+                "kernel_name": f"ds1214_moe_grouped_w2_{codec_tag}{fwht_tag}{copack_tag}_{wm}",
+                **gw2_blk_kw,
+                **sub4_tma_kw,
             }
             if accepts_copacked_w2:
                 gw2_sub4_kw["copacked"] = bulk_copacked
             src_gw13_sub4 = emit_sm120_moe_grouped_w13_swiglu_cuda(**gw13_sub4_kw)
             src_gw2_sub4 = emit_sm120_moe_grouped_w2_reduce_cuda(**gw2_sub4_kw)
+            if plan_has_w2_hc:
+                gw2_sub4_hc_kw = dict(gw2_sub4_kw)
+                gw2_sub4_hc_kw["epilogue"] = "hc_post_blk64"
+                gw2_sub4_hc_kw["hc_mult"] = cfg.hc_mult
+                gw2_sub4_hc_kw["kernel_name"] = f"ds1214_moe_grouped_w2_{codec_tag}{fwht_tag}{copack_tag}_{wm}_hc"
+                src_gw2_sub4_hc = emit_sm120_moe_grouped_w2_reduce_cuda(**gw2_sub4_hc_kw)
 
         src_gw13_prot: Sm120JitKernelSource | None = None
         src_gw2_prot: Sm120JitKernelSource | None = None
+        src_gw2_prot_hc: Sm120JitKernelSource | None = None
         if self.weight_mode == "sm120_sub4" and protected_codec_expr is not None:
             gw13_prot_kw: dict[str, Any] = {
                 "weight_kind": "sub4",
                 "weight_codec": protected_codec_expr,
                 "swiglu_limit": cfg.swiglu_limit,
                 "fwht64_act": self.use_fwht64,
-                "kernel_name": f"ds1214_moe_grouped_w13_prot_{self.layer0_mode}{fwht_tag}{prot_copack_tag}",
+                "kernel_name": f"ds1214_moe_grouped_w13_prot_{self.layer0_mode}{fwht_tag}{prot_copack_tag}{blk_tag}",
+                **gw13_blk_kw,
+                **sub4_tma_kw,
             }
             if accepts_copacked_w13:
                 gw13_prot_kw["copacked"] = prot_copacked
             gw2_prot_kw: dict[str, Any] = {
                 "weight_kind": "sub4",
                 "weight_codec": protected_codec_expr,
-                "out_mode": "i8",
+                "out_mode": wm,
                 "fwht64_act": self.use_fwht64,
-                "kernel_name": f"ds1214_moe_grouped_w2_prot_{self.layer0_mode}{fwht_tag}{prot_copack_tag}_i8",
+                "kernel_name": f"ds1214_moe_grouped_w2_prot_{self.layer0_mode}{fwht_tag}{prot_copack_tag}_{wm}",
+                **gw2_blk_kw,
+                **sub4_tma_kw,
             }
             if accepts_copacked_w2:
                 gw2_prot_kw["copacked"] = prot_copacked
             src_gw13_prot = emit_sm120_moe_grouped_w13_swiglu_cuda(**gw13_prot_kw)
             src_gw2_prot = emit_sm120_moe_grouped_w2_reduce_cuda(**gw2_prot_kw)
+            if plan_has_w2_hc:
+                gw2_prot_hc_kw = dict(gw2_prot_kw)
+                gw2_prot_hc_kw["epilogue"] = "hc_post_blk64"
+                gw2_prot_hc_kw["hc_mult"] = cfg.hc_mult
+                gw2_prot_hc_kw["kernel_name"] = f"ds1214_moe_grouped_w2_prot_{self.layer0_mode}{fwht_tag}{prot_copack_tag}_{wm}_hc"
+                src_gw2_prot_hc = emit_sm120_moe_grouped_w2_reduce_cuda(**gw2_prot_hc_kw)
 
         src_i8_pc_i32 = emit_sm120_i8_perchannel_gemm_cuda(
             out_mode="i32", bm=16, i32_frac_bits=16, kernel_name="ds1214_i8_pc_i32"
@@ -1376,29 +1708,76 @@ class DeepSeekV41Flash1214Runner:
         src_quant_blk64 = emit_sm120_quant_blk64_i8_cuda(in_dtype="bf16", kernel_name="ds1214_quant_blk64_bf16")
         src_hc_mix = emit_sm120_hc_mix_pre_norm_cuda(
             dim=cfg.dim, hc_mult=cfg.hc_mult, sinkhorn_iters=cfg.hc_sinkhorn_iters,
-            norm_eps=cfg.norm_eps, hc_eps=cfg.hc_eps, weight_mode="bf16",
+            norm_eps=cfg.norm_eps, hc_eps=cfg.hc_eps, weight_mode="bf16", out_mode="i8",
             kernel_name=f"ds1214_hc_mix_pre_norm_d{cfg.dim}_hc{cfg.hc_mult}",
         )
+        src_hc_mix_blk64: Sm120JitKernelSource | None = (
+            emit_sm120_hc_mix_pre_norm_cuda(
+                dim=cfg.dim, hc_mult=cfg.hc_mult, sinkhorn_iters=cfg.hc_sinkhorn_iters,
+                norm_eps=cfg.norm_eps, hc_eps=cfg.hc_eps, weight_mode="bf16", out_mode="blk64_i8",
+                kernel_name=f"ds1214_hc_mix_pre_norm_blk64_d{cfg.dim}_hc{cfg.hc_mult}",
+            )
+            if self.use_blk64_wires
+            else None
+        )
         src_hc_post = emit_sm120_hc_post_blk64_i8_cuda(
-            hc_mult=cfg.hc_mult, kernel_name=f"ds1214_hc_post_blk64_hc{cfg.hc_mult}"
+            hc_mult=cfg.hc_mult, act_mode="i8", kernel_name=f"ds1214_hc_post_blk64_hc{cfg.hc_mult}"
+        )
+        src_hc_post_from_blk64: Sm120JitKernelSource | None = (
+            emit_sm120_hc_post_blk64_i8_cuda(
+                hc_mult=cfg.hc_mult, act_mode="blk64_i8", kernel_name=f"ds1214_hc_post_blk64_yblk64_hc{cfg.hc_mult}"
+            )
+            if self.use_blk64_wires
+            else None
         )
         src_rmsnorm_i8_q = emit_sm120_swar_i8_rmsnorm_wire_cuda(
             cfg.q_lora_rank, cfg.norm_eps, in_mode="i8", weight_mode="bf16",
             kernel_name=f"ds1214_swar_i8_rmsnorm_i8_d{cfg.q_lora_rank}",
+        )
+        src_rmsnorm_blk64_q: Sm120JitKernelSource | None = (
+            emit_sm120_swar_rmsnorm_blk64_cuda(
+                cfg.q_lora_rank, cfg.norm_eps, act_mode="blk64_i8", out_mode="blk64_i8", weight_mode="bf16",
+                kernel_name=f"ds1214_swar_rmsnorm_blk64_d{cfg.q_lora_rank}",
+            )
+            if self.use_blk64_wires
+            else None
         )
         src_rmsnorm_i8_idx_k = emit_sm120_swar_i8_rmsnorm_wire_cuda(
             cfg.index_head_dim, cfg.norm_eps, in_mode="i8", weight_mode="bf16",
             kernel_name=f"ds1214_swar_i8_rmsnorm_i8_d{cfg.index_head_dim}",
         )
         src_kv_norm_rope = emit_sm120_kv_norm_rope_nvfp4_cuda(
-            head_dim=cfg.head_dim, eps=cfg.norm_eps, weight_mode="bf16",
+            head_dim=cfg.head_dim, eps=cfg.norm_eps, weight_mode="bf16", act_mode="i8",
             kernel_name=f"ds1214_kv_norm_rope_nvfp4_d{cfg.head_dim}",
         )
+        src_kv_norm_rope_blk64: Sm120JitKernelSource | None = (
+            emit_sm120_kv_norm_rope_nvfp4_cuda(
+                head_dim=cfg.head_dim, eps=cfg.norm_eps, weight_mode="bf16", act_mode="blk64_i8",
+                kernel_name=f"ds1214_kv_norm_rope_nvfp4_blk64_d{cfg.head_dim}",
+            )
+            if self.use_blk64_wires
+            else None
+        )
         src_q_rope_attn = emit_sm120_q_rope_i8_cuda(
-            head_dim=cfg.head_dim, inverse=False, kernel_name=f"ds1214_q_rope_i8_d{cfg.head_dim}"
+            head_dim=cfg.head_dim, inverse=False, act_mode="i8", kernel_name=f"ds1214_q_rope_i8_d{cfg.head_dim}"
+        )
+        src_q_rope_attn_blk64: Sm120JitKernelSource | None = (
+            emit_sm120_q_rope_i8_cuda(
+                head_dim=cfg.head_dim, inverse=False, act_mode="blk64_i8", kernel_name=f"ds1214_q_rope_blk64_d{cfg.head_dim}"
+            )
+            if self.use_blk64_wires
+            else None
         )
         src_q_rope_idx = emit_sm120_q_rope_i8_cuda(
-            head_dim=cfg.index_head_dim, inverse=False, kernel_name=f"ds1214_q_rope_i8_d{cfg.index_head_dim}"
+            head_dim=cfg.index_head_dim, inverse=False, act_mode="i8", kernel_name=f"ds1214_q_rope_i8_d{cfg.index_head_dim}"
+        )
+        src_q_rope_idx_blk64: Sm120JitKernelSource | None = (
+            emit_sm120_q_rope_i8_cuda(
+                head_dim=cfg.index_head_dim, inverse=False, act_mode="blk64_i8",
+                kernel_name=f"ds1214_q_rope_blk64_d{cfg.index_head_dim}",
+            )
+            if self.use_blk64_wires
+            else None
         )
         src_nvfp4_sa = emit_sm120_nvfp4_sparse_attn_cuda(
             head_dim=cfg.head_dim, out_mode="i8", q_is_i8=True, q_sc_per_head=True, rope_is_q14=True,
@@ -1407,8 +1786,18 @@ class DeepSeekV41Flash1214Runner:
         src_moe_router = emit_sm120_moe_router_i8_cuda(
             dim=cfg.dim, n_experts=cfg.n_routed_experts, topk=cfg.n_activated_experts,
             score_func=cfg.score_func,  # type: ignore[arg-type]
-            norm_topk_prob=cfg.norm_topk_prob, route_scale=cfg.route_scale,
+            norm_topk_prob=cfg.norm_topk_prob, route_scale=cfg.route_scale, act_mode="i8",
             kernel_name=f"ds1214_moe_router_i8_e{cfg.n_routed_experts}_k{cfg.n_activated_experts}",
+        )
+        src_moe_router_blk64: Sm120JitKernelSource | None = (
+            emit_sm120_moe_router_i8_cuda(
+                dim=cfg.dim, n_experts=cfg.n_routed_experts, topk=cfg.n_activated_experts,
+                score_func=cfg.score_func,  # type: ignore[arg-type]
+                norm_topk_prob=cfg.norm_topk_prob, route_scale=cfg.route_scale, act_mode="blk64_i8",
+                kernel_name=f"ds1214_moe_router_blk64_e{cfg.n_routed_experts}_k{cfg.n_activated_experts}",
+            )
+            if self.use_blk64_wires
+            else None
         )
         src_engram_gate = emit_sm120_engram_qk_gate_blk64_i8_cuda(
             dim=cfg.dim, hc_mult=cfg.hc_mult, eps=cfg.norm_eps, qk_weight_mode="f32",
@@ -1416,14 +1805,33 @@ class DeepSeekV41Flash1214Runner:
         )
         src_comp_by_ratio: dict[int, Sm120JitKernelSource] = {
             r: emit_sm120_compressor_i8_cuda(
-                dim=cfg.dim, head_dim=cfg.head_dim, compress_ratio=r, eps=cfg.norm_eps, weight_mode="bf16",
+                dim=cfg.dim, head_dim=cfg.head_dim, compress_ratio=r, eps=cfg.norm_eps, weight_mode="bf16", act_mode="i8",
                 kernel_name=f"ds1214_compressor_i8_r{r}",
             )
             for r in active_comp_ratios
         }
+        src_comp_blk64_by_ratio: dict[int, Sm120JitKernelSource] = (
+            {
+                r: emit_sm120_compressor_i8_cuda(
+                    dim=cfg.dim, head_dim=cfg.head_dim, compress_ratio=r, eps=cfg.norm_eps,
+                    weight_mode="bf16", act_mode="blk64_i8", kernel_name=f"ds1214_compressor_blk64_r{r}",
+                )
+                for r in active_comp_ratios
+            }
+            if self.use_blk64_wires
+            else {}
+        )
         src_indexer = emit_sm120_indexer_i8_cuda(
-            n_heads=cfg.index_n_heads, head_dim=cfg.index_head_dim, fuse_weights_proj=True, x_dim=cfg.dim,
+            n_heads=cfg.index_n_heads, head_dim=cfg.index_head_dim, fuse_weights_proj=True, x_dim=cfg.dim, x_act_mode="i8",
             kernel_name=f"ds1214_indexer_i8_h{cfg.index_n_heads}_d{cfg.index_head_dim}",
+        )
+        src_indexer_blk64: Sm120JitKernelSource | None = (
+            emit_sm120_indexer_i8_cuda(
+                n_heads=cfg.index_n_heads, head_dim=cfg.index_head_dim, fuse_weights_proj=True, x_dim=cfg.dim,
+                x_act_mode="blk64_i8", kernel_name=f"ds1214_indexer_blk64_h{cfg.index_n_heads}_d{cfg.index_head_dim}",
+            )
+            if self.use_blk64_wires
+            else None
         )
         src_gumbel_i32 = emit_sm120_gumbel_max_i32_cuda(kernel_name="ds1214_gumbel_max_i32")
 
@@ -1435,30 +1843,48 @@ class DeepSeekV41Flash1214Runner:
                     return jit_cache.get_or_compile(src, device=dev_idx)
 
                 k_mxfp8_i8 = _c(src_mxfp8_i8_i8)
+                k_mxfp8_blk64 = _c(src_mxfp8_blk64) if src_mxfp8_blk64 is not None else None
                 k_mxfp8_raw_i8 = _c(src_mxfp8_raw_i8)
                 k_wo_a_i8 = _c(src_mxfp8_wo_a_i8)
+                k_wo_a_blk64 = _c(src_mxfp8_wo_a_blk64) if src_mxfp8_wo_a_blk64 is not None else None
                 k_sh_w13 = _c(src_shared_w13)
+                k_fused_dual = _c(src_fused_dual) if src_fused_dual is not None else None
+                k_fused_wkv = _c(src_fused_wkv_kvnorm) if src_fused_wkv_kvnorm is not None else None
+                k_fused_wqb = _c(src_fused_wq_b_qrope) if src_fused_wq_b_qrope is not None else None
+                k_fused_wob = _c(src_fused_wo_b_hc) if src_fused_wo_b_hc is not None else None
                 k_gw13_fp4 = _c(src_gw13_mxfp4) if src_gw13_mxfp4 is not None else None
                 k_gw2_fp4 = _c(src_gw2_mxfp4) if src_gw2_mxfp4 is not None else None
+                k_gw2_fp4_hc = _c(src_gw2_mxfp4_hc) if src_gw2_mxfp4_hc is not None else None
                 k_gw13_sub4 = _c(src_gw13_sub4) if src_gw13_sub4 is not None else None
                 k_gw2_sub4 = _c(src_gw2_sub4) if src_gw2_sub4 is not None else None
+                k_gw2_sub4_hc = _c(src_gw2_sub4_hc) if src_gw2_sub4_hc is not None else None
                 k_gw13_prot = _c(src_gw13_prot) if src_gw13_prot is not None else None
                 k_gw2_prot = _c(src_gw2_prot) if src_gw2_prot is not None else None
+                k_gw2_prot_hc = _c(src_gw2_prot_hc) if src_gw2_prot_hc is not None else None
                 k_i8_i32 = _c(src_i8_pc_i32)
                 k_i8_i8 = _c(src_i8_pc_i8)
                 k_qblk64 = _c(src_quant_blk64)
                 k_hc_mix = _c(src_hc_mix)
+                k_hc_mix_b64 = _c(src_hc_mix_blk64) if src_hc_mix_blk64 is not None else None
                 k_hc_post = _c(src_hc_post)
+                k_hc_post_b64 = _c(src_hc_post_from_blk64) if src_hc_post_from_blk64 is not None else None
                 k_rms_q = _c(src_rmsnorm_i8_q)
+                k_rms_q_b64 = _c(src_rmsnorm_blk64_q) if src_rmsnorm_blk64_q is not None else None
                 k_rms_ik = _c(src_rmsnorm_i8_idx_k)
                 k_kv_nr = _c(src_kv_norm_rope)
+                k_kv_nr_b64 = _c(src_kv_norm_rope_blk64) if src_kv_norm_rope_blk64 is not None else None
                 k_qr_attn = _c(src_q_rope_attn)
+                k_qr_attn_b64 = _c(src_q_rope_attn_blk64) if src_q_rope_attn_blk64 is not None else None
                 k_qr_idx = _c(src_q_rope_idx)
+                k_qr_idx_b64 = _c(src_q_rope_idx_blk64) if src_q_rope_idx_blk64 is not None else None
                 k_nvfp4_sa = _c(src_nvfp4_sa)
                 k_router = _c(src_moe_router)
+                k_router_b64 = _c(src_moe_router_blk64) if src_moe_router_blk64 is not None else None
                 k_engram = _c(src_engram_gate)
                 k_comps = {r: _c(s) for r, s in src_comp_by_ratio.items()}
+                k_comps_b64 = {r: _c(s) for r, s in src_comp_blk64_by_ratio.items()}
                 k_indexer = _c(src_indexer)
+                k_indexer_b64 = _c(src_indexer_blk64) if src_indexer_blk64 is not None else None
                 k_gumbel = _c(src_gumbel_i32)
 
                 audit_targets: list[tuple[str, Sm120CompiledKernel]] = [
@@ -1482,17 +1908,43 @@ class DeepSeekV41Flash1214Runner:
                     ("indexer_i8", k_indexer),
                     ("gumbel_max_i32", k_gumbel),
                 ]
+                for opt_lbl, opt_k in (
+                    ("mxfp8_blk64_to_blk64", k_mxfp8_blk64),
+                    ("mxfp8_wo_a_i8_to_blk64", k_wo_a_blk64),
+                    ("fused_wq_a_wkv", k_fused_dual),
+                    ("fused_wkv_kvnorm", k_fused_wkv),
+                    ("fused_wq_b_qrope", k_fused_wqb),
+                    ("fused_wo_b_hc_post", k_fused_wob),
+                    ("hc_mix_pre_norm_blk64", k_hc_mix_b64),
+                    ("hc_post_blk64_from_blk64", k_hc_post_b64),
+                    ("swar_rmsnorm_blk64_q", k_rms_q_b64),
+                    ("kv_norm_rope_nvfp4_blk64", k_kv_nr_b64),
+                    ("q_rope_blk64_attn", k_qr_attn_b64),
+                    ("q_rope_blk64_idx", k_qr_idx_b64),
+                    ("moe_router_blk64", k_router_b64),
+                    ("indexer_blk64", k_indexer_b64),
+                ):
+                    if opt_k is not None:
+                        audit_targets.append((opt_lbl, opt_k))
                 for r, kc in sorted(k_comps.items()):
                     audit_targets.append((f"compressor_i8_r{r}", kc))
+                for r, kc in sorted(k_comps_b64.items()):
+                    audit_targets.append((f"compressor_blk64_r{r}", kc))
                 if k_gw13_fp4 is not None and k_gw2_fp4 is not None:
                     audit_targets.append(("moe_grouped_w13_mxfp4", k_gw13_fp4))
                     audit_targets.append(("moe_grouped_w2_mxfp4", k_gw2_fp4))
+                if k_gw2_fp4_hc is not None:
+                    audit_targets.append(("moe_grouped_w2_mxfp4_hc", k_gw2_fp4_hc))
                 if k_gw13_sub4 is not None and k_gw2_sub4 is not None:
                     audit_targets.append((f"moe_grouped_w13_{codec_tag}{fwht_tag}", k_gw13_sub4))
                     audit_targets.append((f"moe_grouped_w2_{codec_tag}{fwht_tag}", k_gw2_sub4))
+                if k_gw2_sub4_hc is not None:
+                    audit_targets.append((f"moe_grouped_w2_{codec_tag}{fwht_tag}_hc", k_gw2_sub4_hc))
                 if k_gw13_prot is not None and k_gw2_prot is not None:
                     audit_targets.append((f"moe_grouped_w13_prot_{self.layer0_mode}{fwht_tag}", k_gw13_prot))
                     audit_targets.append((f"moe_grouped_w2_prot_{self.layer0_mode}{fwht_tag}", k_gw2_prot))
+                if k_gw2_prot_hc is not None:
+                    audit_targets.append((f"moe_grouped_w2_prot_{self.layer0_mode}{fwht_tag}_hc", k_gw2_prot_hc))
 
                 for label, compiled_k in audit_targets:
                     audited_entries.append(
@@ -1531,6 +1983,25 @@ class DeepSeekV41Flash1214Runner:
                     gumbel_max_i32=k_gumbel,
                     dst_slot_buf=torch.zeros((1,), dtype=torch.int32, device=dev),
                     q16_scale_buf=torch.full((max(16, self.max_batch_size * 16),), Q15_16_INV_SCALE, dtype=torch.float32, device=dev),
+                    mxfp8_blk64_to_blk64=k_mxfp8_blk64,
+                    mxfp8_wo_a_i8_to_blk64=k_wo_a_blk64,
+                    fused_wq_a_wkv=k_fused_dual,
+                    fused_wq_a_wkv_ep2=plan_dual_ep2,
+                    fused_wkv_kvnorm=k_fused_wkv,
+                    fused_wq_b_qrope=k_fused_wqb,
+                    fused_wo_b_hc_post=k_fused_wob,
+                    moe_grouped_w2_mxfp4_hc=k_gw2_fp4_hc,
+                    moe_grouped_w2_sub4_hc=k_gw2_sub4_hc,
+                    moe_grouped_w2_prot_sub4_hc=k_gw2_prot_hc,
+                    hc_mix_pre_norm_blk64=k_hc_mix_b64,
+                    hc_post_blk64_from_blk64=k_hc_post_b64,
+                    swar_rmsnorm_blk64_q=k_rms_q_b64,
+                    kv_norm_rope_nvfp4_blk64=k_kv_nr_b64,
+                    q_rope_blk64_attn=k_qr_attn_b64,
+                    q_rope_blk64_idx=k_qr_idx_b64,
+                    moe_router_blk64=k_router_b64,
+                    compressor_blk64_by_ratio=k_comps_b64,
+                    indexer_blk64=k_indexer_b64,
                 )
 
         tilelang_imported = any(mod == "tilelang" or mod.startswith("tilelang.") for mod in sys.modules)
@@ -1551,6 +2022,11 @@ class DeepSeekV41Flash1214Runner:
             "sub4_copacked": self.sub4_copacked,
             "sub4_layout": self.sub4_layout_id,
             "layer0_mode": self.layer0_mode,
+            "blk64_wires_enabled": self.use_blk64_wires,
+            "fusion_pass_enabled": self.use_fusion_pass,
+            "fusion_launches_saved_per_layer": int(self.layer_fusion_plan.launches_saved) if self.use_fusion_pass else 0,
+            "fusion_barriers_eliminated_per_layer": int(self.layer_fusion_plan.barriers_eliminated),
+            "use_tma_ws": self.use_tma_ws,
             "dspark_enabled": self.use_dspark,
             "kernels_audited": len(audited_entries),
             "total_i2f_ptx": total_i2f,
@@ -1772,8 +2248,10 @@ class DeepSeekV41Flash1214Runner:
                         x_i8_buf: torch.Tensor | None = torch.zeros(
                             (self.max_batch_size, ratio, cfg.dim), dtype=torch.int8, device=dev
                         )
-                        x_sc_buf: torch.Tensor | None = torch.zeros(
-                            (self.max_batch_size, ratio), dtype=torch.float32, device=dev
+                        x_sc_buf: torch.Tensor | None = (
+                            torch.zeros((self.max_batch_size, ratio, cfg.dim // 64), dtype=torch.uint8, device=dev)
+                            if self.use_blk64_wires
+                            else torch.zeros((self.max_batch_size, ratio), dtype=torch.float32, device=dev)
                         )
                     else:
                         cwgate_i8, cwgate_sc = None, None
@@ -1958,8 +2436,24 @@ class DeepSeekV41Flash1214Runner:
         a_sc: torch.Tensor,
         w_u8: torch.Tensor,
         s_u8: torch.Tensor,
+        *,
+        workspace: Sm120WireGemmWorkspace | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         ks = self._kernels[device]
+        ws = ks.workspace if workspace is None else workspace
+        if self.use_blk64_wires and a_sc.dtype == torch.uint8 and ks.mxfp8_blk64_to_blk64 is not None:
+            return run_sm120_mxfp8_gemm(
+                ks.mxfp8_blk64_to_blk64,
+                act_mode="blk64_i8",
+                out_mode="blk64_i8",
+                a=a_i8,
+                a_scale=a_sc,
+                w_fp8=w_u8,
+                w_scale=s_u8,
+                groups=1,
+                prng_seed=self._wire_seed(),
+                workspace=ws,
+            )
         return run_sm120_mxfp8_gemm(
             ks.mxfp8_i8_to_i8,
             act_mode="i8",
@@ -1970,19 +2464,25 @@ class DeepSeekV41Flash1214Runner:
             w_scale=s_u8,
             groups=1,
             prng_seed=self._wire_seed(),
-            workspace=ks.workspace,
+            workspace=ws,
         )
 
     def _select_grouped_moe_kernels(
-        self, ks: _DeviceKernelSuite, slab: GpuMoESlabInfo
-    ) -> tuple[Sm120CompiledKernel, Sm120CompiledKernel]:
+        self, ks: _DeviceKernelSuite, slab: GpuMoESlabInfo, *, fuse_hc_post: bool = False
+    ) -> tuple[Sm120CompiledKernel, Sm120CompiledKernel, bool]:
         if slab.weight_mode == "mxfp4_native":
             assert ks.moe_grouped_w13_mxfp4 is not None and ks.moe_grouped_w2_mxfp4 is not None
-            return ks.moe_grouped_w13_mxfp4, ks.moe_grouped_w2_mxfp4
+            if fuse_hc_post and ks.moe_grouped_w2_mxfp4_hc is not None:
+                return ks.moe_grouped_w13_mxfp4, ks.moe_grouped_w2_mxfp4_hc, True
+            return ks.moe_grouped_w13_mxfp4, ks.moe_grouped_w2_mxfp4, False
         if slab.is_protected and ks.moe_grouped_w13_prot_sub4 is not None and ks.moe_grouped_w2_prot_sub4 is not None:
-            return ks.moe_grouped_w13_prot_sub4, ks.moe_grouped_w2_prot_sub4
+            if fuse_hc_post and ks.moe_grouped_w2_prot_sub4_hc is not None:
+                return ks.moe_grouped_w13_prot_sub4, ks.moe_grouped_w2_prot_sub4_hc, True
+            return ks.moe_grouped_w13_prot_sub4, ks.moe_grouped_w2_prot_sub4, False
         assert ks.moe_grouped_w13_sub4 is not None and ks.moe_grouped_w2_sub4 is not None
-        return ks.moe_grouped_w13_sub4, ks.moe_grouped_w2_sub4
+        if fuse_hc_post and ks.moe_grouped_w2_sub4_hc is not None:
+            return ks.moe_grouped_w13_sub4, ks.moe_grouped_w2_sub4_hc, True
+        return ks.moe_grouped_w13_sub4, ks.moe_grouped_w2_sub4, False
 
     # ------------------------------------------------------------------
     # Boundary #4: Compiled Engram, Compressor, Indexer (ZERO BF16 / F.linear)
@@ -2039,7 +2539,12 @@ class DeepSeekV41Flash1214Runner:
         ratio = comp.compress_ratio
         rd = self.cfg.rope_head_dim
         ks = self._kernels[lw.device]
-        k_comp = ks.compressor_i8_by_ratio[ratio]
+        is_b64 = x_sc.dtype == torch.uint8
+        k_comp = (
+            ks.compressor_blk64_by_ratio[ratio]
+            if (is_b64 and ks.compressor_blk64_by_ratio is not None and ratio in ks.compressor_blk64_by_ratio)
+            else ks.compressor_i8_by_ratio[ratio]
+        )
 
         if ratio == 1:
             c_cos = lw.rope_cos_i16[start_pos : start_pos + seqlen]
@@ -2050,6 +2555,7 @@ class DeepSeekV41Flash1214Runner:
                 comp.wkv_i8,
                 comp.wkv_sc,
                 comp.norm_w,
+                act_mode="blk64_i8" if is_b64 else "i8",
                 cos_i16=c_cos,
                 sin_i16=c_sin,
                 rope_dim=rd,
@@ -2077,7 +2583,11 @@ class DeepSeekV41Flash1214Runner:
             if n_full == 0:
                 return None
             x_blk_i8 = x_i8[:, :cutoff].reshape(bsz, n_full, ratio, dim).contiguous()
-            x_blk_sc = x_sc[:, :cutoff].reshape(bsz, n_full, ratio).contiguous()
+            x_blk_sc = (
+                x_sc[:, :cutoff].reshape(bsz, n_full, ratio, -1).contiguous()
+                if is_b64
+                else x_sc[:, :cutoff].reshape(bsz, n_full, ratio).contiguous()
+            )
             c_cos = lw.rope_cos_i16[0 : n_full * ratio : ratio].contiguous()
             c_sin = lw.rope_sin_i16[0 : n_full * ratio : ratio].contiguous()
         elif seqlen == 1 and spec_snapshot is None:
@@ -2124,6 +2634,7 @@ class DeepSeekV41Flash1214Runner:
             comp.norm_w,
             wgate_i8=comp.wgate_i8,
             wgate_sc=comp.wgate_sc,
+            act_mode="blk64_i8" if is_b64 else "i8",
             cos_i16=c_cos,
             sin_i16=c_sin,
             rope_dim=rd,
@@ -2201,19 +2712,21 @@ class DeepSeekV41Flash1214Runner:
                 self._shared_attn.index_k_i8 = idx_mod.k_cache_i8
                 self._shared_attn.index_k_sc = idx_mod.k_cache_sc
 
-            # Indexer Q: MXFP8 wq_b (i8->i8) -> Q1.14 RoPE (i8->i8).
+            # Indexer Q: MXFP8 wq_b -> Q1.14 RoPE (i8 or blk64_i8).
             iq_pre_i8, iq_pre_sc = self._mxfp8_i8_to_i8(dev, qr_i8, qr_sc, idx_mod.wq_b_w, idx_mod.wq_b_s)
             q_cos = lw.rope_cos_i16[start_pos:end_pos]
             q_sin = lw.rope_sin_i16[start_pos:end_pos]
+            iq_is_b64 = iq_pre_sc.dtype == torch.uint8
             iq_rope_i8, iq_rope_sc = run_sm120_q_rope_i8(
                 iq_pre_i8.view(bsz, seqlen, idx_mod.n_heads, idx_mod.index_head_dim),
-                iq_pre_sc.view(bsz, seqlen),
+                iq_pre_sc.view(bsz, seqlen, idx_mod.n_heads, idx_mod.index_head_dim // 64) if iq_is_b64 else iq_pre_sc.view(bsz, seqlen),
                 q_cos,
                 q_sin,
                 rope_dim=rd,
                 inverse=False,
+                act_mode="blk64_i8" if iq_is_b64 else "i8",
                 prng_seed=self._wire_seed(),
-                compiled=ks.q_rope_i8_idx,
+                compiled=ks.q_rope_blk64_idx if (iq_is_b64 and ks.q_rope_blk64_idx is not None) else ks.q_rope_i8_idx,
             )
 
             assert self._shared_attn.index_k_i8 is not None and self._shared_attn.index_k_sc is not None
@@ -2247,6 +2760,7 @@ class DeepSeekV41Flash1214Runner:
 
             topk = min(idx_mod.index_topk, n_k)
             w_scale = idx_mod.softmax_scale * (idx_mod.n_heads ** -0.5)
+            x_is_b64 = x_sc.dtype == torch.uint8
             res = run_sm120_indexer_i8(
                 iq_rope_i8,
                 iq_rope_sc,
@@ -2254,6 +2768,7 @@ class DeepSeekV41Flash1214Runner:
                 index_k_sc,
                 x_i8=x_i8,
                 x_sc=x_sc,
+                x_act_mode="blk64_i8" if x_is_b64 else "i8",
                 wp_i8=idx_mod.wp_i8,
                 wp_sc=idx_mod.wp_sc,
                 weight_scale=w_scale,
@@ -2264,7 +2779,7 @@ class DeepSeekV41Flash1214Runner:
                 cand_topk_blocks=idx_mod.candidate_topk_blocks if idx_mod.is_candidate_source else 0,
                 cand_block_size=idx_mod.candidate_block_size if idx_mod.is_candidate_source else 0,
                 return_cand=idx_mod.is_candidate_source,
-                compiled=ks.indexer_i8,
+                compiled=ks.indexer_blk64 if (x_is_b64 and ks.indexer_blk64 is not None) else ks.indexer_i8,
             )
             if idx_mod.is_candidate_source:
                 topk_out, cand_out = res
@@ -2398,11 +2913,16 @@ class DeepSeekV41Flash1214Runner:
         self,
         lw: _LayerWeightsAndCache,
         x_i8: torch.Tensor,  # [B, S, 5120] int8
-        x_sc: torch.Tensor,  # [B, S] f32
+        x_sc: torch.Tensor,  # [B, S] f32 or [B, S, 80] uint8 (blk64_i8)
         start_pos: int,
         spec_snapshot: _SpecVerifySnapshot | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """100% zero-BF16 Attention returning ``(y_attn_i8 [B, S, D], y_attn_sc [B, S])``."""
+        *,
+        h_q: torch.Tensor | None = None,
+        h_s: torch.Tensor | None = None,
+        attn_post: torch.Tensor | None = None,
+        attn_comb: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """100% zero-BF16 Attention (Pass #1 blk64_i8 + Pass #3 horizontal & epilogue fusion)."""
         cfg = self.cfg
         bsz, seqlen = int(x_i8.size(0)), int(x_i8.size(1))
         m_tok = bsz * seqlen
@@ -2412,56 +2932,151 @@ class DeepSeekV41Flash1214Runner:
         ks = self._kernels[dev]
         cos_i16 = lw.rope_cos_i16[start_pos : start_pos + seqlen]
         sin_i16 = lw.rope_sin_i16[start_pos : start_pos + seqlen]
+        is_b64 = x_sc.dtype == torch.uint8
+        wm: Literal["i8", "blk64_i8"] = "blk64_i8" if is_b64 else "i8"
         x_i8_2d = x_i8.view(m_tok, cfg.dim)
-        x_sc_1d = x_sc.view(m_tok)
+        x_sc_2d = x_sc.view(m_tok, cfg.dim // 64) if is_b64 else x_sc.view(m_tok)
+        is_m1_ring = (bsz == 1 and seqlen == 1 and start_pos > 0 and spec_snapshot is None)
+        if is_m1_ring:
+            ks.dst_slot_buf.fill_(start_pos % win)
 
         with torch.cuda.device(dev):
-            # 1. Q projection + q_norm + wq_b + Q1.14 RoPE — 100% INT8 wire!
-            qr_pre_i8, qr_pre_sc = self._mxfp8_i8_to_i8(dev, x_i8_2d, x_sc_1d, lw.wq_a_w, lw.wq_a_s)
-            qr_i8, qr_sc = self._swar_rmsnorm_i8(dev, ks.swar_rmsnorm_i8_q, qr_pre_i8, qr_pre_sc, lw.q_norm_w, cfg.q_lora_rank)
-            q_pre_i8, q_pre_sc = self._mxfp8_i8_to_i8(dev, qr_i8, qr_sc, lw.wq_b_w, lw.wq_b_s)
-            q_rope_i8, q_rope_sc = run_sm120_q_rope_i8(
-                q_pre_i8.view(bsz, seqlen, cfg.n_heads, cfg.head_dim),
-                q_pre_sc.view(bsz, seqlen),
-                cos_i16,
-                sin_i16,
-                rope_dim=rd,
-                inverse=False,
-                prng_seed=self._wire_seed(),
-                compiled=ks.q_rope_i8_attn,
-            )
+            # 1. Pass #3 Horizontal dual-GEMM (wq_a + wkv [+ kv_norm_rope_nvfp4]) OR Pass #1 blk64_i8 / i8!
+            kv_packed = False
+            kv_fp4_f: torch.Tensor | None = None
+            kv_sf_f: torch.Tensor | None = None
+            kv_gs_f: torch.Tensor | None = None
+            kv_pre_i8: torch.Tensor | None = None
+            kv_pre_sc: torch.Tensor | None = None
 
-            # 2. Sliding-window KV: wkv (i8->i8) -> fused kv_norm + Q1.14 RoPE + NVFP4!
-            kv_pre_i8, kv_pre_sc = self._mxfp8_i8_to_i8(dev, x_i8_2d, x_sc_1d, lw.wkv_w, lw.wkv_s)
-            if bsz == 1 and seqlen == 1 and start_pos > 0 and spec_snapshot is None:
-                slot = start_pos % win
-                ks.dst_slot_buf.fill_(slot)
-                run_sm120_kv_norm_rope_nvfp4(
-                    kv_pre_i8.view(1, 1, cfg.head_dim),
-                    kv_pre_sc.view(1, 1),
-                    lw.kv_norm_w,
+            if ks.fused_wq_a_wkv is not None:
+                if ks.fused_wq_a_wkv_ep2 == "kv_norm_rope_nvfp4":
+                    res1, res2 = _sm120_tc_jit_mod.run_sm120_mxfp8_fused_dual_gemm(
+                        ks.fused_wq_a_wkv,
+                        act_mode=wm, out_mode1=wm, out_mode2=wm,
+                        a=x_i8_2d, a_scale=x_sc_2d,
+                        w1_fp8=lw.wq_a_w, w1_scale=lw.wq_a_s,
+                        w2_fp8=lw.wkv_w, w2_scale=lw.wkv_s,
+                        epilogue1="none", epilogue2="kv_norm_rope_nvfp4",
+                        prng_seed=self._wire_seed(), workspace=ks.workspace,
+                        cos_i16=cos_i16, sin_i16=sin_i16, rope_dim=rd, kv_norm_w=lw.kv_norm_w,
+                        dst_slots=ks.dst_slot_buf if is_m1_ring else None,
+                        out2_fp4=lw.window_kv_cache.fp4[0] if is_m1_ring else None,
+                        out2_sf=lw.window_kv_cache.sf[0] if is_m1_ring else None,
+                        out2_gscale=lw.window_kv_cache.gscale[0] if is_m1_ring else None,
+                    )
+                    qr_pre_i8, qr_pre_sc = res1
+                    if not is_m1_ring:
+                        kv_fp4_f = res2[0].view(bsz, seqlen, cfg.head_dim // 2)
+                        kv_sf_f = res2[1].view(bsz, seqlen, cfg.head_dim // 16)
+                        kv_gs_f = res2[2].view(bsz, seqlen)
+                    kv_packed = True
+                else:
+                    res1, res2 = _sm120_tc_jit_mod.run_sm120_mxfp8_fused_dual_gemm(
+                        ks.fused_wq_a_wkv,
+                        act_mode=wm, out_mode1=wm, out_mode2=wm,
+                        a=x_i8_2d, a_scale=x_sc_2d,
+                        w1_fp8=lw.wq_a_w, w1_scale=lw.wq_a_s,
+                        w2_fp8=lw.wkv_w, w2_scale=lw.wkv_s,
+                        epilogue1="none", epilogue2="none",
+                        prng_seed=self._wire_seed(), workspace=ks.workspace,
+                    )
+                    qr_pre_i8, qr_pre_sc = res1
+                    kv_pre_i8, kv_pre_sc = res2
+            else:
+                qr_pre_i8, qr_pre_sc = self._mxfp8_i8_to_i8(dev, x_i8_2d, x_sc_2d, lw.wq_a_w, lw.wq_a_s)
+                if ks.fused_wkv_kvnorm is not None:
+                    res_kv = run_sm120_mxfp8_gemm(
+                        ks.fused_wkv_kvnorm,
+                        act_mode=wm, out_mode=wm, a=x_i8_2d, a_scale=x_sc_2d,
+                        w_fp8=lw.wkv_w, w_scale=lw.wkv_s,
+                        epilogue="kv_norm_rope_nvfp4", head_dim=cfg.head_dim,
+                        cos_i16=cos_i16, sin_i16=sin_i16, rope_dim=rd, kv_norm_w=lw.kv_norm_w,
+                        dst_slots=ks.dst_slot_buf if is_m1_ring else None,
+                        out_fp4=lw.window_kv_cache.fp4[0] if is_m1_ring else None,
+                        out_sf=lw.window_kv_cache.sf[0] if is_m1_ring else None,
+                        out_gscale=lw.window_kv_cache.gscale[0] if is_m1_ring else None,
+                        prng_seed=self._wire_seed(), workspace=ks.workspace,
+                    )
+                    if not is_m1_ring:
+                        kv_fp4_f = res_kv[0].view(bsz, seqlen, cfg.head_dim // 2)
+                        kv_sf_f = res_kv[1].view(bsz, seqlen, cfg.head_dim // 16)
+                        kv_gs_f = res_kv[2].view(bsz, seqlen)
+                    kv_packed = True
+                else:
+                    kv_pre_i8, kv_pre_sc = self._mxfp8_i8_to_i8(dev, x_i8_2d, x_sc_2d, lw.wkv_w, lw.wkv_s)
+
+            if is_b64 and ks.swar_rmsnorm_blk64_q is not None:
+                qr_i8, qr_sc = run_sm120_swar_rmsnorm_blk64(
+                    qr_pre_i8, qr_pre_sc, lw.q_norm_w, eps=cfg.norm_eps,
+                    act_mode="blk64_i8", out_mode="blk64_i8", prng_seed=self._wire_seed(),
+                    compiled=ks.swar_rmsnorm_blk64_q,
+                )
+            else:
+                qr_i8, qr_sc = self._swar_rmsnorm_i8(dev, ks.swar_rmsnorm_i8_q, qr_pre_i8, qr_pre_sc, lw.q_norm_w, cfg.q_lora_rank)
+
+            if ks.fused_wq_b_qrope is not None:
+                q_rope_i8, q_rope_sc = run_sm120_mxfp8_gemm(
+                    ks.fused_wq_b_qrope,
+                    act_mode=wm, out_mode="i8", a=qr_i8, a_scale=qr_sc,
+                    w_fp8=lw.wq_b_w, w_scale=lw.wq_b_s,
+                    epilogue="q14_rope", head_dim=cfg.head_dim,
+                    cos_i16=cos_i16, sin_i16=sin_i16, rope_dim=rd,
+                    prng_seed=self._wire_seed(), workspace=ks.workspace,
+                )
+                q_rope_i8 = q_rope_i8.view(bsz, seqlen, cfg.n_heads, cfg.head_dim)
+                q_rope_sc = q_rope_sc.view(bsz, seqlen, cfg.n_heads)
+            else:
+                q_pre_i8, q_pre_sc = self._mxfp8_i8_to_i8(dev, qr_i8, qr_sc, lw.wq_b_w, lw.wq_b_s)
+                q_rope_i8, q_rope_sc = run_sm120_q_rope_i8(
+                    q_pre_i8.view(bsz, seqlen, cfg.n_heads, cfg.head_dim),
+                    q_pre_sc.view(bsz, seqlen, cfg.n_heads, cfg.head_dim // 64) if is_b64 else q_pre_sc.view(bsz, seqlen),
                     cos_i16,
                     sin_i16,
-                    eps=cfg.norm_eps,
                     rope_dim=rd,
-                    dst_slots=ks.dst_slot_buf,
-                    out_fp4=lw.window_kv_cache.fp4[0],
-                    out_sf=lw.window_kv_cache.sf[0],
-                    out_gscale=lw.window_kv_cache.gscale[0],
-                    compiled=ks.kv_norm_rope_nvfp4,
+                    inverse=False,
+                    act_mode="blk64_i8" if is_b64 else "i8",
+                    prng_seed=self._wire_seed(),
+                    compiled=ks.q_rope_blk64_attn if (is_b64 and ks.q_rope_blk64_attn is not None) else ks.q_rope_i8_attn,
                 )
+
+            # 2. Sliding-window KV (finalize NVFP4 cache update if not fused in-place).
+            if is_m1_ring:
+                if not kv_packed:
+                    assert kv_pre_i8 is not None and kv_pre_sc is not None
+                    run_sm120_kv_norm_rope_nvfp4(
+                        kv_pre_i8.view(1, 1, cfg.head_dim),
+                        kv_pre_sc.view(1, 1, cfg.head_dim // 64) if is_b64 else kv_pre_sc.view(1, 1),
+                        lw.kv_norm_w,
+                        cos_i16,
+                        sin_i16,
+                        eps=cfg.norm_eps,
+                        act_mode="blk64_i8" if is_b64 else "i8",
+                        rope_dim=rd,
+                        dst_slots=ks.dst_slot_buf,
+                        out_fp4=lw.window_kv_cache.fp4[0],
+                        out_sf=lw.window_kv_cache.sf[0],
+                        out_gscale=lw.window_kv_cache.gscale[0],
+                        compiled=ks.kv_norm_rope_nvfp4_blk64 if (is_b64 and ks.kv_norm_rope_nvfp4_blk64 is not None) else ks.kv_norm_rope_nvfp4,
+                    )
                 window_kv = lw.window_kv_cache.slice_batch_len(1, win)
             else:
-                kv_fp4, kv_sf, kv_gs = run_sm120_kv_norm_rope_nvfp4(
-                    kv_pre_i8.view(bsz, seqlen, cfg.head_dim),
-                    kv_pre_sc.view(bsz, seqlen),
-                    lw.kv_norm_w,
-                    cos_i16,
-                    sin_i16,
-                    eps=cfg.norm_eps,
-                    rope_dim=rd,
-                    compiled=ks.kv_norm_rope_nvfp4,
-                )
+                if kv_packed:
+                    assert kv_fp4_f is not None and kv_sf_f is not None and kv_gs_f is not None
+                    kv_fp4, kv_sf, kv_gs = kv_fp4_f, kv_sf_f, kv_gs_f
+                else:
+                    assert kv_pre_i8 is not None and kv_pre_sc is not None
+                    kv_fp4, kv_sf, kv_gs = run_sm120_kv_norm_rope_nvfp4(
+                        kv_pre_i8.view(bsz, seqlen, cfg.head_dim),
+                        kv_pre_sc.view(bsz, seqlen, cfg.head_dim // 64) if is_b64 else kv_pre_sc.view(bsz, seqlen),
+                        lw.kv_norm_w,
+                        cos_i16,
+                        sin_i16,
+                        eps=cfg.norm_eps,
+                        act_mode="blk64_i8" if is_b64 else "i8",
+                        rope_dim=rd,
+                        compiled=ks.kv_norm_rope_nvfp4_blk64 if (is_b64 and ks.kv_norm_rope_nvfp4_blk64 is not None) else ks.kv_norm_rope_nvfp4,
+                    )
                 window_kv = self._update_window_kv_cache_nvfp4(
                     lw, _Nvfp4KvCache(fp4=kv_fp4, sf=kv_sf, gscale=kv_gs), bsz, seqlen, start_pos, spec_snapshot
                 )
@@ -2540,9 +3155,9 @@ class DeepSeekV41Flash1214Runner:
                 compiled=ks.nvfp4_sparse_attn_i8,
             )
             oa_i8, oa_sc = run_sm120_mxfp8_gemm(
-                ks.mxfp8_wo_a_i8_to_i8,
+                ks.mxfp8_wo_a_i8_to_blk64 if (is_b64 and ks.mxfp8_wo_a_i8_to_blk64 is not None) else ks.mxfp8_wo_a_i8_to_i8,
                 act_mode="i8",
-                out_mode="i8",
+                out_mode=wm,
                 a=o_i8.view(m_tok, cfg.o_groups, -1),
                 a_scale=o_sc,
                 w_fp8=lw.wo_a_w,
@@ -2551,8 +3166,33 @@ class DeepSeekV41Flash1214Runner:
                 prng_seed=self._wire_seed(),
                 workspace=ks.workspace,
             )
+            if (
+                ks.fused_wo_b_hc_post is not None
+                and h_q is not None
+                and h_s is not None
+                and attn_post is not None
+                and attn_comb is not None
+            ):
+                run_sm120_mxfp8_gemm(
+                    ks.fused_wo_b_hc_post,
+                    act_mode=wm,
+                    out_mode=wm,
+                    a=oa_i8,
+                    a_scale=oa_sc,
+                    w_fp8=lw.wo_b_w,
+                    w_scale=lw.wo_b_s,
+                    epilogue="hc_post_blk64",
+                    h_q=h_q,
+                    h_s=h_s,
+                    post=attn_post,
+                    comb=attn_comb,
+                    inplace=True,
+                    prng_seed=self._wire_seed(),
+                    workspace=ks.workspace,
+                )
+                return None, None
             y_i8, y_sc = self._mxfp8_i8_to_i8(dev, oa_i8, oa_sc, lw.wo_b_w, lw.wo_b_s)
-            return y_i8.view(bsz, seqlen, cfg.dim), y_sc.view(bsz, seqlen)
+            return y_i8.view(bsz, seqlen, cfg.dim), (y_sc.view(bsz, seqlen, cfg.dim // 64) if is_b64 else y_sc.view(bsz, seqlen))
 
     # ------------------------------------------------------------------
     # Boundary #3 & #4: Zero-BF16 Router + Fused Shared + 2-Launch Grouped MoE
@@ -2562,46 +3202,75 @@ class DeepSeekV41Flash1214Runner:
         self,
         lw: _LayerWeightsAndCache,
         x_i8_2d: torch.Tensor,
-        x_sc_1d: torch.Tensor,
+        x_sc_2d: torch.Tensor,
+        *,
+        workspace: Sm120WireGemmWorkspace | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         dev = lw.device
         ks = self._kernels[dev]
+        ws = ks.workspace if workspace is None else workspace
+        w13_extra: dict[str, Any] = {}
+        if self.use_blk64_wires:
+            if "act_mode" in _RUN_FUSED_W13_PARAMS:
+                w13_extra["act_mode"] = "blk64_i8"
+            if "out_mode" in _RUN_FUSED_W13_PARAMS:
+                w13_extra["out_mode"] = "blk64_i8"
         mid_i8, mid_sc = run_sm120_moe_fused_w13_swiglu(
             ks.shared_w13_swiglu,
             a_i8=x_i8_2d,
-            a_row_scale=x_sc_1d,
+            a_row_scale=x_sc_2d,
             w1_data=lw.shared_w1_w,
             w1_scale=lw.shared_w1_s,
             w3_data=lw.shared_w3_w,
             w3_scale=lw.shared_w3_s,
             prng_seed=self._wire_seed(),
-            workspace=ks.workspace,
+            workspace=ws,
+            **w13_extra,
         )
-        return self._mxfp8_i8_to_i8(dev, mid_i8, mid_sc, lw.shared_w2_w, lw.shared_w2_s)
+        return self._mxfp8_i8_to_i8(dev, mid_i8, mid_sc, lw.shared_w2_w, lw.shared_w2_s, workspace=ws)
 
     def _run_moe_grouped_i8(
         self,
         lw: _LayerWeightsAndCache,
         x_i8: torch.Tensor,  # [B, S, 5120] int8
-        x_sc: torch.Tensor,  # [B, S] f32
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """100% zero-BF16 MoE: INT8 Router + Fused Shared + 2-launch Grouped Indirect MoE + Async Prefetch."""
+        x_sc: torch.Tensor,  # [B, S] f32 or [B, S, 80] uint8
+        *,
+        h_q: torch.Tensor | None = None,
+        h_s: torch.Tensor | None = None,
+        ffn_post: torch.Tensor | None = None,
+        ffn_comb: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """100% zero-BF16 MoE: Router + Fused Shared + 2-launch Grouped MoE (+ optional fused hc_post_blk64)."""
         cfg = self.cfg
         bsz, seqlen = int(x_i8.size(0)), int(x_i8.size(1))
         m_tok = bsz * seqlen
         dev = lw.device
         ks = self._kernels[dev]
+        is_b64 = x_sc.dtype == torch.uint8
+        wm: Literal["i8", "blk64_i8"] = "blk64_i8" if is_b64 else "i8"
         x_i8_2d = x_i8.view(m_tok, cfg.dim)
-        x_sc_1d = x_sc.view(m_tok)
+        x_sc_2d = x_sc.view(m_tok, cfg.dim // 64) if is_b64 else x_sc.view(m_tok)
         moe_cache = self.moe_caches[dev]
         compute_stream = torch.cuda.current_stream(dev)
+        can_fuse_hc = (h_q is not None and h_s is not None and ffn_post is not None and ffn_comb is not None)
+        gw13_extra: dict[str, Any] = {}
+        gw2_extra: dict[str, Any] = {}
+        if is_b64:
+            if "act_mode" in _RUN_GROUPED_W13_PARAMS:
+                gw13_extra["act_mode"] = "blk64_i8"
+            if "out_mode" in _RUN_GROUPED_W13_PARAMS:
+                gw13_extra["out_mode"] = "blk64_i8"
+            if "act_mode" in _RUN_GROUPED_W2_PARAMS:
+                gw2_extra["act_mode"] = "blk64_i8"
+            if "shared_mode" in _RUN_GROUPED_W2_PARAMS:
+                gw2_extra["shared_mode"] = "blk64_i8"
 
         with torch.cuda.device(dev):
-            # 1. Compiled INT8 MoE Router (reuses x_i8 directly, 0 duplicate ffn_norm!).
+            # 1. Compiled INT8/blk64 MoE Router (reuses x_i8 directly, 0 duplicate ffn_norm!).
             with self._profiler.phase("router", dev):
                 topk_indices, topk_weights = run_sm120_moe_router_i8(
                     x_i8_2d,
-                    x_sc_1d,
+                    x_sc_2d,
                     lw.gate_w_i8,
                     lw.gate_w_sc,
                     bias=lw.gate_bias_f32,
@@ -2609,15 +3278,15 @@ class DeepSeekV41Flash1214Runner:
                     score_func=cfg.score_func,  # type: ignore[arg-type]
                     norm_topk_prob=cfg.norm_topk_prob,
                     route_scale=cfg.route_scale,
-                    compiled=ks.moe_router_i8,
+                    act_mode="blk64_i8" if is_b64 else "i8",
+                    compiled=ks.moe_router_blk64 if (is_b64 and ks.moe_router_blk64 is not None) else ks.moe_router_i8,
                 )
 
             # 2. Fused shared expert (w1+w3+SwiGLU MXFP8 -> w2 MXFP8).
             with self._profiler.phase("moe_shared", dev):
-                sh_i8, sh_sc = self._run_shared_expert_fused_i8(lw, x_i8_2d, x_sc_1d)
+                sh_i8, sh_sc = self._run_shared_expert_fused_i8(lw, x_i8_2d, x_sc_2d)
 
-            # 3. Ensure active experts in VRAM + 2-launch Grouped Indirect MoE (with fused shared_i8 add!).
-            # Chunk only on large prefill when VRAM cache holds fewer than all 384 experts.
+            # 3. Ensure active experts in VRAM + 2-launch Grouped Indirect MoE (with fused shared_i8 + optional hc_post_blk64!).
             all_res = moe_cache.is_layer_all_vram_resident(lw.layer_id)
             layer_vram_slots = (
                 moe_cache._protected_cache.num_vram_slots
@@ -2643,38 +3312,76 @@ class DeepSeekV41Flash1214Runner:
                 if routing.staged_expert_ids:
                     self._last_active_eids[lw.layer_id] = list(routing.staged_expert_ids)
 
-                k_gw13, k_gw2 = self._select_grouped_moe_kernels(ks, routing.slab)
+                k_gw13, k_gw2, did_fuse_hc = self._select_grouped_moe_kernels(ks, routing.slab, fuse_hc_post=can_fuse_hc)
                 with self._profiler.phase("moe_routed", dev):
                     mid_i8, mid_sc = run_sm120_moe_grouped_w13_swiglu(
                         k_gw13,
                         a_i8=x_i8_2d,
-                        a_row_scale=x_sc_1d,
+                        a_row_scale=x_sc_2d,
                         topk_indices=topk_indices,
                         slab=routing.slab,
                         n_dim=cfg.moe_inter_dim,
                         k_dim=cfg.dim,
                         prng_seed=self._wire_seed(),
                         workspace=ks.workspace,
+                        **gw13_extra,
                     )
-                    y_i8, y_sc = run_sm120_moe_grouped_w2_reduce(
-                        k_gw2,
-                        mid_i8=mid_i8,
-                        mid_scale=mid_sc,
-                        topk_indices=topk_indices,
-                        topk_weights=topk_weights,
-                        slab=routing.slab,
-                        n_dim=cfg.dim,
-                        k_dim=cfg.moe_inter_dim,
-                        out_mode="i8",
-                        shared_i8=sh_i8,
-                        shared_scale=sh_sc,
-                        prng_seed=self._wire_seed(),
-                        workspace=ks.workspace,
-                    )
+                    if did_fuse_hc:
+                        run_sm120_moe_grouped_w2_reduce(
+                            k_gw2,
+                            mid_i8=mid_i8,
+                            mid_scale=mid_sc,
+                            topk_indices=topk_indices,
+                            topk_weights=topk_weights,
+                            slab=routing.slab,
+                            n_dim=cfg.dim,
+                            k_dim=cfg.moe_inter_dim,
+                            out_mode=wm,
+                            shared_i8=sh_i8,
+                            shared_scale=sh_sc,
+                            epilogue="hc_post_blk64",
+                            h_q=h_q,
+                            h_s=h_s,
+                            post=ffn_post,
+                            comb=ffn_comb,
+                            inplace=True,
+                            prng_seed=self._wire_seed(),
+                            workspace=ks.workspace,
+                            **gw2_extra,
+                        )
+                    else:
+                        y_i8, y_sc = run_sm120_moe_grouped_w2_reduce(
+                            k_gw2,
+                            mid_i8=mid_i8,
+                            mid_scale=mid_sc,
+                            topk_indices=topk_indices,
+                            topk_weights=topk_weights,
+                            slab=routing.slab,
+                            n_dim=cfg.dim,
+                            k_dim=cfg.moe_inter_dim,
+                            out_mode=wm,
+                            shared_i8=sh_i8,
+                            shared_scale=sh_sc,
+                            prng_seed=self._wire_seed(),
+                            workspace=ks.workspace,
+                            **gw2_extra,
+                        )
                 moe_cache.mark_compute_submitted(compute_stream)
+                nxt_l = self._next_layer_on_dev.get(lw.layer_id)
+                if nxt_l is not None and not moe_cache.is_layer_all_vram_resident(nxt_l):
+                    likely = self._last_active_eids.get(nxt_l)
+                    if likely:
+                        moe_cache.prefetch_layer_async(nxt_l, likely, allow_ssd=False)
+                if did_fuse_hc:
+                    return None, None
+                return y_i8.view(bsz, seqlen, cfg.dim), (y_sc.view(bsz, seqlen, cfg.dim // 64) if is_b64 else y_sc.view(bsz, seqlen))
             else:
                 y_i8 = torch.empty((m_tok, cfg.dim), dtype=torch.int8, device=dev)
-                y_sc = torch.empty((m_tok,), dtype=torch.float32, device=dev)
+                y_sc = (
+                    torch.empty((m_tok, cfg.dim // 64), dtype=torch.uint8, device=dev)
+                    if is_b64
+                    else torch.empty((m_tok,), dtype=torch.float32, device=dev)
+                )
                 for m0 in range(0, m_tok, max_chunk_tok):
                     m1 = min(m_tok, m0 + max_chunk_tok)
                     t_m0 = time.perf_counter()
@@ -2686,18 +3393,19 @@ class DeepSeekV41Flash1214Runner:
                     )
                     if not routing.all_hit_vram:
                         self._profiler.add_host_ms("moe_miss", (time.perf_counter() - t_m0) * 1000.0)
-                    k_gw13, k_gw2 = self._select_grouped_moe_kernels(ks, routing.slab)
+                    k_gw13, k_gw2, _ = self._select_grouped_moe_kernels(ks, routing.slab, fuse_hc_post=False)
                     with self._profiler.phase("moe_routed", dev):
                         mid_i8, mid_sc = run_sm120_moe_grouped_w13_swiglu(
                             k_gw13,
                             a_i8=x_i8_2d[m0:m1],
-                            a_row_scale=x_sc_1d[m0:m1],
+                            a_row_scale=x_sc_2d[m0:m1],
                             topk_indices=topk_indices[m0:m1],
                             slab=routing.slab,
                             n_dim=cfg.moe_inter_dim,
                             k_dim=cfg.dim,
                             prng_seed=self._wire_seed(),
                             workspace=ks.workspace,
+                            **gw13_extra,
                         )
                         run_sm120_moe_grouped_w2_reduce(
                             k_gw2,
@@ -2708,13 +3416,14 @@ class DeepSeekV41Flash1214Runner:
                             slab=routing.slab,
                             n_dim=cfg.dim,
                             k_dim=cfg.moe_inter_dim,
-                            out_mode="i8",
+                            out_mode=wm,
                             shared_i8=sh_i8[m0:m1],
                             shared_scale=sh_sc[m0:m1],
                             prng_seed=self._wire_seed(),
                             workspace=ks.workspace,
                             out=y_i8[m0:m1],
                             out_scale=y_sc[m0:m1],
+                            **gw2_extra,
                         )
                     moe_cache.mark_compute_submitted(compute_stream)
 
@@ -2725,7 +3434,7 @@ class DeepSeekV41Flash1214Runner:
                 if likely:
                     moe_cache.prefetch_layer_async(nxt_l, likely, allow_ssd=False)
 
-            return y_i8.view(bsz, seqlen, cfg.dim), y_sc.view(bsz, seqlen)
+            return y_i8.view(bsz, seqlen, cfg.dim), (y_sc.view(bsz, seqlen, cfg.dim // 64) if is_b64 else y_sc.view(bsz, seqlen))
 
     # ------------------------------------------------------------------
     # Speedup #3: Steady-state M=1 CUDA Graph capture & replay
@@ -2785,38 +3494,102 @@ class DeepSeekV41Flash1214Runner:
             saved_sf = lw.window_kv_cache.sf[0, 0].clone()
             saved_gs = lw.window_kv_cache.gscale[0, 0].clone()
 
+            is_b64 = self.use_blk64_wires
+            wm: Literal["i8", "blk64_i8"] = self.wire_mode
+            sh_w13_extra: dict[str, Any] = {}
+            gw13_extra: dict[str, Any] = {}
+            gw2_extra: dict[str, Any] = {}
+            if is_b64:
+                if "act_mode" in _RUN_FUSED_W13_PARAMS:
+                    sh_w13_extra["act_mode"] = "blk64_i8"
+                if "out_mode" in _RUN_FUSED_W13_PARAMS:
+                    sh_w13_extra["out_mode"] = "blk64_i8"
+                if "act_mode" in _RUN_GROUPED_W13_PARAMS:
+                    gw13_extra["act_mode"] = "blk64_i8"
+                if "out_mode" in _RUN_GROUPED_W13_PARAMS:
+                    gw13_extra["out_mode"] = "blk64_i8"
+                if "act_mode" in _RUN_GROUPED_W2_PARAMS:
+                    gw2_extra["act_mode"] = "blk64_i8"
+                if "shared_mode" in _RUN_GROUPED_W2_PARAMS:
+                    gw2_extra["shared_mode"] = "blk64_i8"
+
             def _body() -> tuple[Any, ...]:
                 x_i8, x_sc, attn_pre, attn_post, attn_comb = run_sm120_hc_mix_pre_norm(
                     h_q_in, h_s_in, lw.hc_attn_fn_q, lw.hc_attn_fn_sc, lw.hc_attn_scale, lw.hc_attn_base,
                     lw.attn_norm_w, pre_in=pre_in, sinkhorn_iters=cfg.hc_sinkhorn_iters,
-                    norm_eps=cfg.norm_eps, hc_eps=cfg.hc_eps, prng_seed=0,
-                    compiled=ks.hc_mix_pre_norm,
+                    norm_eps=cfg.norm_eps, hc_eps=cfg.hc_eps, out_mode=wm, prng_seed=0,
+                    compiled=ks.hc_mix_pre_norm_blk64 if (is_b64 and ks.hc_mix_pre_norm_blk64 is not None) else ks.hc_mix_pre_norm,
                 )
                 x2 = x_i8.view(1, cfg.dim)
-                xs = x_sc.view(1)
-                qr_p_i8, qr_p_sc = run_sm120_mxfp8_gemm(
-                    ks.mxfp8_i8_to_i8, act_mode="i8", out_mode="i8", a=x2, a_scale=xs,
-                    w_fp8=lw.wq_a_w, w_scale=lw.wq_a_s, groups=1, prng_seed=0, workspace=cg_ws,
-                )
-                qr_i8, qr_sc = self._swar_rmsnorm_i8(dev, ks.swar_rmsnorm_i8_q, qr_p_i8, qr_p_sc, lw.q_norm_w, cfg.q_lora_rank)
-                qp_i8, qp_sc = run_sm120_mxfp8_gemm(
-                    ks.mxfp8_i8_to_i8, act_mode="i8", out_mode="i8", a=qr_i8, a_scale=qr_sc,
-                    w_fp8=lw.wq_b_w, w_scale=lw.wq_b_s, groups=1, prng_seed=0, workspace=cg_ws,
-                )
-                q_r_i8, q_r_sc = run_sm120_q_rope_i8(
-                    qp_i8.view(1, 1, cfg.n_heads, cfg.head_dim), qp_sc.view(1, 1), cos_in, sin_in,
-                    rope_dim=rd, inverse=False, prng_seed=0, compiled=ks.q_rope_i8_attn,
-                )
-                kvp_i8, kvp_sc = run_sm120_mxfp8_gemm(
-                    ks.mxfp8_i8_to_i8, act_mode="i8", out_mode="i8", a=x2, a_scale=xs,
-                    w_fp8=lw.wkv_w, w_scale=lw.wkv_s, groups=1, prng_seed=0, workspace=cg_ws,
-                )
-                run_sm120_kv_norm_rope_nvfp4(
-                    kvp_i8.view(1, 1, cfg.head_dim), kvp_sc.view(1, 1), lw.kv_norm_w, cos_in, sin_in,
-                    eps=cfg.norm_eps, rope_dim=rd, dst_slots=slot_in,
-                    out_fp4=lw.window_kv_cache.fp4[0], out_sf=lw.window_kv_cache.sf[0],
-                    out_gscale=lw.window_kv_cache.gscale[0], compiled=ks.kv_norm_rope_nvfp4,
-                )
+                xs = x_sc.view(1, cfg.dim // 64) if is_b64 else x_sc.view(1)
+                kv_done = False
+                if ks.fused_wq_a_wkv is not None:
+                    if ks.fused_wq_a_wkv_ep2 == "kv_norm_rope_nvfp4":
+                        (qr_p_i8, qr_p_sc), _ = _sm120_tc_jit_mod.run_sm120_mxfp8_fused_dual_gemm(
+                            ks.fused_wq_a_wkv, act_mode=wm, out_mode1=wm, out_mode2=wm,
+                            a=x2, a_scale=xs, w1_fp8=lw.wq_a_w, w1_scale=lw.wq_a_s,
+                            w2_fp8=lw.wkv_w, w2_scale=lw.wkv_s, epilogue1="none", epilogue2="kv_norm_rope_nvfp4",
+                            prng_seed=0, workspace=cg_ws, cos_i16=cos_in, sin_i16=sin_in, rope_dim=rd,
+                            kv_norm_w=lw.kv_norm_w, dst_slots=slot_in,
+                            out2_fp4=lw.window_kv_cache.fp4[0], out2_sf=lw.window_kv_cache.sf[0],
+                            out2_gscale=lw.window_kv_cache.gscale[0],
+                        )
+                        kv_done = True
+                    else:
+                        (qr_p_i8, qr_p_sc), (kvp_i8, kvp_sc) = _sm120_tc_jit_mod.run_sm120_mxfp8_fused_dual_gemm(
+                            ks.fused_wq_a_wkv, act_mode=wm, out_mode1=wm, out_mode2=wm,
+                            a=x2, a_scale=xs, w1_fp8=lw.wq_a_w, w1_scale=lw.wq_a_s,
+                            w2_fp8=lw.wkv_w, w2_scale=lw.wkv_s, epilogue1="none", epilogue2="none",
+                            prng_seed=0, workspace=cg_ws,
+                        )
+                else:
+                    qr_p_i8, qr_p_sc = self._mxfp8_i8_to_i8(dev, x2, xs, lw.wq_a_w, lw.wq_a_s, workspace=cg_ws)
+                    if ks.fused_wkv_kvnorm is not None:
+                        run_sm120_mxfp8_gemm(
+                            ks.fused_wkv_kvnorm, act_mode=wm, out_mode=wm, a=x2, a_scale=xs,
+                            w_fp8=lw.wkv_w, w_scale=lw.wkv_s, epilogue="kv_norm_rope_nvfp4",
+                            head_dim=cfg.head_dim, cos_i16=cos_in, sin_i16=sin_in, rope_dim=rd,
+                            kv_norm_w=lw.kv_norm_w, dst_slots=slot_in,
+                            out_fp4=lw.window_kv_cache.fp4[0], out_sf=lw.window_kv_cache.sf[0],
+                            out_gscale=lw.window_kv_cache.gscale[0], prng_seed=0, workspace=cg_ws,
+                        )
+                        kv_done = True
+                    else:
+                        kvp_i8, kvp_sc = self._mxfp8_i8_to_i8(dev, x2, xs, lw.wkv_w, lw.wkv_s, workspace=cg_ws)
+
+                if is_b64 and ks.swar_rmsnorm_blk64_q is not None:
+                    qr_i8, qr_sc = run_sm120_swar_rmsnorm_blk64(
+                        qr_p_i8, qr_p_sc, lw.q_norm_w, eps=cfg.norm_eps,
+                        act_mode="blk64_i8", out_mode="blk64_i8", prng_seed=0, compiled=ks.swar_rmsnorm_blk64_q,
+                    )
+                else:
+                    qr_i8, qr_sc = self._swar_rmsnorm_i8(dev, ks.swar_rmsnorm_i8_q, qr_p_i8, qr_p_sc, lw.q_norm_w, cfg.q_lora_rank)
+
+                if ks.fused_wq_b_qrope is not None:
+                    q_r_i8, q_r_sc = run_sm120_mxfp8_gemm(
+                        ks.fused_wq_b_qrope, act_mode=wm, out_mode="i8", a=qr_i8, a_scale=qr_sc,
+                        w_fp8=lw.wq_b_w, w_scale=lw.wq_b_s, epilogue="q14_rope", head_dim=cfg.head_dim,
+                        cos_i16=cos_in, sin_i16=sin_in, rope_dim=rd, prng_seed=0, workspace=cg_ws,
+                    )
+                    q_r_i8 = q_r_i8.view(1, 1, cfg.n_heads, cfg.head_dim)
+                    q_r_sc = q_r_sc.view(1, 1, cfg.n_heads)
+                else:
+                    qp_i8, qp_sc = self._mxfp8_i8_to_i8(dev, qr_i8, qr_sc, lw.wq_b_w, lw.wq_b_s, workspace=cg_ws)
+                    q_r_i8, q_r_sc = run_sm120_q_rope_i8(
+                        qp_i8.view(1, 1, cfg.n_heads, cfg.head_dim),
+                        qp_sc.view(1, 1, cfg.n_heads, cfg.head_dim // 64) if is_b64 else qp_sc.view(1, 1),
+                        cos_in, sin_in, rope_dim=rd, inverse=False, act_mode=wm, prng_seed=0,
+                        compiled=ks.q_rope_blk64_attn if (is_b64 and ks.q_rope_blk64_attn is not None) else ks.q_rope_i8_attn,
+                    )
+                if not kv_done:
+                    run_sm120_kv_norm_rope_nvfp4(
+                        kvp_i8.view(1, 1, cfg.head_dim),
+                        kvp_sc.view(1, 1, cfg.head_dim // 64) if is_b64 else kvp_sc.view(1, 1),
+                        lw.kv_norm_w, cos_in, sin_in, eps=cfg.norm_eps, act_mode=wm, rope_dim=rd, dst_slots=slot_in,
+                        out_fp4=lw.window_kv_cache.fp4[0], out_sf=lw.window_kv_cache.sf[0],
+                        out_gscale=lw.window_kv_cache.gscale[0],
+                        compiled=ks.kv_norm_rope_nvfp4_blk64 if (is_b64 and ks.kv_norm_rope_nvfp4_blk64 is not None) else ks.kv_norm_rope_nvfp4,
+                    )
                 tmp_f32, tmp_amax, tmp_done = cg_aws.ensure(1, cfg.n_heads * cfg.head_dim)
                 o_i8, o_sc = run_sm120_nvfp4_sparse_attn_i8(
                     q_r_i8, q_r_sc, lw.window_kv_cache.fp4[:1], lw.window_kv_cache.sf[:1], lw.window_kv_cache.gscale[:1],
@@ -2825,57 +3598,71 @@ class DeepSeekV41Flash1214Runner:
                     tmp_f32=tmp_f32, tmp_amax_u32=tmp_amax, tmp_done=tmp_done, compiled=ks.nvfp4_sparse_attn_i8,
                 )
                 oa_i8, oa_sc = run_sm120_mxfp8_gemm(
-                    ks.mxfp8_wo_a_i8_to_i8, act_mode="i8", out_mode="i8", a=o_i8.view(1, cfg.o_groups, -1), a_scale=o_sc,
+                    ks.mxfp8_wo_a_i8_to_blk64 if (is_b64 and ks.mxfp8_wo_a_i8_to_blk64 is not None) else ks.mxfp8_wo_a_i8_to_i8,
+                    act_mode="i8", out_mode=wm, a=o_i8.view(1, cfg.o_groups, -1), a_scale=o_sc,
                     w_fp8=lw.wo_a_w, w_scale=lw.wo_a_s, groups=cfg.o_groups, prng_seed=0, workspace=cg_ws,
                 )
-                ya_i8, ya_sc = run_sm120_mxfp8_gemm(
-                    ks.mxfp8_i8_to_i8, act_mode="i8", out_mode="i8", a=oa_i8, a_scale=oa_sc,
-                    w_fp8=lw.wo_b_w, w_scale=lw.wo_b_s, groups=1, prng_seed=0, workspace=cg_ws,
-                )
-                run_sm120_hc_post_blk64_i8(
-                    ya_i8.view(1, 1, cfg.dim), ya_sc.view(1, 1), h_q_in, h_s_in, attn_post, attn_comb,
-                    inplace=True, prng_seed=0, compiled=ks.hc_post_blk64_i8,
-                )
+                if ks.fused_wo_b_hc_post is not None:
+                    run_sm120_mxfp8_gemm(
+                        ks.fused_wo_b_hc_post, act_mode=wm, out_mode=wm, a=oa_i8, a_scale=oa_sc,
+                        w_fp8=lw.wo_b_w, w_scale=lw.wo_b_s, epilogue="hc_post_blk64",
+                        h_q=h_q_in, h_s=h_s_in, post=attn_post, comb=attn_comb, inplace=True,
+                        prng_seed=0, workspace=cg_ws,
+                    )
+                else:
+                    ya_i8, ya_sc = self._mxfp8_i8_to_i8(dev, oa_i8, oa_sc, lw.wo_b_w, lw.wo_b_s, workspace=cg_ws)
+                    run_sm120_hc_post_blk64_i8(
+                        ya_i8.view(1, 1, cfg.dim), ya_sc.view(1, 1, cfg.dim // 64) if is_b64 else ya_sc.view(1, 1),
+                        h_q_in, h_s_in, attn_post, attn_comb, act_mode=wm, inplace=True, prng_seed=0,
+                        compiled=ks.hc_post_blk64_from_blk64 if (is_b64 and ks.hc_post_blk64_from_blk64 is not None) else ks.hc_post_blk64_i8,
+                    )
                 xf_i8, xf_sc, ffn_pre, ffn_post, ffn_comb = run_sm120_hc_mix_pre_norm(
                     h_q_in, h_s_in, lw.hc_ffn_fn_q, lw.hc_ffn_fn_sc, lw.hc_ffn_scale, lw.hc_ffn_base,
                     lw.ffn_norm_w, pre_in=attn_pre, sinkhorn_iters=cfg.hc_sinkhorn_iters,
-                    norm_eps=cfg.norm_eps, hc_eps=cfg.hc_eps, prng_seed=0,
-                    compiled=ks.hc_mix_pre_norm,
+                    norm_eps=cfg.norm_eps, hc_eps=cfg.hc_eps, out_mode=wm, prng_seed=0,
+                    compiled=ks.hc_mix_pre_norm_blk64 if (is_b64 and ks.hc_mix_pre_norm_blk64 is not None) else ks.hc_mix_pre_norm,
                 )
                 xf2 = xf_i8.view(1, cfg.dim)
-                xfs = xf_sc.view(1)
+                xfs = xf_sc.view(1, cfg.dim // 64) if is_b64 else xf_sc.view(1)
                 r_idx, r_wt = run_sm120_moe_router_i8(
                     xf2, xfs, lw.gate_w_i8, lw.gate_w_sc, bias=lw.gate_bias_f32,
                     topk=cfg.n_activated_experts, score_func=cfg.score_func,  # type: ignore[arg-type]
-                    norm_topk_prob=cfg.norm_topk_prob, route_scale=cfg.route_scale, compiled=ks.moe_router_i8,
+                    norm_topk_prob=cfg.norm_topk_prob, route_scale=cfg.route_scale, act_mode=wm,
+                    compiled=ks.moe_router_blk64 if (is_b64 and ks.moe_router_blk64 is not None) else ks.moe_router_i8,
                 )
                 sh_mid_i8, sh_mid_sc = run_sm120_moe_fused_w13_swiglu(
                     ks.shared_w13_swiglu, a_i8=xf2, a_row_scale=xfs,
                     w1_data=lw.shared_w1_w, w1_scale=lw.shared_w1_s, w3_data=lw.shared_w3_w, w3_scale=lw.shared_w3_s,
-                    prng_seed=0, workspace=cg_ws,
+                    prng_seed=0, workspace=cg_ws, **sh_w13_extra,
                 )
-                sh_i8, sh_sc = run_sm120_mxfp8_gemm(
-                    ks.mxfp8_i8_to_i8, act_mode="i8", out_mode="i8", a=sh_mid_i8, a_scale=sh_mid_sc,
-                    w_fp8=lw.shared_w2_w, w_scale=lw.shared_w2_s, groups=1, prng_seed=0, workspace=cg_ws,
-                )
+                sh_i8, sh_sc = self._mxfp8_i8_to_i8(dev, sh_mid_i8, sh_mid_sc, lw.shared_w2_w, lw.shared_w2_s, workspace=cg_ws)
                 if full_layer:
                     routing = moe_cache.ensure_experts_for_gpu_routing(
                         lw.layer_id, r_idx, allow_sync=False
                     )
-                    k_gw13, k_gw2 = self._select_grouped_moe_kernels(ks, routing.slab)
+                    k_gw13, k_gw2, did_fuse_hc = self._select_grouped_moe_kernels(ks, routing.slab, fuse_hc_post=True)
                     m_i8, m_sc = run_sm120_moe_grouped_w13_swiglu(
                         k_gw13, a_i8=xf2, a_row_scale=xfs, topk_indices=r_idx, slab=routing.slab,
-                        n_dim=cfg.moe_inter_dim, k_dim=cfg.dim, prng_seed=0, workspace=cg_ws,
+                        n_dim=cfg.moe_inter_dim, k_dim=cfg.dim, prng_seed=0, workspace=cg_ws, **gw13_extra,
                     )
-                    ym_i8, ym_sc = run_sm120_moe_grouped_w2_reduce(
-                        k_gw2, mid_i8=m_i8, mid_scale=m_sc, topk_indices=r_idx, topk_weights=r_wt, slab=routing.slab,
-                        n_dim=cfg.dim, k_dim=cfg.moe_inter_dim, out_mode="i8", shared_i8=sh_i8, shared_scale=sh_sc,
-                        prng_seed=0, workspace=cg_ws,
-                    )
-                    run_sm120_hc_post_blk64_i8(
-                        ym_i8.view(1, 1, cfg.dim), ym_sc.view(1, 1), h_q_in, h_s_in, ffn_post, ffn_comb,
-                        inplace=True, prng_seed=0, compiled=ks.hc_post_blk64_i8,
-                    )
+                    if did_fuse_hc:
+                        run_sm120_moe_grouped_w2_reduce(
+                            k_gw2, mid_i8=m_i8, mid_scale=m_sc, topk_indices=r_idx, topk_weights=r_wt, slab=routing.slab,
+                            n_dim=cfg.dim, k_dim=cfg.moe_inter_dim, out_mode=wm, shared_i8=sh_i8, shared_scale=sh_sc,
+                            epilogue="hc_post_blk64", h_q=h_q_in, h_s=h_s_in, post=ffn_post, comb=ffn_comb, inplace=True,
+                            prng_seed=0, workspace=cg_ws, **gw2_extra,
+                        )
+                    else:
+                        ym_i8, ym_sc = run_sm120_moe_grouped_w2_reduce(
+                            k_gw2, mid_i8=m_i8, mid_scale=m_sc, topk_indices=r_idx, topk_weights=r_wt, slab=routing.slab,
+                            n_dim=cfg.dim, k_dim=cfg.moe_inter_dim, out_mode=wm, shared_i8=sh_i8, shared_scale=sh_sc,
+                            prng_seed=0, workspace=cg_ws, **gw2_extra,
+                        )
+                        run_sm120_hc_post_blk64_i8(
+                            ym_i8.view(1, 1, cfg.dim), ym_sc.view(1, 1, cfg.dim // 64) if is_b64 else ym_sc.view(1, 1),
+                            h_q_in, h_s_in, ffn_post, ffn_comb, act_mode=wm, inplace=True, prng_seed=0,
+                            compiled=ks.hc_post_blk64_from_blk64 if (is_b64 and ks.hc_post_blk64_from_blk64 is not None) else ks.hc_post_blk64_i8,
+                        )
                     return (ffn_pre,)
                 return (ffn_pre, ffn_post, ffn_comb, xf2, xfs, r_idx, r_wt, sh_i8, sh_sc)
 
@@ -2955,45 +3742,71 @@ class DeepSeekV41Flash1214Runner:
             pre_in = torch.zeros((1, 1, cfg.hc_mult), dtype=torch.float32, device=dev)
             pre_in[:, :, 0] = 1.0
 
+            is_b64 = self.use_blk64_wires
+            wm: Literal["i8", "blk64_i8"] = self.wire_mode
+            sh_w13_extra: dict[str, Any] = {}
+            gw13_extra: dict[str, Any] = {}
+            gw2_extra: dict[str, Any] = {}
+            if is_b64:
+                if "act_mode" in _RUN_FUSED_W13_PARAMS:
+                    sh_w13_extra["act_mode"] = "blk64_i8"
+                if "out_mode" in _RUN_FUSED_W13_PARAMS:
+                    sh_w13_extra["out_mode"] = "blk64_i8"
+                if "act_mode" in _RUN_GROUPED_W13_PARAMS:
+                    gw13_extra["act_mode"] = "blk64_i8"
+                if "out_mode" in _RUN_GROUPED_W13_PARAMS:
+                    gw13_extra["out_mode"] = "blk64_i8"
+                if "act_mode" in _RUN_GROUPED_W2_PARAMS:
+                    gw2_extra["act_mode"] = "blk64_i8"
+                if "shared_mode" in _RUN_GROUPED_W2_PARAMS:
+                    gw2_extra["shared_mode"] = "blk64_i8"
+
             def _ffn_body() -> tuple[Any, ...]:
                 xf_i8, xf_sc, ffn_pre, ffn_post, ffn_comb = run_sm120_hc_mix_pre_norm(
                     h_q_in, h_s_in, lw.hc_ffn_fn_q, lw.hc_ffn_fn_sc, lw.hc_ffn_scale, lw.hc_ffn_base,
                     lw.ffn_norm_w, pre_in=pre_in, sinkhorn_iters=cfg.hc_sinkhorn_iters,
-                    norm_eps=cfg.norm_eps, hc_eps=cfg.hc_eps, prng_seed=0,
-                    compiled=ks.hc_mix_pre_norm,
+                    norm_eps=cfg.norm_eps, hc_eps=cfg.hc_eps, out_mode=wm, prng_seed=0,
+                    compiled=ks.hc_mix_pre_norm_blk64 if (is_b64 and ks.hc_mix_pre_norm_blk64 is not None) else ks.hc_mix_pre_norm,
                 )
                 xf2 = xf_i8.view(1, cfg.dim)
-                xfs = xf_sc.view(1)
+                xfs = xf_sc.view(1, cfg.dim // 64) if is_b64 else xf_sc.view(1)
                 r_idx, r_wt = run_sm120_moe_router_i8(
                     xf2, xfs, lw.gate_w_i8, lw.gate_w_sc, bias=lw.gate_bias_f32,
                     topk=cfg.n_activated_experts, score_func=cfg.score_func,  # type: ignore[arg-type]
-                    norm_topk_prob=cfg.norm_topk_prob, route_scale=cfg.route_scale, compiled=ks.moe_router_i8,
+                    norm_topk_prob=cfg.norm_topk_prob, route_scale=cfg.route_scale, act_mode=wm,
+                    compiled=ks.moe_router_blk64 if (is_b64 and ks.moe_router_blk64 is not None) else ks.moe_router_i8,
                 )
                 sh_mid_i8, sh_mid_sc = run_sm120_moe_fused_w13_swiglu(
                     ks.shared_w13_swiglu, a_i8=xf2, a_row_scale=xfs,
                     w1_data=lw.shared_w1_w, w1_scale=lw.shared_w1_s, w3_data=lw.shared_w3_w, w3_scale=lw.shared_w3_s,
-                    prng_seed=0, workspace=cg_ws,
+                    prng_seed=0, workspace=cg_ws, **sh_w13_extra,
                 )
-                sh_i8, sh_sc = run_sm120_mxfp8_gemm(
-                    ks.mxfp8_i8_to_i8, act_mode="i8", out_mode="i8", a=sh_mid_i8, a_scale=sh_mid_sc,
-                    w_fp8=lw.shared_w2_w, w_scale=lw.shared_w2_s, groups=1, prng_seed=0, workspace=cg_ws,
-                )
+                sh_i8, sh_sc = self._mxfp8_i8_to_i8(dev, sh_mid_i8, sh_mid_sc, lw.shared_w2_w, lw.shared_w2_s, workspace=cg_ws)
                 if full_ffn:
                     routing = moe_cache.ensure_experts_for_gpu_routing(lw.layer_id, r_idx, allow_sync=False)
-                    k_gw13, k_gw2 = self._select_grouped_moe_kernels(ks, routing.slab)
+                    k_gw13, k_gw2, did_fuse_hc = self._select_grouped_moe_kernels(ks, routing.slab, fuse_hc_post=True)
                     m_i8, m_sc = run_sm120_moe_grouped_w13_swiglu(
                         k_gw13, a_i8=xf2, a_row_scale=xfs, topk_indices=r_idx, slab=routing.slab,
-                        n_dim=cfg.moe_inter_dim, k_dim=cfg.dim, prng_seed=0, workspace=cg_ws,
+                        n_dim=cfg.moe_inter_dim, k_dim=cfg.dim, prng_seed=0, workspace=cg_ws, **gw13_extra,
                     )
-                    ym_i8, ym_sc = run_sm120_moe_grouped_w2_reduce(
-                        k_gw2, mid_i8=m_i8, mid_scale=m_sc, topk_indices=r_idx, topk_weights=r_wt, slab=routing.slab,
-                        n_dim=cfg.dim, k_dim=cfg.moe_inter_dim, out_mode="i8", shared_i8=sh_i8, shared_scale=sh_sc,
-                        prng_seed=0, workspace=cg_ws,
-                    )
-                    run_sm120_hc_post_blk64_i8(
-                        ym_i8.view(1, 1, cfg.dim), ym_sc.view(1, 1), h_q_in, h_s_in, ffn_post, ffn_comb,
-                        inplace=True, prng_seed=0, compiled=ks.hc_post_blk64_i8,
-                    )
+                    if did_fuse_hc:
+                        run_sm120_moe_grouped_w2_reduce(
+                            k_gw2, mid_i8=m_i8, mid_scale=m_sc, topk_indices=r_idx, topk_weights=r_wt, slab=routing.slab,
+                            n_dim=cfg.dim, k_dim=cfg.moe_inter_dim, out_mode=wm, shared_i8=sh_i8, shared_scale=sh_sc,
+                            epilogue="hc_post_blk64", h_q=h_q_in, h_s=h_s_in, post=ffn_post, comb=ffn_comb, inplace=True,
+                            prng_seed=0, workspace=cg_ws, **gw2_extra,
+                        )
+                    else:
+                        ym_i8, ym_sc = run_sm120_moe_grouped_w2_reduce(
+                            k_gw2, mid_i8=m_i8, mid_scale=m_sc, topk_indices=r_idx, topk_weights=r_wt, slab=routing.slab,
+                            n_dim=cfg.dim, k_dim=cfg.moe_inter_dim, out_mode=wm, shared_i8=sh_i8, shared_scale=sh_sc,
+                            prng_seed=0, workspace=cg_ws, **gw2_extra,
+                        )
+                        run_sm120_hc_post_blk64_i8(
+                            ym_i8.view(1, 1, cfg.dim), ym_sc.view(1, 1, cfg.dim // 64) if is_b64 else ym_sc.view(1, 1),
+                            h_q_in, h_s_in, ffn_post, ffn_comb, act_mode=wm, inplace=True, prng_seed=0,
+                            compiled=ks.hc_post_blk64_from_blk64 if (is_b64 and ks.hc_post_blk64_from_blk64 is not None) else ks.hc_post_blk64_i8,
+                        )
                     return (ffn_pre,)
                 return (ffn_pre, ffn_post, ffn_comb, xf2, xfs, r_idx, r_wt, sh_i8, sh_sc)
 
@@ -3143,33 +3956,63 @@ class DeepSeekV41Flash1214Runner:
                             self._profiler.add_host_ms("moe_miss", (time.perf_counter() - t_m0) * 1000.0)
                         if routing.staged_expert_ids:
                             self._last_active_eids[lw.layer_id] = list(routing.staged_expert_ids)
-                        k_gw13, k_gw2 = self._select_grouped_moe_kernels(ks, routing.slab)
+                        is_b64 = self.use_blk64_wires
+                        wm = self.wire_mode
+                        gw13_extra: dict[str, Any] = {}
+                        gw2_extra: dict[str, Any] = {}
+                        if is_b64:
+                            if "act_mode" in _RUN_GROUPED_W13_PARAMS:
+                                gw13_extra["act_mode"] = "blk64_i8"
+                            if "out_mode" in _RUN_GROUPED_W13_PARAMS:
+                                gw13_extra["out_mode"] = "blk64_i8"
+                            if "act_mode" in _RUN_GROUPED_W2_PARAMS:
+                                gw2_extra["act_mode"] = "blk64_i8"
+                            if "shared_mode" in _RUN_GROUPED_W2_PARAMS:
+                                gw2_extra["shared_mode"] = "blk64_i8"
+                        k_gw13, k_gw2, did_fuse_hc = self._select_grouped_moe_kernels(ks, routing.slab, fuse_hc_post=True)
                         with self._profiler.phase("moe_routed", dev):
                             mid_i8, mid_sc = run_sm120_moe_grouped_w13_swiglu(
                                 k_gw13, a_i8=cg.x_ffn_i8_out, a_row_scale=cg.x_ffn_sc_out,
                                 topk_indices=cg.router_idx_out, slab=routing.slab,
                                 n_dim=cfg.moe_inter_dim, k_dim=cfg.dim, prng_seed=self._wire_seed(),
-                                workspace=ks.workspace,
+                                workspace=ks.workspace, **gw13_extra,
                             )
-                            ym_i8, ym_sc = run_sm120_moe_grouped_w2_reduce(
-                                k_gw2, mid_i8=mid_i8, mid_scale=mid_sc,
-                                topk_indices=cg.router_idx_out, topk_weights=cg.router_wt_out, slab=routing.slab,
-                                n_dim=cfg.dim, k_dim=cfg.moe_inter_dim, out_mode="i8",
-                                shared_i8=cg.shared_i8_out, shared_scale=cg.shared_sc_out,
-                                prng_seed=self._wire_seed(), workspace=ks.workspace,
-                            )
+                            if did_fuse_hc:
+                                run_sm120_moe_grouped_w2_reduce(
+                                    k_gw2, mid_i8=mid_i8, mid_scale=mid_sc,
+                                    topk_indices=cg.router_idx_out, topk_weights=cg.router_wt_out, slab=routing.slab,
+                                    n_dim=cfg.dim, k_dim=cfg.moe_inter_dim, out_mode=wm,
+                                    shared_i8=cg.shared_i8_out, shared_scale=cg.shared_sc_out,
+                                    epilogue="hc_post_blk64", h_q=cg.h_q_in, h_s=cg.h_s_in,
+                                    post=cg.ffn_post_out, comb=cg.ffn_comb_out, inplace=True,
+                                    prng_seed=self._wire_seed(), workspace=ks.workspace, **gw2_extra,
+                                )
+                                ym_i8, ym_sc = None, None
+                            else:
+                                ym_i8, ym_sc = run_sm120_moe_grouped_w2_reduce(
+                                    k_gw2, mid_i8=mid_i8, mid_scale=mid_sc,
+                                    topk_indices=cg.router_idx_out, topk_weights=cg.router_wt_out, slab=routing.slab,
+                                    n_dim=cfg.dim, k_dim=cfg.moe_inter_dim, out_mode=wm,
+                                    shared_i8=cg.shared_i8_out, shared_scale=cg.shared_sc_out,
+                                    prng_seed=self._wire_seed(), workspace=ks.workspace, **gw2_extra,
+                                )
                         moe_cache.mark_compute_submitted(compute_stream)
                         nxt_l = self._next_layer_on_dev.get(lw.layer_id)
                         if nxt_l is not None and not moe_cache.is_layer_all_vram_resident(nxt_l):
                             likely = self._last_active_eids.get(nxt_l)
                             if likely:
                                 moe_cache.prefetch_layer_async(nxt_l, likely, allow_ssd=False)
-                        with self._profiler.phase("hc_norm", dev):
-                            h_q_out, h_s_out = run_sm120_hc_post_blk64_i8(
-                                ym_i8.view(1, 1, cfg.dim), ym_sc.view(1, 1),
-                                cg.h_q_in, cg.h_s_in, cg.ffn_post_out, cg.ffn_comb_out,
-                                inplace=True, prng_seed=self._wire_seed(), compiled=ks.hc_post_blk64_i8,
-                            )
+                        if ym_i8 is not None and ym_sc is not None:
+                            with self._profiler.phase("hc_norm", dev):
+                                h_q_out, h_s_out = run_sm120_hc_post_blk64_i8(
+                                    ym_i8.view(1, 1, cfg.dim),
+                                    ym_sc.view(1, 1, cfg.dim // 64) if is_b64 else ym_sc.view(1, 1),
+                                    cg.h_q_in, cg.h_s_in, cg.ffn_post_out, cg.ffn_comb_out,
+                                    act_mode=wm, inplace=True, prng_seed=self._wire_seed(),
+                                    compiled=ks.hc_post_blk64_from_blk64 if (is_b64 and ks.hc_post_blk64_from_blk64 is not None) else ks.hc_post_blk64_i8,
+                                )
+                        else:
+                            h_q_out, h_s_out = cg.h_q_in, cg.h_s_in
                         return h_q_out, h_s_out, cg.ffn_pre_out
 
                 # Engram (layers 1 & 14): mxfp8_raw SSD -> INT8 wire -> QK-gate directly on (h_q, h_s)!
@@ -3188,7 +4031,12 @@ class DeepSeekV41Flash1214Runner:
                             )
                         h_q, h_s = self._run_engram_blk64(lw, h_q, h_s, lookup_raw[0], lookup_raw[1])
 
-                # Attention sub-block: fused hc_mix_pre_norm -> zero-BF16 attention -> hc_post_blk64_i8!
+                is_b64 = self.use_blk64_wires
+                wm = self.wire_mode
+                hc_pre_k = ks.hc_mix_pre_norm_blk64 if (is_b64 and ks.hc_mix_pre_norm_blk64 is not None) else ks.hc_mix_pre_norm
+                hc_post_k = ks.hc_post_blk64_from_blk64 if (is_b64 and ks.hc_post_blk64_from_blk64 is not None) else ks.hc_post_blk64_i8
+
+                # Attention sub-block: fused hc_mix_pre_norm -> zero-BF16 attention (+ optional fused hc_post)!
                 with self._profiler.phase("hc_norm", dev):
                     x_i8, x_sc, attn_pre, attn_post, attn_comb = run_sm120_hc_mix_pre_norm(
                         h_q,
@@ -3199,28 +4047,39 @@ class DeepSeekV41Flash1214Runner:
                         lw.hc_attn_base,
                         lw.attn_norm_w,
                         pre_in=pre_mix,
+                        out_mode=wm,
                         sinkhorn_iters=cfg.hc_sinkhorn_iters,
                         norm_eps=cfg.norm_eps,
                         hc_eps=cfg.hc_eps,
                         prng_seed=self._wire_seed(),
-                        compiled=ks.hc_mix_pre_norm,
+                        compiled=hc_pre_k,
                     )
                 with self._profiler.phase("attn", dev):
                     y_attn_i8, y_attn_sc = self._run_attention_i8(
-                        lw, x_i8, x_sc, start_pos, spec_snapshot=spec_snapshot
+                        lw,
+                        x_i8,
+                        x_sc,
+                        start_pos,
+                        spec_snapshot=spec_snapshot,
+                        h_q=h_q,
+                        h_s=h_s,
+                        attn_post=attn_post,
+                        attn_comb=attn_comb,
                     )
-                with self._profiler.phase("hc_norm", dev):
-                    h_q, h_s = run_sm120_hc_post_blk64_i8(
-                        y_attn_i8,
-                        y_attn_sc,
-                        h_q,
-                        h_s,
-                        attn_post,
-                        attn_comb,
-                        inplace=True,
-                        prng_seed=self._wire_seed(),
-                        compiled=ks.hc_post_blk64_i8,
-                    )
+                if y_attn_i8 is not None and y_attn_sc is not None:
+                    with self._profiler.phase("hc_norm", dev):
+                        h_q, h_s = run_sm120_hc_post_blk64_i8(
+                            y_attn_i8,
+                            y_attn_sc,
+                            h_q,
+                            h_s,
+                            attn_post,
+                            attn_comb,
+                            act_mode=wm,
+                            inplace=True,
+                            prng_seed=self._wire_seed(),
+                            compiled=hc_post_k,
+                        )
 
                 # FFN (MoE) sub-block: CUDA Graph fast path on M=1 decode, or eager zero-BF16 path!
                 if self.cuda_graph_enabled and bsz == 1 and seqlen == 1 and start_pos > 0 and spec_snapshot is None:
@@ -3254,33 +4113,60 @@ class DeepSeekV41Flash1214Runner:
                             self._profiler.add_host_ms("moe_miss", (time.perf_counter() - t_m0) * 1000.0)
                         if routing.staged_expert_ids:
                             self._last_active_eids[lw.layer_id] = list(routing.staged_expert_ids)
-                        k_gw13, k_gw2 = self._select_grouped_moe_kernels(ks, routing.slab)
+                        gw13_extra: dict[str, Any] = {}
+                        gw2_extra: dict[str, Any] = {}
+                        if is_b64:
+                            if "act_mode" in _RUN_GROUPED_W13_PARAMS:
+                                gw13_extra["act_mode"] = "blk64_i8"
+                            if "out_mode" in _RUN_GROUPED_W13_PARAMS:
+                                gw13_extra["out_mode"] = "blk64_i8"
+                            if "act_mode" in _RUN_GROUPED_W2_PARAMS:
+                                gw2_extra["act_mode"] = "blk64_i8"
+                            if "shared_mode" in _RUN_GROUPED_W2_PARAMS:
+                                gw2_extra["shared_mode"] = "blk64_i8"
+                        k_gw13, k_gw2, did_fuse_hc = self._select_grouped_moe_kernels(ks, routing.slab, fuse_hc_post=True)
                         with self._profiler.phase("moe_routed", dev):
                             mid_i8, mid_sc = run_sm120_moe_grouped_w13_swiglu(
                                 k_gw13, a_i8=fg.x_ffn_i8_out, a_row_scale=fg.x_ffn_sc_out,
                                 topk_indices=fg.router_idx_out, slab=routing.slab,
                                 n_dim=cfg.moe_inter_dim, k_dim=cfg.dim, prng_seed=self._wire_seed(),
-                                workspace=ks.workspace,
+                                workspace=ks.workspace, **gw13_extra,
                             )
-                            ym_i8, ym_sc = run_sm120_moe_grouped_w2_reduce(
-                                k_gw2, mid_i8=mid_i8, mid_scale=mid_sc,
-                                topk_indices=fg.router_idx_out, topk_weights=fg.router_wt_out, slab=routing.slab,
-                                n_dim=cfg.dim, k_dim=cfg.moe_inter_dim, out_mode="i8",
-                                shared_i8=fg.shared_i8_out, shared_scale=fg.shared_sc_out,
-                                prng_seed=self._wire_seed(), workspace=ks.workspace,
-                            )
+                            if did_fuse_hc:
+                                run_sm120_moe_grouped_w2_reduce(
+                                    k_gw2, mid_i8=mid_i8, mid_scale=mid_sc,
+                                    topk_indices=fg.router_idx_out, topk_weights=fg.router_wt_out, slab=routing.slab,
+                                    n_dim=cfg.dim, k_dim=cfg.moe_inter_dim, out_mode=wm,
+                                    shared_i8=fg.shared_i8_out, shared_scale=fg.shared_sc_out,
+                                    epilogue="hc_post_blk64", h_q=fg.h_q_in, h_s=fg.h_s_in,
+                                    post=fg.ffn_post_out, comb=fg.ffn_comb_out, inplace=True,
+                                    prng_seed=self._wire_seed(), workspace=ks.workspace, **gw2_extra,
+                                )
+                                ym_i8, ym_sc = None, None
+                            else:
+                                ym_i8, ym_sc = run_sm120_moe_grouped_w2_reduce(
+                                    k_gw2, mid_i8=mid_i8, mid_scale=mid_sc,
+                                    topk_indices=fg.router_idx_out, topk_weights=fg.router_wt_out, slab=routing.slab,
+                                    n_dim=cfg.dim, k_dim=cfg.moe_inter_dim, out_mode=wm,
+                                    shared_i8=fg.shared_i8_out, shared_scale=fg.shared_sc_out,
+                                    prng_seed=self._wire_seed(), workspace=ks.workspace, **gw2_extra,
+                                )
                         moe_cache.mark_compute_submitted(compute_stream)
                         nxt_l = self._next_layer_on_dev.get(lw.layer_id)
                         if nxt_l is not None and not moe_cache.is_layer_all_vram_resident(nxt_l):
                             likely = self._last_active_eids.get(nxt_l)
                             if likely:
                                 moe_cache.prefetch_layer_async(nxt_l, likely, allow_ssd=False)
-                        with self._profiler.phase("hc_norm", dev):
-                            h_q_out, h_s_out = run_sm120_hc_post_blk64_i8(
-                                ym_i8.view(1, 1, cfg.dim), ym_sc.view(1, 1),
-                                fg.h_q_in, fg.h_s_in, fg.ffn_post_out, fg.ffn_comb_out,
-                                inplace=True, prng_seed=self._wire_seed(), compiled=ks.hc_post_blk64_i8,
-                            )
+                        if ym_i8 is not None and ym_sc is not None:
+                            with self._profiler.phase("hc_norm", dev):
+                                h_q_out, h_s_out = run_sm120_hc_post_blk64_i8(
+                                    ym_i8.view(1, 1, cfg.dim),
+                                    ym_sc.view(1, 1, cfg.dim // 64) if is_b64 else ym_sc.view(1, 1),
+                                    fg.h_q_in, fg.h_s_in, fg.ffn_post_out, fg.ffn_comb_out,
+                                    act_mode=wm, inplace=True, prng_seed=self._wire_seed(), compiled=hc_post_k,
+                                )
+                        else:
+                            h_q_out, h_s_out = fg.h_q_in, fg.h_s_in
                         return h_q_out, h_s_out, fg.ffn_pre_out
 
                 with self._profiler.phase("hc_norm", dev):
@@ -3293,25 +4179,36 @@ class DeepSeekV41Flash1214Runner:
                         lw.hc_ffn_base,
                         lw.ffn_norm_w,
                         pre_in=attn_pre,
+                        out_mode=wm,
                         sinkhorn_iters=cfg.hc_sinkhorn_iters,
                         norm_eps=cfg.norm_eps,
                         hc_eps=cfg.hc_eps,
                         prng_seed=self._wire_seed(),
-                        compiled=ks.hc_mix_pre_norm,
+                        compiled=hc_pre_k,
                     )
-                y_moe_i8, y_moe_sc = self._run_moe_grouped_i8(lw, x_i8, x_sc)
-                with self._profiler.phase("hc_norm", dev):
-                    h_q, h_s = run_sm120_hc_post_blk64_i8(
-                        y_moe_i8,
-                        y_moe_sc,
-                        h_q,
-                        h_s,
-                        ffn_post,
-                        ffn_comb,
-                        inplace=True,
-                        prng_seed=self._wire_seed(),
-                        compiled=ks.hc_post_blk64_i8,
-                    )
+                y_moe_i8, y_moe_sc = self._run_moe_grouped_i8(
+                    lw,
+                    x_i8,
+                    x_sc,
+                    h_q=h_q,
+                    h_s=h_s,
+                    ffn_post=ffn_post,
+                    ffn_comb=ffn_comb,
+                )
+                if y_moe_i8 is not None and y_moe_sc is not None:
+                    with self._profiler.phase("hc_norm", dev):
+                        h_q, h_s = run_sm120_hc_post_blk64_i8(
+                            y_moe_i8,
+                            y_moe_sc,
+                            h_q,
+                            h_s,
+                            ffn_post,
+                            ffn_comb,
+                            act_mode=wm,
+                            inplace=True,
+                            prng_seed=self._wire_seed(),
+                            compiled=hc_post_k,
+                        )
                 return h_q, h_s, ffn_pre
 
     def _sample_next_token_i32(self, logits_i32: torch.Tensor, temperature: float) -> torch.Tensor:
@@ -3922,7 +4819,25 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--sub4-copacked",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Use copacked_64x64_v1 layout for Sub-4 experts (default: auto-enabled when N,K % 64 == 0).",
+        help="Use copacked_64x64_v1 layout for Sub-4 experts (default: auto-enabled when N,K %% 64 == 0).",
+    )
+    p.add_argument(
+        "--blk64-wires",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Pass #1: Use block-64 INT8+UE8M0 wires across N %% 64 == 0 GEMM boundaries (default: auto when supported).",
+    )
+    p.add_argument(
+        "--fusion-pass",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Pass #3: Run compiler horizontal dual-GEMM & epilogue fusion pass (default: auto when supported).",
+    )
+    p.add_argument(
+        "--tma-ws",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Pass #4: Enable SM 120 TMA + warp-specialized GEMM kernels (default: auto when supported).",
     )
     p.add_argument("--kv-cache-mode", type=str, choices=("nvfp4", "bf16"), default="nvfp4")
     p.add_argument("--dspark", action=argparse.BooleanOptionalAction, default=False)
@@ -3969,6 +4884,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         layer0_mode=args.layer0_mode,
         sub4_sparse_k=args.sub4_sparse_k,
         sub4_copacked=args.sub4_copacked,
+        use_blk64_wires=args.blk64_wires,
+        use_fusion_pass=args.fusion_pass,
+        use_tma_ws=args.tma_ws,
         kv_cache_mode=args.kv_cache_mode,
         use_dspark=bool(args.dspark),
         dspark_weight_mode=args.dspark_weight_mode,
