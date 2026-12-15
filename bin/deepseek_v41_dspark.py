@@ -51,6 +51,12 @@ import torch.nn.functional as F
 
 from mesh_compiler.basis_gauge_types import RAD_FWHT64_BASIS
 from mesh_compiler.eager_guard import allow_compiler_frontend
+from mesh_compiler.sm120_compiler_passes import (
+    FusedEpilogueGemm,
+    FusedHorizontalGemm,
+    FusionPassResult,
+    run_sm120_fusion_pass,
+)
 from mesh_compiler.sm120_jit_codegen import (
     Sm120CompiledKernel,
     emit_sm120_gumbel_max_i32_cuda,
@@ -68,6 +74,7 @@ from mesh_compiler.sm120_jit_codegen import (
     emit_sm120_swar_i8_rmsnorm_wire_cuda,
     emit_sm120_swar_i8_swiglu_wire_cuda,
     emit_sm120_swar_i8_weighted_sum_k_cuda,
+    emit_sm120_swar_rmsnorm_blk64_cuda,
     get_default_sm120_jit_cache,
     precompute_rope_q14_tables,
     quantize_per_channel_i8,
@@ -79,6 +86,7 @@ from mesh_compiler.sm120_jit_codegen import (
     run_sm120_nvfp4_sparse_attn_i8,
     run_sm120_q_rope_i8,
     run_sm120_quant_blk64_i8,
+    run_sm120_swar_rmsnorm_blk64,
 )
 from mesh_compiler.sm120_moe_offload import (
     AotFlatExpertArchive,
@@ -100,6 +108,7 @@ from mesh_compiler.sm120_moe_offload import (
     require_sm120_cuda,
     resolve_phase3_sub4_codec_expr,
 )
+import mesh_compiler.sm120_tc_jit as _sm120_tc_jit_mod
 from mesh_compiler.sm120_tc_jit import (
     Sm120WireGemmWorkspace,
     audit_sm120_ptx_zero_dequant,
@@ -116,9 +125,49 @@ from mesh_compiler.sm120_tc_jit import (
     run_sm120_mxfp4_gemm,
     run_sm120_mxfp8_gemm,
 )
+from mesh_compiler.tile_morphism_ir import (
+    WireFormat,
+    WireOpKind,
+    WireOpNode,
+)
 
 KvCacheMode = Literal["nvfp4", "bf16"]
 MtpWeightMode = Literal["mxfp4_native", "sm120_sub4"]
+
+_EMIT_MXFP8_PARAMS = inspect.signature(emit_sm120_mxfp8_gemm_cuda).parameters
+_RUN_MXFP8_PARAMS = inspect.signature(run_sm120_mxfp8_gemm).parameters
+_EMIT_FUSED_W13_PARAMS = inspect.signature(emit_sm120_moe_fused_w13_swiglu_cuda).parameters
+_RUN_FUSED_W13_PARAMS = inspect.signature(run_sm120_moe_fused_w13_swiglu).parameters
+_EMIT_GROUPED_W13_PARAMS = inspect.signature(emit_sm120_moe_grouped_w13_swiglu_cuda).parameters
+_RUN_GROUPED_W13_PARAMS = inspect.signature(run_sm120_moe_grouped_w13_swiglu).parameters
+_EMIT_GROUPED_W2_PARAMS = inspect.signature(emit_sm120_moe_grouped_w2_reduce_cuda).parameters
+_RUN_GROUPED_W2_PARAMS = inspect.signature(run_sm120_moe_grouped_w2_reduce).parameters
+
+_TC_MXFP8_HAS_BLK64: bool = (
+    "blk64_i8" in str(_EMIT_MXFP8_PARAMS.get("out_mode", ""))
+    and "blk64_i8" in str(_EMIT_MXFP8_PARAMS.get("act_mode", ""))
+)
+_TC_MOE_HAS_BLK64: bool = (
+    "blk64_i8" in str(_EMIT_GROUPED_W13_PARAMS.get("out_mode", ""))
+    and "blk64_i8" in str(_EMIT_GROUPED_W13_PARAMS.get("act_mode", ""))
+    and "blk64_i8" in str(_EMIT_GROUPED_W2_PARAMS.get("act_mode", ""))
+    and "blk64_i8" in str(_EMIT_GROUPED_W2_PARAMS.get("out_mode", ""))
+)
+_TC_FUSED_W13_HAS_BLK64: bool = (
+    "blk64_i8" in str(_EMIT_FUSED_W13_PARAMS.get("act_mode", ""))
+    and "blk64_i8" in str(_EMIT_FUSED_W13_PARAMS.get("out_mode", ""))
+)
+_TC_MXFP8_HAS_EPILOGUE: bool = "epilogue" in _EMIT_MXFP8_PARAMS and "epilogue" in _RUN_MXFP8_PARAMS
+_TC_W2_HAS_EPILOGUE: bool = "epilogue" in _EMIT_GROUPED_W2_PARAMS and "epilogue" in _RUN_GROUPED_W2_PARAMS
+_TC_MXFP8_HAS_TMA_WS: bool = "use_tma_ws" in _EMIT_MXFP8_PARAMS
+_TC_SUB4_HAS_TMA_WS: bool = (
+    "use_tma_ws" in _EMIT_GROUPED_W13_PARAMS and "use_tma_ws" in _EMIT_GROUPED_W2_PARAMS
+)
+_TC_FUSED_W13_HAS_TMA_WS: bool = "use_tma_ws" in _EMIT_FUSED_W13_PARAMS
+_TC_HAS_FUSED_DUAL_GEMM: bool = (
+    hasattr(_sm120_tc_jit_mod, "emit_sm120_mxfp8_fused_dual_gemm_cuda")
+    and hasattr(_sm120_tc_jit_mod, "run_sm120_mxfp8_fused_dual_gemm")
+)
 
 FP8_BLOCK_SIZE = 32
 HEAD_LOGITS_VOCAB_CHUNK = 16384
@@ -655,6 +704,146 @@ class _StageWindowKvCache:
             self.gscale[:, :w].copy_(snap.gscale)
 
 
+def _build_dspark_stage_fusion_plan(
+    cfg: DSparkConfig,
+    *,
+    use_blk64_wires: bool,
+) -> FusionPassResult:
+    """Build a model-agnostic ``WireOpNode`` stage DAG and run Pass #3 ``run_sm120_fusion_pass``."""
+    wire_fmt = WireFormat.BLK64_I8_UE8M0 if use_blk64_wires else WireFormat.ROW_I8_F32
+    nodes = (
+        WireOpNode(
+            op_id="wq_a",
+            kind=WireOpKind.GEMM,
+            inputs=("x_attn",),
+            outputs=("qr_pre",),
+            m=cfg.dspark_block_size,
+            n=cfg.q_lora_rank,
+            k=cfg.dim,
+            input_wire_format=wire_fmt,
+            output_wire_format=WireFormat.ROW_I8_F32,
+            weight_codec="mxfp8",
+            weight_id="attn.wq_a",
+        ),
+        WireOpNode(
+            op_id="wkv",
+            kind=WireOpKind.GEMM,
+            inputs=("x_attn",),
+            outputs=("skv_pre",),
+            m=cfg.dspark_block_size,
+            n=cfg.head_dim,
+            k=cfg.dim,
+            input_wire_format=wire_fmt,
+            output_wire_format=WireFormat.ROW_I8_F32,
+            weight_codec="mxfp8",
+            weight_id="attn.wkv",
+        ),
+        WireOpNode(
+            op_id="kv_norm_rope",
+            kind=WireOpKind.KV_NORM_ROPE_PACK,
+            inputs=("skv_pre",),
+            outputs=("skv_nvfp4",),
+            m=cfg.dspark_block_size,
+            n=cfg.head_dim,
+            k=cfg.head_dim,
+            input_wire_format=WireFormat.ROW_I8_F32,
+            output_wire_format=WireFormat.BLK16_NVFP4,
+            can_fuse_epilogue=True,
+            attrs=(("head_dim", cfg.head_dim),),
+        ),
+        WireOpNode(
+            op_id="q_norm",
+            kind=WireOpKind.NORM,
+            inputs=("qr_pre",),
+            outputs=("qr",),
+            m=cfg.dspark_block_size,
+            n=cfg.q_lora_rank,
+            k=cfg.q_lora_rank,
+            input_wire_format=WireFormat.ROW_I8_F32,
+            output_wire_format=WireFormat.ROW_I8_F32,
+        ),
+        WireOpNode(
+            op_id="wq_b",
+            kind=WireOpKind.GEMM,
+            inputs=("qr",),
+            outputs=("q_pre",),
+            m=cfg.dspark_block_size,
+            n=cfg.n_heads * cfg.head_dim,
+            k=cfg.q_lora_rank,
+            h_q=cfg.n_heads,
+            input_wire_format=wire_fmt,
+            output_wire_format=WireFormat.ROW_I8_F32,
+            weight_codec="mxfp8",
+            weight_id="attn.wq_b",
+        ),
+        WireOpNode(
+            op_id="q_rope",
+            kind=WireOpKind.ROPE,
+            inputs=("q_pre",),
+            outputs=("q_rope_out",),
+            m=cfg.dspark_block_size,
+            n=cfg.n_heads * cfg.head_dim,
+            k=cfg.head_dim,
+            h_q=cfg.n_heads,
+            input_wire_format=WireFormat.ROW_I8_F32,
+            output_wire_format=WireFormat.ROW_I8_F32,
+            can_fuse_epilogue=True,
+            attrs=(("head_dim", cfg.head_dim), ("q_sc_per_head", True)),
+        ),
+        WireOpNode(
+            op_id="wo_b",
+            kind=WireOpKind.GEMM,
+            inputs=("oa",),
+            outputs=("y_attn",),
+            m=cfg.dspark_block_size,
+            n=cfg.dim,
+            k=cfg.o_groups * cfg.o_lora_rank,
+            input_wire_format=wire_fmt,
+            output_wire_format=WireFormat.ROW_I8_F32,
+            weight_codec="mxfp8",
+            weight_id="attn.wo_b",
+        ),
+        WireOpNode(
+            op_id="hc_post_attn",
+            kind=WireOpKind.HC_POST,
+            inputs=("y_attn", "h_stream"),
+            outputs=("h_attn",),
+            m=cfg.dspark_block_size,
+            n=cfg.dim,
+            k=cfg.dim,
+            input_wire_format=WireFormat.ROW_I8_F32,
+            output_wire_format=WireFormat.BLK64_I8_UE8M0,
+            can_fuse_epilogue=True,
+        ),
+        WireOpNode(
+            op_id="grouped_w2",
+            kind=WireOpKind.GROUPED_MOE_W2,
+            inputs=("moe_mid",),
+            outputs=("y_moe",),
+            m=cfg.dspark_block_size,
+            n=cfg.dim,
+            k=cfg.moe_inter_dim,
+            input_wire_format=wire_fmt,
+            output_wire_format=WireFormat.ROW_I8_F32,
+            weight_codec="sub4",
+            weight_id="ffn.w2",
+        ),
+        WireOpNode(
+            op_id="hc_post_ffn",
+            kind=WireOpKind.HC_POST,
+            inputs=("y_moe", "h_attn"),
+            outputs=("h_ffn",),
+            m=cfg.dspark_block_size,
+            n=cfg.dim,
+            k=cfg.dim,
+            input_wire_format=WireFormat.ROW_I8_F32,
+            output_wire_format=WireFormat.BLK64_I8_UE8M0,
+            can_fuse_epilogue=True,
+        ),
+    )
+    return run_sm120_fusion_pass(nodes, promote_block64=use_blk64_wires)
+
+
 @dataclass
 class _DSparkKernelSuite:
     """All SM 120 zero-float-dequant compiled kernels & workspace used by ``DSparkSpeculativeEngine``."""
@@ -690,6 +879,24 @@ class _DSparkKernelSuite:
     kv_quant_nvfp4: Sm120CompiledKernel | None
     sparse_attn_bf16: Sm120CompiledKernel | None
     audit_entries: tuple[dict[str, Any], ...]
+    # Wave B Pass #1 (blk64_i8 wires) & Pass #3 (horizontal dual-GEMM & epilogue fusion)
+    mxfp8_i8_to_blk64: Sm120CompiledKernel | None = None
+    mxfp8_blk64_to_blk64: Sm120CompiledKernel | None = None
+    mxfp8_wo_a_i8_to_blk64: Sm120CompiledKernel | None = None
+    hc_mix_pre_norm_blk64: Sm120CompiledKernel | None = None
+    hc_post_blk64_from_blk64: Sm120CompiledKernel | None = None
+    swar_rmsnorm_blk64_dim: Sm120CompiledKernel | None = None
+    swar_rmsnorm_blk64_q: Sm120CompiledKernel | None = None
+    kv_norm_rope_nvfp4_blk64: Sm120CompiledKernel | None = None
+    q_rope_blk64: Sm120CompiledKernel | None = None
+    moe_router_blk64: Sm120CompiledKernel | None = None
+    fused_wq_a_wkv: Sm120CompiledKernel | None = None
+    fused_wq_a_wkv_ep2: str = "none"
+    fused_wkv_kvnorm: Sm120CompiledKernel | None = None
+    fused_wq_b_qrope: Sm120CompiledKernel | None = None
+    fused_wo_b_hc_post: Sm120CompiledKernel | None = None
+    moe_grouped_w2_hc: Sm120CompiledKernel | None = None
+    fusion_plan: FusionPassResult | None = None
 
 
 @dataclass
@@ -907,6 +1114,9 @@ class DSparkSpeculativeEngine:
         mtp_fwht64: bool,
         mtp_sub4_copacked: bool = False,
         mtp_sub4_layout: str | None = None,
+        use_blk64_wires: bool = False,
+        use_fusion_pass: bool = False,
+        use_tma_ws: bool | None = None,
         zero_bf16_wire: bool,
         mtp_aot_hits: int,
         mtp_sub4_quant_s: float,
@@ -950,6 +1160,10 @@ class DSparkSpeculativeEngine:
         self.mtp_fwht64: bool = bool(mtp_fwht64)
         self.mtp_sub4_copacked: bool = bool(mtp_sub4_copacked)
         self.mtp_sub4_layout: str | None = mtp_sub4_layout
+        self.use_blk64_wires: bool = bool(use_blk64_wires and zero_bf16_wire and kv_cache_mode == "nvfp4")
+        self.wire_mode: str = "blk64_i8" if self.use_blk64_wires else "i8"
+        self.use_fusion_pass: bool = bool(use_fusion_pass and zero_bf16_wire and kv_cache_mode == "nvfp4")
+        self.use_tma_ws: bool | None = use_tma_ws
         self.zero_bf16_wire: bool = bool(zero_bf16_wire and kv_cache_mode == "nvfp4")
         self.mtp_aot_hits: int = int(mtp_aot_hits)
         self.mtp_sub4_quant_s: float = float(mtp_sub4_quant_s)
@@ -1043,6 +1257,9 @@ class DSparkSpeculativeEngine:
         mtp_sub4_codec_expr: Any,
         mtp_fwht64: bool,
         mtp_sub4_copacked: bool = False,
+        use_blk64_wires: bool = False,
+        use_fusion_pass: bool = False,
+        use_tma_ws: bool | None = None,
         zero_bf16_wire: bool,
         mxfp8_runner: Any = None,
         mxfp4_runner: Any = None,
@@ -1070,26 +1287,87 @@ class DSparkSpeculativeEngine:
             return compiled
 
         eff_zero_bf16 = bool(zero_bf16_wire and kv_cache_mode == "nvfp4")
+        eff_blk64 = bool(use_blk64_wires and eff_zero_bf16 and _TC_MXFP8_HAS_BLK64 and _TC_MOE_HAS_BLK64 and _TC_FUSED_W13_HAS_BLK64)
+        wm = "blk64_i8" if eff_blk64 else "i8"
+        mx_tma_kw: dict[str, Any] = (
+            {"use_tma_ws": bool(use_tma_ws)} if (_TC_MXFP8_HAS_TMA_WS and use_tma_ws is not None) else {}
+        )
+        sub4_tma_kw: dict[str, Any] = {"use_tma_ws": use_tma_ws} if _TC_SUB4_HAS_TMA_WS else {}
+        sh_tma_kw: dict[str, Any] = (
+            {"use_tma_ws": bool(use_tma_ws)} if (_TC_FUSED_W13_HAS_TMA_WS and use_tma_ws is not None) else {}
+        )
+
+        fusion_plan: FusionPassResult | None = None
+        want_dual = False
+        plan_dual_ep2 = "none"
+        want_wkv_ep = False
+        want_wqb_ep = False
+        want_wob_ep = False
+        want_w2_hc = False
+        if eff_zero_bf16 and bool(use_fusion_pass):
+            fusion_plan = _build_dspark_stage_fusion_plan(cfg, use_blk64_wires=eff_blk64)
+            for step in fusion_plan.plan:
+                if step.kind == "horizontal_gemm" and isinstance(step.node, FusedHorizontalGemm) and _TC_HAS_FUSED_DUAL_GEMM:
+                    m_ids = tuple(m.op_id for m in step.node.members)
+                    if m_ids == ("wq_a", "wkv"):
+                        want_dual = True
+                        if (
+                            len(step.node.branch_epilogues) > 1
+                            and step.node.branch_epilogues[1] is not None
+                            and step.node.branch_epilogues[1].epilogue_kind == WireOpKind.KV_NORM_ROPE_PACK
+                            and _TC_MXFP8_HAS_EPILOGUE
+                        ):
+                            plan_dual_ep2 = "kv_norm_rope_nvfp4"
+                elif step.kind == "epilogue_gemm" and isinstance(step.node, FusedEpilogueGemm):
+                    prod = step.node.producer
+                    e_k = step.node.epilogue_spec.epilogue_kind
+                    if isinstance(prod, FusedHorizontalGemm) and _TC_HAS_FUSED_DUAL_GEMM:
+                        m_ids = tuple(m.op_id for m in prod.members)
+                        if m_ids == ("wq_a", "wkv"):
+                            want_dual = True
+                            if e_k == WireOpKind.KV_NORM_ROPE_PACK and _TC_MXFP8_HAS_EPILOGUE:
+                                plan_dual_ep2 = "kv_norm_rope_nvfp4"
+                    elif isinstance(prod, WireOpNode):
+                        b_id = prod.op_id
+                        if b_id == "wkv" and e_k == WireOpKind.KV_NORM_ROPE_PACK and _TC_MXFP8_HAS_EPILOGUE:
+                            want_wkv_ep = True
+                        elif b_id == "wq_b" and e_k == WireOpKind.ROPE and _TC_MXFP8_HAS_EPILOGUE:
+                            want_wqb_ep = True
+                        elif b_id == "wo_b" and e_k == WireOpKind.HC_POST and _TC_MXFP8_HAS_EPILOGUE:
+                            want_wob_ep = True
+                        elif b_id == "grouped_w2" and e_k == WireOpKind.HC_POST and _TC_W2_HAS_EPILOGUE:
+                            want_w2_hc = True
+            # Even when wkv is horizontally fused with wq_a for draft self-KV, also compile standalone fused wkv+kvnorm for _write_stage_main_kv!
+            if _TC_MXFP8_HAS_EPILOGUE:
+                want_wkv_ep = True
 
         with torch.cuda.device(device):
             mxfp8_i8_to_i8 = _get_or_compile(
                 "dspark_mxfp8_i8_to_i8",
-                _lookup_external_kernel(mxfp8_runner, "mxfp8_i8_to_i8")
-                or _lookup_external_kernel(swar_ops, "mxfp8_i8_to_i8"),
-                lambda: emit_sm120_mxfp8_gemm_cuda(act_mode="i8", out_mode="i8", groups=1, bm=16),
+                None if mx_tma_kw else (
+                    _lookup_external_kernel(mxfp8_runner, "mxfp8_i8_to_i8")
+                    or _lookup_external_kernel(swar_ops, "mxfp8_i8_to_i8")
+                ),
+                lambda: emit_sm120_mxfp8_gemm_cuda(act_mode="i8", out_mode="i8", groups=1, bm=16, **mx_tma_kw),
                 is_i8_wire=True,
             )
+            sh_w13_kw: dict[str, Any] = {
+                "weight_kind": "mxfp8",
+                "swiglu_limit": cfg.swiglu_limit,
+                "w_scale_row_block": FP8_BLOCK_SIZE,
+                "bm": 16,
+                **sh_tma_kw,
+            }
+            if eff_blk64:
+                sh_w13_kw["act_mode"] = "blk64_i8"
+                sh_w13_kw["out_mode"] = "blk64_i8"
             shared_w13_swiglu = _get_or_compile(
                 "dspark_shared_w13_swiglu",
-                _lookup_external_kernel(swar_ops, "shared_w13_swiglu"),
-                lambda: emit_sm120_moe_fused_w13_swiglu_cuda(
-                    weight_kind="mxfp8",
-                    swiglu_limit=cfg.swiglu_limit,
-                    w_scale_row_block=FP8_BLOCK_SIZE,
-                    bm=16,
-                ),
+                None if (eff_blk64 or sh_tma_kw) else _lookup_external_kernel(swar_ops, "shared_w13_swiglu"),
+                lambda: emit_sm120_moe_fused_w13_swiglu_cuda(**sh_w13_kw),
                 is_i8_wire=True,
             )
+            moe_grouped_w2_hc: Sm120CompiledKernel | None = None
             if mtp_weight_mode == "sm120_sub4":
                 assert mtp_sub4_codec_expr is not None
                 gw13_kw: dict[str, Any] = {
@@ -1097,15 +1375,23 @@ class DSparkSpeculativeEngine:
                     "weight_codec": mtp_sub4_codec_expr,
                     "swiglu_limit": cfg.swiglu_limit,
                     "fwht64_act": mtp_fwht64,
+                    **sub4_tma_kw,
                 }
+                if eff_blk64:
+                    gw13_kw["act_mode"] = "blk64_i8"
+                    gw13_kw["out_mode"] = "blk64_i8"
                 if _grouped_moe_emitter_accepts_copacked(emit_sm120_moe_grouped_w13_swiglu_cuda):
                     gw13_kw["copacked"] = bool(mtp_sub4_copacked)
                 gw2_kw: dict[str, Any] = {
                     "weight_kind": "sub4",
                     "weight_codec": mtp_sub4_codec_expr,
-                    "out_mode": "i8",
+                    "out_mode": wm,
                     "fwht64_act": mtp_fwht64,
+                    **sub4_tma_kw,
                 }
+                if eff_blk64:
+                    gw2_kw["act_mode"] = "blk64_i8"
+                    gw2_kw["shared_mode"] = "blk64_i8"
                 if _grouped_moe_emitter_accepts_copacked(emit_sm120_moe_grouped_w2_reduce_cuda):
                     gw2_kw["copacked"] = bool(mtp_sub4_copacked)
                 moe_grouped_w13 = _get_or_compile(
@@ -1120,27 +1406,55 @@ class DSparkSpeculativeEngine:
                     lambda: emit_sm120_moe_grouped_w2_reduce_cuda(**gw2_kw),
                     is_i8_wire=True,
                 )
+                if want_w2_hc:
+                    moe_grouped_w2_hc = _get_or_compile(
+                        "dspark_moe_grouped_w2_sub4_hc_post",
+                        None,
+                        lambda: emit_sm120_moe_grouped_w2_reduce_cuda(
+                            **gw2_kw, epilogue="hc_post_blk64", hc_mult=cfg.hc_mult
+                        ),
+                        is_i8_wire=True,
+                    )
             else:
+                gw13_fp4_kw: dict[str, Any] = {
+                    "weight_kind": "mxfp4",
+                    "swiglu_limit": cfg.swiglu_limit,
+                    "w_scale_row_block": 1,
+                    **sub4_tma_kw,
+                }
+                if eff_blk64:
+                    gw13_fp4_kw["act_mode"] = "blk64_i8"
+                    gw13_fp4_kw["out_mode"] = "blk64_i8"
+                gw2_fp4_kw: dict[str, Any] = {
+                    "weight_kind": "mxfp4",
+                    "out_mode": wm,
+                    "w_scale_row_block": 1,
+                    **sub4_tma_kw,
+                }
+                if eff_blk64:
+                    gw2_fp4_kw["act_mode"] = "blk64_i8"
+                    gw2_fp4_kw["shared_mode"] = "blk64_i8"
                 moe_grouped_w13 = _get_or_compile(
                     "dspark_moe_grouped_w13_mxfp4",
                     None,
-                    lambda: emit_sm120_moe_grouped_w13_swiglu_cuda(
-                        weight_kind="mxfp4",
-                        swiglu_limit=cfg.swiglu_limit,
-                        w_scale_row_block=1,
-                    ),
+                    lambda: emit_sm120_moe_grouped_w13_swiglu_cuda(**gw13_fp4_kw),
                     is_i8_wire=True,
                 )
                 moe_grouped_w2 = _get_or_compile(
                     "dspark_moe_grouped_w2_mxfp4",
                     None,
-                    lambda: emit_sm120_moe_grouped_w2_reduce_cuda(
-                        weight_kind="mxfp4",
-                        out_mode="i8",
-                        w_scale_row_block=1,
-                    ),
+                    lambda: emit_sm120_moe_grouped_w2_reduce_cuda(**gw2_fp4_kw),
                     is_i8_wire=True,
                 )
+                if want_w2_hc:
+                    moe_grouped_w2_hc = _get_or_compile(
+                        "dspark_moe_grouped_w2_mxfp4_hc_post",
+                        None,
+                        lambda: emit_sm120_moe_grouped_w2_reduce_cuda(
+                            **gw2_fp4_kw, epilogue="hc_post_blk64", hc_mult=cfg.hc_mult
+                        ),
+                        is_i8_wire=True,
+                    )
 
             i8_pc_i32 = _get_or_compile(
                 "dspark_i8_pc_i32",
@@ -1219,6 +1533,20 @@ class DSparkSpeculativeEngine:
             kv_norm_rope_nvfp4: Sm120CompiledKernel | None = None
             q_rope_i8: Sm120CompiledKernel | None = None
             nvfp4_sparse_attn_i8: Sm120CompiledKernel | None = None
+            mxfp8_i8_to_blk64: Sm120CompiledKernel | None = None
+            mxfp8_blk64_to_blk64: Sm120CompiledKernel | None = None
+            mxfp8_wo_a_i8_to_blk64: Sm120CompiledKernel | None = None
+            hc_mix_pre_norm_blk64: Sm120CompiledKernel | None = None
+            hc_post_blk64_from_blk64: Sm120CompiledKernel | None = None
+            swar_rmsnorm_blk64_dim: Sm120CompiledKernel | None = None
+            swar_rmsnorm_blk64_q: Sm120CompiledKernel | None = None
+            kv_norm_rope_nvfp4_blk64: Sm120CompiledKernel | None = None
+            q_rope_blk64: Sm120CompiledKernel | None = None
+            moe_router_blk64: Sm120CompiledKernel | None = None
+            fused_wq_a_wkv: Sm120CompiledKernel | None = None
+            fused_wkv_kvnorm: Sm120CompiledKernel | None = None
+            fused_wq_b_qrope: Sm120CompiledKernel | None = None
+            fused_wo_b_hc_post: Sm120CompiledKernel | None = None
 
             mxfp8_i8_to_bf16: Sm120CompiledKernel | None = None
             mxfp8_bf16_to_i8: Sm120CompiledKernel | None = None
@@ -1235,9 +1563,13 @@ class DSparkSpeculativeEngine:
             if kv_cache_mode == "nvfp4":
                 mxfp8_wo_a_i8_to_i8 = _get_or_compile(
                     "dspark_mxfp8_wo_a_i8_to_i8",
-                    _lookup_external_kernel(mxfp8_runner, "mxfp8_wo_a_i8_to_i8")
-                    or _lookup_external_kernel(swar_ops, "mxfp8_wo_a_i8_to_i8"),
-                    lambda: emit_sm120_mxfp8_gemm_cuda(act_mode="i8", out_mode="i8", groups=cfg.o_groups, bm=16),
+                    None if mx_tma_kw else (
+                        _lookup_external_kernel(mxfp8_runner, "mxfp8_wo_a_i8_to_i8")
+                        or _lookup_external_kernel(swar_ops, "mxfp8_wo_a_i8_to_i8")
+                    ),
+                    lambda: emit_sm120_mxfp8_gemm_cuda(
+                        act_mode="i8", out_mode="i8", groups=cfg.o_groups, bm=16, **mx_tma_kw
+                    ),
                     is_i8_wire=True,
                 )
                 kv_norm_rope_nvfp4 = _get_or_compile(
@@ -1267,6 +1599,171 @@ class DSparkSpeculativeEngine:
                         ),
                         is_i8_wire=True,
                     )
+                    if eff_blk64:
+                        mxfp8_i8_to_blk64 = _get_or_compile(
+                            "dspark_mxfp8_i8_to_blk64",
+                            None,
+                            lambda: emit_sm120_mxfp8_gemm_cuda(
+                                act_mode="i8", out_mode="blk64_i8", groups=1, bm=16, **mx_tma_kw
+                            ),
+                            is_i8_wire=True,
+                        )
+                        mxfp8_blk64_to_blk64 = _get_or_compile(
+                            "dspark_mxfp8_blk64_to_blk64",
+                            None,
+                            lambda: emit_sm120_mxfp8_gemm_cuda(
+                                act_mode="blk64_i8", out_mode="blk64_i8", groups=1, bm=16, **mx_tma_kw
+                            ),
+                            is_i8_wire=True,
+                        )
+                        mxfp8_wo_a_i8_to_blk64 = _get_or_compile(
+                            "dspark_mxfp8_wo_a_i8_to_blk64",
+                            None,
+                            lambda: emit_sm120_mxfp8_gemm_cuda(
+                                act_mode="i8", out_mode="blk64_i8", groups=cfg.o_groups, bm=16, **mx_tma_kw
+                            ),
+                            is_i8_wire=True,
+                        )
+                        hc_mix_pre_norm_blk64 = _get_or_compile(
+                            "dspark_hc_mix_pre_norm_blk64",
+                            _lookup_external_kernel(swar_ops, "hc_mix_pre_norm_blk64"),
+                            lambda: emit_sm120_hc_mix_pre_norm_cuda(
+                                dim=cfg.dim,
+                                hc_mult=cfg.hc_mult,
+                                sinkhorn_iters=cfg.hc_sinkhorn_iters,
+                                norm_eps=cfg.norm_eps,
+                                hc_eps=cfg.hc_eps,
+                                weight_mode="bf16",
+                                out_mode="blk64_i8",
+                            ),
+                            is_i8_wire=True,
+                        )
+                        hc_post_blk64_from_blk64 = _get_or_compile(
+                            "dspark_hc_post_blk64_from_blk64",
+                            _lookup_external_kernel(swar_ops, "hc_post_blk64_from_blk64"),
+                            lambda: emit_sm120_hc_post_blk64_i8_cuda(
+                                hc_mult=cfg.hc_mult, act_mode="blk64_i8"
+                            ),
+                            is_i8_wire=True,
+                        )
+                        swar_rmsnorm_blk64_dim = _get_or_compile(
+                            "dspark_swar_rmsnorm_blk64_dim",
+                            None,
+                            lambda: emit_sm120_swar_rmsnorm_blk64_cuda(
+                                dim=cfg.dim, eps=cfg.norm_eps, act_mode="blk64_i8", out_mode="blk64_i8", weight_mode="bf16"
+                            ),
+                            is_i8_wire=True,
+                        )
+                        swar_rmsnorm_blk64_q = _get_or_compile(
+                            "dspark_swar_rmsnorm_blk64_q",
+                            _lookup_external_kernel(swar_ops, "swar_rmsnorm_blk64_q"),
+                            lambda: emit_sm120_swar_rmsnorm_blk64_cuda(
+                                dim=cfg.q_lora_rank, eps=cfg.norm_eps, act_mode="blk64_i8", out_mode="blk64_i8", weight_mode="bf16"
+                            ),
+                            is_i8_wire=True,
+                        )
+                        kv_norm_rope_nvfp4_blk64 = _get_or_compile(
+                            "dspark_kv_norm_rope_nvfp4_blk64",
+                            _lookup_external_kernel(swar_ops, "kv_norm_rope_nvfp4_blk64"),
+                            lambda: emit_sm120_kv_norm_rope_nvfp4_cuda(
+                                head_dim=cfg.head_dim, eps=cfg.norm_eps, weight_mode="bf16", act_mode="blk64_i8"
+                            ),
+                            is_i8_wire=True,
+                        )
+                        q_rope_blk64 = _get_or_compile(
+                            "dspark_q_rope_blk64",
+                            _lookup_external_kernel(swar_ops, "q_rope_blk64"),
+                            lambda: emit_sm120_q_rope_i8_cuda(
+                                head_dim=cfg.head_dim, inverse=False, act_mode="blk64_i8"
+                            ),
+                            is_i8_wire=True,
+                        )
+                        moe_router_blk64 = _get_or_compile(
+                            "dspark_moe_router_blk64",
+                            None,
+                            lambda: emit_sm120_moe_router_i8_cuda(
+                                dim=cfg.dim,
+                                n_experts=cfg.dspark_n_routed_experts,
+                                topk=cfg.dspark_num_experts_per_tok,
+                                score_func=cfg.score_func,  # type: ignore[arg-type]
+                                norm_topk_prob=cfg.norm_topk_prob,
+                                route_scale=cfg.route_scale,
+                                act_mode="blk64_i8",
+                            ),
+                            is_i8_wire=True,
+                        )
+                    if want_dual:
+                        _emit_dual = getattr(_sm120_tc_jit_mod, "emit_sm120_mxfp8_fused_dual_gemm_cuda")
+                        _dual_params = inspect.signature(_emit_dual).parameters
+                        dual_kw: dict[str, Any] = {
+                            "act_mode": wm,
+                            "out_mode1": wm,
+                            "out_mode2": wm,
+                            "epilogue1": "none",
+                            "epilogue2": plan_dual_ep2,
+                            "head_dim2": cfg.head_dim,
+                            "norm_eps": cfg.norm_eps,
+                            "kv_norm_weight_mode": "bf16",
+                        }
+                        if "bm" in _dual_params:
+                            dual_kw["bm"] = 16
+                        if "use_tma_ws" in _dual_params and use_tma_ws is not None:
+                            dual_kw["use_tma_ws"] = bool(use_tma_ws)
+                        fused_wq_a_wkv = _get_or_compile(
+                            f"dspark_fused_wq_a_wkv_{plan_dual_ep2}",
+                            None,
+                            lambda: _emit_dual(**dual_kw),
+                            is_i8_wire=True,
+                        )
+                    if want_wkv_ep:
+                        fused_wkv_kvnorm = _get_or_compile(
+                            "dspark_fused_wkv_kvnorm",
+                            None,
+                            lambda: emit_sm120_mxfp8_gemm_cuda(
+                                act_mode=wm,
+                                out_mode=wm,
+                                groups=1,
+                                bm=16,
+                                epilogue="kv_norm_rope_nvfp4",
+                                head_dim=cfg.head_dim,
+                                norm_eps=cfg.norm_eps,
+                                kv_norm_weight_mode="bf16",
+                                **mx_tma_kw,
+                            ),
+                            is_i8_wire=True,
+                        )
+                    if want_wqb_ep:
+                        fused_wq_b_qrope = _get_or_compile(
+                            "dspark_fused_wq_b_qrope",
+                            None,
+                            lambda: emit_sm120_mxfp8_gemm_cuda(
+                                act_mode=wm,
+                                out_mode="i8",
+                                groups=1,
+                                bm=16,
+                                epilogue="q14_rope",
+                                head_dim=cfg.head_dim,
+                                q_sc_per_head=True,
+                                rope_inverse=False,
+                                **mx_tma_kw,
+                            ),
+                            is_i8_wire=True,
+                        )
+                    if want_wob_ep:
+                        fused_wo_b_hc_post = _get_or_compile(
+                            "dspark_fused_wo_b_hc_post",
+                            None,
+                            lambda: emit_sm120_mxfp8_gemm_cuda(
+                                act_mode=wm,
+                                out_mode=wm,
+                                groups=1,
+                                bm=16,
+                                epilogue="hc_post_blk64",
+                                hc_mult=cfg.hc_mult,
+                                **mx_tma_kw,
+                            ),
+                            is_i8_wire=True,
+                        )
                 else:
                     kv_quant_nvfp4 = _get_or_compile(
                         "dspark_kv_quant_nvfp4",
@@ -1389,6 +1886,23 @@ class DSparkSpeculativeEngine:
             kv_quant_nvfp4=kv_quant_nvfp4,
             sparse_attn_bf16=sparse_attn_bf16,
             audit_entries=tuple(audit_entries),
+            mxfp8_i8_to_blk64=mxfp8_i8_to_blk64,
+            mxfp8_blk64_to_blk64=mxfp8_blk64_to_blk64,
+            mxfp8_wo_a_i8_to_blk64=mxfp8_wo_a_i8_to_blk64,
+            hc_mix_pre_norm_blk64=hc_mix_pre_norm_blk64,
+            hc_post_blk64_from_blk64=hc_post_blk64_from_blk64,
+            swar_rmsnorm_blk64_dim=swar_rmsnorm_blk64_dim,
+            swar_rmsnorm_blk64_q=swar_rmsnorm_blk64_q,
+            kv_norm_rope_nvfp4_blk64=kv_norm_rope_nvfp4_blk64,
+            q_rope_blk64=q_rope_blk64,
+            moe_router_blk64=moe_router_blk64,
+            fused_wq_a_wkv=fused_wq_a_wkv,
+            fused_wq_a_wkv_ep2=plan_dual_ep2,
+            fused_wkv_kvnorm=fused_wkv_kvnorm,
+            fused_wq_b_qrope=fused_wq_b_qrope,
+            fused_wo_b_hc_post=fused_wo_b_hc_post,
+            moe_grouped_w2_hc=moe_grouped_w2_hc,
+            fusion_plan=fusion_plan,
         )
 
     @classmethod
@@ -1663,6 +2177,9 @@ class DSparkSpeculativeEngine:
         mtp_sub4_sparse_k: int = 2,
         mtp_fwht64: bool = True,
         mtp_copacked: bool | None = None,
+        use_blk64_wires: bool | None = None,
+        use_fusion_pass: bool | None = None,
+        use_tma_ws: bool | None = None,
         aot_cache_dir: str | Path | None = None,
         zero_bf16_wire: bool = True,
         max_seq_len: int = 2048,
@@ -1720,6 +2237,22 @@ class DSparkSpeculativeEngine:
 
         t0 = time.perf_counter()
         eff_zero_bf16 = bool(zero_bf16_wire and kv_cache_mode == "nvfp4")
+        tc_full_blk64 = _TC_MXFP8_HAS_BLK64 and _TC_MOE_HAS_BLK64 and _TC_FUSED_W13_HAS_BLK64
+        if use_blk64_wires is True and eff_zero_bf16 and not tc_full_blk64:
+            raise NotImplementedError(
+                "DSpark --blk64-wires requested, but sm120_tc_jit does not yet expose blk64_i8 on MXFP8/MoE GEMMs."
+            )
+        eff_blk64 = bool(eff_zero_bf16 and (tc_full_blk64 if use_blk64_wires is None else bool(use_blk64_wires)))
+        tc_can_fuse = _TC_MXFP8_HAS_EPILOGUE or _TC_HAS_FUSED_DUAL_GEMM or _TC_W2_HAS_EPILOGUE
+        if use_fusion_pass is True and eff_zero_bf16 and not tc_can_fuse:
+            raise NotImplementedError(
+                "DSpark --fusion-pass requested, but sm120_tc_jit does not yet expose fused dual-GEMM/epilogues."
+            )
+        eff_fusion = bool(eff_zero_bf16 and (tc_can_fuse if use_fusion_pass is None else bool(use_fusion_pass)))
+        if use_tma_ws is True and not (_TC_MXFP8_HAS_TMA_WS or _TC_SUB4_HAS_TMA_WS):
+            raise NotImplementedError(
+                "DSpark --tma-ws requested, but sm120_tc_jit does not yet expose use_tma_ws."
+            )
 
         with allow_compiler_frontend("deepseek_v41_dspark_init"):
             # Discover exact MTP MXFP4 layout (matches deepseek-v41-pack-aot.py bit-for-bit).
@@ -1769,6 +2302,9 @@ class DSparkSpeculativeEngine:
                 mtp_sub4_codec_expr=sub4_codec_expr,
                 mtp_fwht64=bool(mtp_fwht64),
                 mtp_sub4_copacked=bool(sub4_layout.copacked if sub4_layout is not None else False),
+                use_blk64_wires=eff_blk64,
+                use_fusion_pass=eff_fusion,
+                use_tma_ws=use_tma_ws,
                 zero_bf16_wire=eff_zero_bf16,
                 mxfp8_runner=mxfp8_runner,
                 mxfp4_runner=mxfp4_runner,
@@ -2026,6 +2562,9 @@ class DSparkSpeculativeEngine:
             mtp_fwht64=mtp_fwht64,
             mtp_sub4_copacked=bool(sub4_layout.copacked if sub4_layout is not None else False),
             mtp_sub4_layout=(sub4_layout.layout_id if sub4_layout is not None else None),
+            use_blk64_wires=eff_blk64,
+            use_fusion_pass=eff_fusion,
+            use_tma_ws=use_tma_ws,
             zero_bf16_wire=eff_zero_bf16,
             mtp_aot_hits=mtp_aot_hits,
             mtp_sub4_quant_s=mtp_sub4_quant_s,
@@ -2073,6 +2612,22 @@ class DSparkSpeculativeEngine:
             "mtp_fwht64": self.mtp_fwht64 if self.mtp_weight_mode == "sm120_sub4" else False,
             "mtp_sub4_copacked": self.mtp_sub4_copacked if self.mtp_weight_mode == "sm120_sub4" else False,
             "mtp_sub4_layout": self.mtp_sub4_layout if self.mtp_weight_mode == "sm120_sub4" else None,
+            "use_blk64_wires": self.use_blk64_wires,
+            "use_fusion_pass": self.use_fusion_pass,
+            "use_tma_ws": self.use_tma_ws,
+            "fusion_launches_saved": (
+                self._kernels.fusion_plan.launches_saved if self._kernels.fusion_plan is not None else 0
+            ),
+            "fusion_plan_summary": (
+                {
+                    "original_op_count": self._kernels.fusion_plan.original_op_count,
+                    "fused_op_count": self._kernels.fusion_plan.fused_op_count,
+                    "launches_saved": self._kernels.fusion_plan.launches_saved,
+                    "barriers_eliminated": self._kernels.fusion_plan.barriers_eliminated,
+                }
+                if self._kernels.fusion_plan is not None
+                else None
+            ),
             "zero_bf16_wire": self.zero_bf16_wire,
             "ram_offload_mtp_experts": self.ram_offload_mtp_experts,
             "mtp_aot_hits": self.mtp_aot_hits,
@@ -2116,15 +2671,35 @@ class DSparkSpeculativeEngine:
         s_u8: torch.Tensor,
         *,
         groups: int = 1,
+        act_mode: str | None = None,
+        out_mode: str | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         ks = self._kernels
-        compiled = ks.mxfp8_i8_to_i8 if groups == 1 else ks.mxfp8_wo_a_i8_to_i8
+        am = act_mode if act_mode is not None else (self.wire_mode if groups == 1 else "i8")
+        om = out_mode if out_mode is not None else self.wire_mode
+        if groups == 1:
+            if am == "blk64_i8" and om == "blk64_i8" and ks.mxfp8_blk64_to_blk64 is not None:
+                compiled = ks.mxfp8_blk64_to_blk64
+            elif am == "i8" and om == "blk64_i8" and ks.mxfp8_i8_to_blk64 is not None:
+                compiled = ks.mxfp8_i8_to_blk64
+            else:
+                compiled = ks.mxfp8_i8_to_i8
+                am = "i8"
+                om = "i8"
+        else:
+            if om == "blk64_i8" and ks.mxfp8_wo_a_i8_to_blk64 is not None:
+                compiled = ks.mxfp8_wo_a_i8_to_blk64
+                am = "i8"
+            else:
+                compiled = ks.mxfp8_wo_a_i8_to_i8
+                am = "i8"
+                om = "i8"
         assert compiled is not None
-        runner = self._ext_mxfp8_runner or run_sm120_mxfp8_gemm
+        runner = self._ext_mxfp8_runner if (self._ext_mxfp8_runner is not None and am == "i8" and om == "i8") else run_sm120_mxfp8_gemm
         return runner(
             compiled,
-            act_mode="i8",
-            out_mode="i8",
+            act_mode=am,
+            out_mode=om,
             a=a_i8,
             a_scale=a_sc,
             w_fp8=w_u8,
@@ -2140,6 +2715,17 @@ class DSparkSpeculativeEngine:
         x_sc: torch.Tensor,
         weight_bf16: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.use_blk64_wires and self._kernels.swar_rmsnorm_blk64_dim is not None:
+            return run_sm120_swar_rmsnorm_blk64(
+                x_i8,
+                x_sc,
+                weight_bf16,
+                act_mode="blk64_i8",
+                out_mode="blk64_i8",
+                eps=self.cfg.norm_eps,
+                prng_seed=self._wire_seed(),
+                compiled=self._kernels.swar_rmsnorm_blk64_dim,
+            )
         rows = int(x_i8.size(0))
         out_q = torch.empty((rows, self.cfg.dim), dtype=torch.int8, device=self.device)
         out_sc = torch.empty((rows,), dtype=torch.float32, device=self.device)
@@ -2167,6 +2753,17 @@ class DSparkSpeculativeEngine:
         x_sc: torch.Tensor,
         weight_bf16: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.use_blk64_wires and self._kernels.swar_rmsnorm_blk64_q is not None:
+            return run_sm120_swar_rmsnorm_blk64(
+                x_i8,
+                x_sc,
+                weight_bf16,
+                act_mode="blk64_i8",
+                out_mode="blk64_i8",
+                eps=self.cfg.norm_eps,
+                prng_seed=self._wire_seed(),
+                compiled=self._kernels.swar_rmsnorm_blk64_q,
+            )
         rows = int(x_i8.size(0))
         out_q = torch.empty((rows, self.cfg.q_lora_rank), dtype=torch.int8, device=self.device)
         out_sc = torch.empty((rows,), dtype=torch.float32, device=self.device)
@@ -2265,7 +2862,9 @@ class DSparkSpeculativeEngine:
             mh_sc = torch.where(amax > 1e-12, amax * (1.0 / 127.0), torch.zeros_like(amax)).contiguous()
             inv = torch.where(amax > 1e-12, 127.0 / amax.clamp_min(1e-12), torch.zeros_like(amax))
             mh_i8 = torch.round(mh_2d * inv.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8).contiguous()
-            mp_i8, mp_sc = self._mxfp8_i8_to_i8(mh_i8, mh_sc, self.main_proj_w, self.main_proj_s, groups=1)
+            mp_i8, mp_sc = self._mxfp8_i8_to_i8(
+                mh_i8, mh_sc, self.main_proj_w, self.main_proj_s, groups=1, act_mode="i8", out_mode=self.wire_mode
+            )
             main_x_i8, main_x_sc = self._swar_rmsnorm_i8_dim(mp_i8, mp_sc, self.main_norm_w)
             return main_x_i8, main_x_sc, bsz, seqlen
 
@@ -2285,7 +2884,9 @@ class DSparkSpeculativeEngine:
             mh_sc = torch.where(amax > 1e-12, amax * (1.0 / 127.0), torch.zeros_like(amax)).contiguous()
             inv = torch.where(amax > 1e-12, 127.0 / amax.clamp_min(1e-12), torch.zeros_like(amax))
             mh_i8 = torch.round(mh_2d * inv.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8).contiguous()
-            mp_i8, mp_sc = self._mxfp8_i8_to_i8(mh_i8, mh_sc, self.main_proj_w, self.main_proj_s, groups=1)
+            mp_i8, mp_sc = self._mxfp8_i8_to_i8(
+                mh_i8, mh_sc, self.main_proj_w, self.main_proj_s, groups=1, act_mode="i8", out_mode=self.wire_mode
+            )
         else:
             if mh.dtype != torch.bfloat16:
                 mh = mh.to(dtype=torch.bfloat16)
@@ -2323,37 +2924,93 @@ class DSparkSpeculativeEngine:
             )
         rd = self.cfg.rope_head_dim
         if self.zero_bf16_wire:
-            assert self._kernels.kv_norm_rope_nvfp4 is not None
-            kv_i8, kv_sc = self._mxfp8_i8_to_i8(main_x_i8, main_x_sc, stage.wkv_w, stage.wkv_s)
+            ks = self._kernels
+            is_b64 = self.use_blk64_wires
+            wm = self.wire_mode
+            assert ks.kv_norm_rope_nvfp4 is not None
             cos_m = self.rope_cos_i16[start_pos : start_pos + seqlen]
             sin_m = self.rope_sin_i16[start_pos : start_pos + seqlen]
             assert stage.window_kv.fp4 is not None and stage.window_kv.sf is not None and stage.window_kv.gscale is not None
+            if ks.fused_wkv_kvnorm is not None:
+                if bsz == 1 and seqlen == 1:
+                    self._dst_slot_buf.fill_(start_pos % self.cfg.window_size)
+                    run_sm120_mxfp8_gemm(
+                        ks.fused_wkv_kvnorm,
+                        act_mode=wm,
+                        out_mode=wm,
+                        a=main_x_i8,
+                        a_scale=main_x_sc,
+                        w_fp8=stage.wkv_w,
+                        w_scale=stage.wkv_s,
+                        epilogue="kv_norm_rope_nvfp4",
+                        cos_i16=cos_m,
+                        sin_i16=sin_m,
+                        rope_dim=rd,
+                        head_dim=self.cfg.head_dim,
+                        kv_norm_w=stage.kv_norm_w,
+                        dst_slots=self._dst_slot_buf,
+                        out_fp4=stage.window_kv.fp4[0],
+                        out_sf=stage.window_kv.sf[0],
+                        out_gscale=stage.window_kv.gscale[0],
+                        prng_seed=self._wire_seed(),
+                        workspace=ks.workspace,
+                    )
+                else:
+                    fp4, sf, gscale = run_sm120_mxfp8_gemm(
+                        ks.fused_wkv_kvnorm,
+                        act_mode=wm,
+                        out_mode=wm,
+                        a=main_x_i8,
+                        a_scale=main_x_sc,
+                        w_fp8=stage.wkv_w,
+                        w_scale=stage.wkv_s,
+                        epilogue="kv_norm_rope_nvfp4",
+                        cos_i16=cos_m,
+                        sin_i16=sin_m,
+                        rope_dim=rd,
+                        head_dim=self.cfg.head_dim,
+                        kv_norm_w=stage.kv_norm_w,
+                        prng_seed=self._wire_seed(),
+                        workspace=ks.workspace,
+                    )
+                    stage.window_kv.write_nvfp4(
+                        fp4.view(bsz, seqlen, self.cfg.head_dim // 2),
+                        sf.view(bsz, seqlen, self.cfg.head_dim // 16),
+                        gscale.view(bsz, seqlen),
+                        start_pos,
+                    )
+                return
+
+            kv_i8, kv_sc = self._mxfp8_i8_to_i8(main_x_i8, main_x_sc, stage.wkv_w, stage.wkv_s)
+            k_kv_nr = ks.kv_norm_rope_nvfp4_blk64 if (is_b64 and ks.kv_norm_rope_nvfp4_blk64 is not None) else ks.kv_norm_rope_nvfp4
             if bsz == 1 and seqlen == 1:
                 self._dst_slot_buf.fill_(start_pos % self.cfg.window_size)
                 run_sm120_kv_norm_rope_nvfp4(
                     kv_i8.view(1, 1, self.cfg.head_dim),
-                    kv_sc.view(1, 1),
+                    kv_sc.view(1, 1, self.cfg.head_dim // 64) if is_b64 else kv_sc.view(1, 1),
                     stage.kv_norm_w,
                     cos_m,
                     sin_m,
+                    act_mode=wm,
                     eps=self.cfg.norm_eps,
                     rope_dim=rd,
                     dst_slots=self._dst_slot_buf,
                     out_fp4=stage.window_kv.fp4[0],
                     out_sf=stage.window_kv.sf[0],
                     out_gscale=stage.window_kv.gscale[0],
-                    compiled=self._kernels.kv_norm_rope_nvfp4,
+                    compiled=k_kv_nr,
                 )
             else:
                 fp4, sf, gscale = run_sm120_kv_norm_rope_nvfp4(
                     kv_i8.view(bsz, seqlen, self.cfg.head_dim),
-                    kv_sc.view(bsz, seqlen),
+                    kv_sc.view(bsz, seqlen, self.cfg.head_dim // 64) if is_b64 else kv_sc.view(bsz, seqlen),
                     stage.kv_norm_w,
                     cos_m,
                     sin_m,
+                    act_mode=wm,
                     eps=self.cfg.norm_eps,
                     rope_dim=rd,
-                    compiled=self._kernels.kv_norm_rope_nvfp4,
+                    compiled=k_kv_nr,
                 )
                 stage.window_kv.write_nvfp4(fp4, sf, gscale, start_pos)
             return
@@ -2441,64 +3098,216 @@ class DSparkSpeculativeEngine:
         topk_idxs: torch.Tensor,
         draft_cos_i16: torch.Tensor,
         draft_sin_i16: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """100% zero-BF16 DSpark stage attention returning ``(y_attn_i8 [B*S, D], y_attn_sc [B*S])``."""
+        *,
+        h_q: torch.Tensor | None = None,
+        h_s: torch.Tensor | None = None,
+        attn_post: torch.Tensor | None = None,
+        attn_comb: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """100% zero-BF16 DSpark stage attention returning ``(y_attn_i8, y_attn_sc)`` (or ``(None, None)`` if ``hc_post`` fused)."""
         cfg = self.cfg
         ks = self._kernels
         rd = cfg.rope_head_dim
         win = cfg.window_size
         m_tok = bsz * block_size
+        is_b64 = self.use_blk64_wires
+        wm = self.wire_mode
         assert ks.kv_norm_rope_nvfp4 is not None and ks.q_rope_i8 is not None and ks.nvfp4_sparse_attn_i8 is not None
         assert stage.window_kv.fp4 is not None and stage.window_kv.sf is not None and stage.window_kv.gscale is not None
 
         # 1. Write main_x KV into ring buffer slots [0..win-1].
         self._write_stage_main_kv(stage, main_x_i8, main_x_sc, bsz, main_seqlen, start_pos=start_pos)
 
-        # 2. Draft Q (wq_a -> q_norm -> wq_b -> Q1.14 RoPE), 100% INT8 wire!
-        qr_pre_i8, qr_pre_sc = self._mxfp8_i8_to_i8(x_i8, x_sc, stage.wq_a_w, stage.wq_a_s)
-        qr_i8, qr_sc = self._swar_rmsnorm_i8_q(qr_pre_i8, qr_pre_sc, stage.q_norm_w)
-        q_pre_i8, q_pre_sc = self._mxfp8_i8_to_i8(qr_i8, qr_sc, stage.wq_b_w, stage.wq_b_s)
-        q_rope_i8, q_rope_sc = run_sm120_q_rope_i8(
-            q_pre_i8.view(bsz, block_size, cfg.n_heads, cfg.head_dim),
-            q_pre_sc.view(bsz, block_size),
-            draft_cos_i16,
-            draft_sin_i16,
-            rope_dim=rd,
-            inverse=False,
-            prng_seed=self._wire_seed(),
-            compiled=ks.q_rope_i8,
-        )
-
-        # 3. Draft self-KV (wkv -> fused kv_norm + Q1.14 RoPE + NVFP4) written directly into trailing slots!
-        skv_i8, skv_sc = self._mxfp8_i8_to_i8(x_i8, x_sc, stage.wkv_w, stage.wkv_s)
-        if bsz == 1:
-            run_sm120_kv_norm_rope_nvfp4(
-                skv_i8.view(1, block_size, cfg.head_dim),
-                skv_sc.view(1, block_size),
-                stage.kv_norm_w,
-                draft_cos_i16,
-                draft_sin_i16,
-                eps=cfg.norm_eps,
-                rope_dim=rd,
-                out_fp4=stage.window_kv.fp4[0, win : win + block_size],
-                out_sf=stage.window_kv.sf[0, win : win + block_size],
-                out_gscale=stage.window_kv.gscale[0, win : win + block_size],
-                compiled=ks.kv_norm_rope_nvfp4,
-            )
+        # 2 & 3. Draft Q (wq_a -> q_norm -> wq_b -> Q1.14 RoPE) + Draft self-KV (wkv -> kv_norm + Q1.14 RoPE + NVFP4)
+        #        Uses Pass #3 horizontal dual-GEMM (wq_a + wkv) & epilogue fusion when enabled!
+        skv_done = False
+        skv_i8: torch.Tensor | None = None
+        skv_sc: torch.Tensor | None = None
+        if ks.fused_wq_a_wkv is not None:
+            if ks.fused_wq_a_wkv_ep2 == "kv_norm_rope_nvfp4":
+                if bsz == 1:
+                    (qr_pre_i8, qr_pre_sc), _ = _sm120_tc_jit_mod.run_sm120_mxfp8_fused_dual_gemm(
+                        ks.fused_wq_a_wkv,
+                        act_mode=wm,
+                        out_mode1=wm,
+                        out_mode2=wm,
+                        a=x_i8,
+                        a_scale=x_sc,
+                        w1_fp8=stage.wq_a_w,
+                        w1_scale=stage.wq_a_s,
+                        w2_fp8=stage.wkv_w,
+                        w2_scale=stage.wkv_s,
+                        epilogue1="none",
+                        epilogue2="kv_norm_rope_nvfp4",
+                        cos_i16=draft_cos_i16,
+                        sin_i16=draft_sin_i16,
+                        rope_dim=rd,
+                        kv_norm_w=stage.kv_norm_w,
+                        out2_fp4=stage.window_kv.fp4[0, win : win + block_size],
+                        out2_sf=stage.window_kv.sf[0, win : win + block_size],
+                        out2_gscale=stage.window_kv.gscale[0, win : win + block_size],
+                        prng_seed=self._wire_seed(),
+                        workspace=ks.workspace,
+                    )
+                else:
+                    (qr_pre_i8, qr_pre_sc), (s_fp4, s_sf, s_gs) = _sm120_tc_jit_mod.run_sm120_mxfp8_fused_dual_gemm(
+                        ks.fused_wq_a_wkv,
+                        act_mode=wm,
+                        out_mode1=wm,
+                        out_mode2=wm,
+                        a=x_i8,
+                        a_scale=x_sc,
+                        w1_fp8=stage.wq_a_w,
+                        w1_scale=stage.wq_a_s,
+                        w2_fp8=stage.wkv_w,
+                        w2_scale=stage.wkv_s,
+                        epilogue1="none",
+                        epilogue2="kv_norm_rope_nvfp4",
+                        cos_i16=draft_cos_i16,
+                        sin_i16=draft_sin_i16,
+                        rope_dim=rd,
+                        kv_norm_w=stage.kv_norm_w,
+                        prng_seed=self._wire_seed(),
+                        workspace=ks.workspace,
+                    )
+                    stage.window_kv.fp4[:bsz, win : win + block_size].copy_(s_fp4.view(bsz, block_size, cfg.head_dim // 2))
+                    stage.window_kv.sf[:bsz, win : win + block_size].copy_(s_sf.view(bsz, block_size, cfg.head_dim // 16))
+                    stage.window_kv.gscale[:bsz, win : win + block_size].copy_(s_gs.view(bsz, block_size))
+                skv_done = True
+            else:
+                (qr_pre_i8, qr_pre_sc), (skv_i8, skv_sc) = _sm120_tc_jit_mod.run_sm120_mxfp8_fused_dual_gemm(
+                    ks.fused_wq_a_wkv,
+                    act_mode=wm,
+                    out_mode1=wm,
+                    out_mode2=wm,
+                    a=x_i8,
+                    a_scale=x_sc,
+                    w1_fp8=stage.wq_a_w,
+                    w1_scale=stage.wq_a_s,
+                    w2_fp8=stage.wkv_w,
+                    w2_scale=stage.wkv_s,
+                    epilogue1="none",
+                    epilogue2="none",
+                    prng_seed=self._wire_seed(),
+                    workspace=ks.workspace,
+                )
         else:
-            s_fp4, s_sf, s_gs = run_sm120_kv_norm_rope_nvfp4(
-                skv_i8.view(bsz, block_size, cfg.head_dim),
-                skv_sc.view(bsz, block_size),
-                stage.kv_norm_w,
+            qr_pre_i8, qr_pre_sc = self._mxfp8_i8_to_i8(x_i8, x_sc, stage.wq_a_w, stage.wq_a_s)
+
+        qr_i8, qr_sc = self._swar_rmsnorm_i8_q(qr_pre_i8, qr_pre_sc, stage.q_norm_w)
+
+        if ks.fused_wq_b_qrope is not None:
+            q_rope_i8, q_rope_sc = run_sm120_mxfp8_gemm(
+                ks.fused_wq_b_qrope,
+                act_mode=wm,
+                out_mode="i8",
+                a=qr_i8,
+                a_scale=qr_sc,
+                w_fp8=stage.wq_b_w,
+                w_scale=stage.wq_b_s,
+                epilogue="q14_rope",
+                cos_i16=draft_cos_i16,
+                sin_i16=draft_sin_i16,
+                rope_dim=rd,
+                head_dim=cfg.head_dim,
+                prng_seed=self._wire_seed(),
+                workspace=ks.workspace,
+            )
+            q_rope_i8 = q_rope_i8.view(bsz, block_size, cfg.n_heads, cfg.head_dim)
+            q_rope_sc = q_rope_sc.view(bsz, block_size, cfg.n_heads)
+        else:
+            q_pre_i8, q_pre_sc = self._mxfp8_i8_to_i8(qr_i8, qr_sc, stage.wq_b_w, stage.wq_b_s)
+            k_q_rope = ks.q_rope_blk64 if (is_b64 and ks.q_rope_blk64 is not None) else ks.q_rope_i8
+            q_rope_i8, q_rope_sc = run_sm120_q_rope_i8(
+                q_pre_i8.view(bsz, block_size, cfg.n_heads, cfg.head_dim),
+                q_pre_sc.view(bsz, block_size, cfg.n_heads, cfg.head_dim // 64) if is_b64 else q_pre_sc.view(bsz, block_size),
                 draft_cos_i16,
                 draft_sin_i16,
-                eps=cfg.norm_eps,
+                act_mode=wm,
                 rope_dim=rd,
-                compiled=ks.kv_norm_rope_nvfp4,
+                inverse=False,
+                prng_seed=self._wire_seed(),
+                compiled=k_q_rope,
             )
-            stage.window_kv.fp4[:bsz, win : win + block_size].copy_(s_fp4)
-            stage.window_kv.sf[:bsz, win : win + block_size].copy_(s_sf)
-            stage.window_kv.gscale[:bsz, win : win + block_size].copy_(s_gs)
+
+        if not skv_done:
+            if skv_i8 is None and ks.fused_wkv_kvnorm is not None:
+                if bsz == 1:
+                    run_sm120_mxfp8_gemm(
+                        ks.fused_wkv_kvnorm,
+                        act_mode=wm,
+                        out_mode=wm,
+                        a=x_i8,
+                        a_scale=x_sc,
+                        w_fp8=stage.wkv_w,
+                        w_scale=stage.wkv_s,
+                        epilogue="kv_norm_rope_nvfp4",
+                        cos_i16=draft_cos_i16,
+                        sin_i16=draft_sin_i16,
+                        rope_dim=rd,
+                        head_dim=cfg.head_dim,
+                        kv_norm_w=stage.kv_norm_w,
+                        out_fp4=stage.window_kv.fp4[0, win : win + block_size],
+                        out_sf=stage.window_kv.sf[0, win : win + block_size],
+                        out_gscale=stage.window_kv.gscale[0, win : win + block_size],
+                        prng_seed=self._wire_seed(),
+                        workspace=ks.workspace,
+                    )
+                else:
+                    s_fp4, s_sf, s_gs = run_sm120_mxfp8_gemm(
+                        ks.fused_wkv_kvnorm,
+                        act_mode=wm,
+                        out_mode=wm,
+                        a=x_i8,
+                        a_scale=x_sc,
+                        w_fp8=stage.wkv_w,
+                        w_scale=stage.wkv_s,
+                        epilogue="kv_norm_rope_nvfp4",
+                        cos_i16=draft_cos_i16,
+                        sin_i16=draft_sin_i16,
+                        rope_dim=rd,
+                        head_dim=cfg.head_dim,
+                        kv_norm_w=stage.kv_norm_w,
+                        prng_seed=self._wire_seed(),
+                        workspace=ks.workspace,
+                    )
+                    stage.window_kv.fp4[:bsz, win : win + block_size].copy_(s_fp4.view(bsz, block_size, cfg.head_dim // 2))
+                    stage.window_kv.sf[:bsz, win : win + block_size].copy_(s_sf.view(bsz, block_size, cfg.head_dim // 16))
+                    stage.window_kv.gscale[:bsz, win : win + block_size].copy_(s_gs.view(bsz, block_size))
+            else:
+                if skv_i8 is None or skv_sc is None:
+                    skv_i8, skv_sc = self._mxfp8_i8_to_i8(x_i8, x_sc, stage.wkv_w, stage.wkv_s)
+                k_kv_nr = ks.kv_norm_rope_nvfp4_blk64 if (is_b64 and ks.kv_norm_rope_nvfp4_blk64 is not None) else ks.kv_norm_rope_nvfp4
+                if bsz == 1:
+                    run_sm120_kv_norm_rope_nvfp4(
+                        skv_i8.view(1, block_size, cfg.head_dim),
+                        skv_sc.view(1, block_size, cfg.head_dim // 64) if is_b64 else skv_sc.view(1, block_size),
+                        stage.kv_norm_w,
+                        draft_cos_i16,
+                        draft_sin_i16,
+                        act_mode=wm,
+                        eps=cfg.norm_eps,
+                        rope_dim=rd,
+                        out_fp4=stage.window_kv.fp4[0, win : win + block_size],
+                        out_sf=stage.window_kv.sf[0, win : win + block_size],
+                        out_gscale=stage.window_kv.gscale[0, win : win + block_size],
+                        compiled=k_kv_nr,
+                    )
+                else:
+                    s_fp4, s_sf, s_gs = run_sm120_kv_norm_rope_nvfp4(
+                        skv_i8.view(bsz, block_size, cfg.head_dim),
+                        skv_sc.view(bsz, block_size, cfg.head_dim // 64) if is_b64 else skv_sc.view(bsz, block_size),
+                        stage.kv_norm_w,
+                        draft_cos_i16,
+                        draft_sin_i16,
+                        act_mode=wm,
+                        eps=cfg.norm_eps,
+                        rope_dim=rd,
+                        compiled=k_kv_nr,
+                    )
+                    stage.window_kv.fp4[:bsz, win : win + block_size].copy_(s_fp4)
+                    stage.window_kv.sf[:bsz, win : win + block_size].copy_(s_sf)
+                    stage.window_kv.gscale[:bsz, win : win + block_size].copy_(s_gs)
 
         # 4. NVFP4 Sparse Attention (INT8 Q + Q1.14 inverse RoPE -> INT8 O) reading pre-concatenated buffer!
         tmp_f32, tmp_amax, tmp_done = self._ensure_attn_workspace(m_tok)
@@ -2521,14 +3330,41 @@ class DSparkSpeculativeEngine:
             compiled=ks.nvfp4_sparse_attn_i8,
         )
 
-        # 5. Grouped wo_a (i8->i8) + wo_b (i8->i8) -> directly into hc_post_blk64_i8!
+        # 5. Grouped wo_a (i8 -> wm) + wo_b (wm -> wm, or fused wo_b + hc_post_blk64)!
         oa_i8, oa_sc = self._mxfp8_i8_to_i8(
             o_i8.view(m_tok, cfg.o_groups, -1),
             o_sc,
             stage.wo_a_w,
             stage.wo_a_s,
             groups=cfg.o_groups,
+            act_mode="i8",
+            out_mode=wm,
         )
+        if (
+            ks.fused_wo_b_hc_post is not None
+            and h_q is not None
+            and h_s is not None
+            and attn_post is not None
+            and attn_comb is not None
+        ):
+            run_sm120_mxfp8_gemm(
+                ks.fused_wo_b_hc_post,
+                act_mode=wm,
+                out_mode=wm,
+                a=oa_i8,
+                a_scale=oa_sc,
+                w_fp8=stage.wo_b_w,
+                w_scale=stage.wo_b_s,
+                epilogue="hc_post_blk64",
+                h_q=h_q,
+                h_s=h_s,
+                post=attn_post,
+                comb=attn_comb,
+                inplace=True,
+                prng_seed=self._wire_seed(),
+                workspace=ks.workspace,
+            )
+            return None, None
         return self._mxfp8_i8_to_i8(oa_i8, oa_sc, stage.wo_b_w, stage.wo_b_s)
 
     def _stage_ram_offload_slab(self, stage: _DSparkStageWeights, topk_indices: torch.Tensor) -> GpuMoESlabInfo:
@@ -2561,10 +3397,34 @@ class DSparkSpeculativeEngine:
         stage: _DSparkStageWeights,
         x_i8: torch.Tensor,
         x_sc: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """100% zero-BF16 DSpark stage MoE: INT8 Router + Fused Shared + 2-launch Grouped Indirect MoE."""
+        *,
+        h_q: torch.Tensor | None = None,
+        h_s: torch.Tensor | None = None,
+        ffn_post: torch.Tensor | None = None,
+        ffn_comb: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """100% zero-BF16 DSpark stage MoE: INT8 Router + Fused Shared + 2-launch Grouped Indirect MoE (+ optional fused hc_post)."""
         cfg = self.cfg
         ks = self._kernels
+        is_b64 = self.use_blk64_wires
+        wm = self.wire_mode
+
+        sh_w13_extra: dict[str, Any] = {}
+        gw13_extra: dict[str, Any] = {}
+        gw2_extra: dict[str, Any] = {}
+        if is_b64:
+            if "act_mode" in _RUN_FUSED_W13_PARAMS:
+                sh_w13_extra["act_mode"] = "blk64_i8"
+            if "out_mode" in _RUN_FUSED_W13_PARAMS:
+                sh_w13_extra["out_mode"] = "blk64_i8"
+            if "act_mode" in _RUN_GROUPED_W13_PARAMS:
+                gw13_extra["act_mode"] = "blk64_i8"
+            if "out_mode" in _RUN_GROUPED_W13_PARAMS:
+                gw13_extra["out_mode"] = "blk64_i8"
+            if "act_mode" in _RUN_GROUPED_W2_PARAMS:
+                gw2_extra["act_mode"] = "blk64_i8"
+            if "shared_mode" in _RUN_GROUPED_W2_PARAMS:
+                gw2_extra["shared_mode"] = "blk64_i8"
 
         # 1. Compiled INT8 MoE Router (0 I2F/F2I/BF16, reuses x_i8 directly!).
         topk_indices, topk_weights = run_sm120_moe_router_i8(
@@ -2573,11 +3433,12 @@ class DSparkSpeculativeEngine:
             stage.gate_w_i8,
             stage.gate_w_sc,
             bias=stage.gate_bias_f32,
+            act_mode=wm,
             topk=cfg.dspark_num_experts_per_tok,
             score_func=cfg.score_func,  # type: ignore[arg-type]
             norm_topk_prob=cfg.norm_topk_prob,
             route_scale=cfg.route_scale,
-            compiled=ks.moe_router_i8,
+            compiled=ks.moe_router_blk64 if (is_b64 and ks.moe_router_blk64 is not None) else ks.moe_router_i8,
         )
 
         # 2. Fused shared expert (w1+w3+SwiGLU MXFP8 -> w2 MXFP8).
@@ -2591,10 +3452,11 @@ class DSparkSpeculativeEngine:
             w3_scale=stage.shared_w3_s,
             prng_seed=self._wire_seed(),
             workspace=ks.workspace,
+            **sh_w13_extra,
         )
         sh_i8, sh_sc = self._mxfp8_i8_to_i8(sh_mid_i8, sh_mid_sc, stage.shared_w2_w, stage.shared_w2_s)
 
-        # 3. 2-launch zero-CPU-sync Grouped Indirect MoE over VRAM-resident slab (with fused shared_i8 add!).
+        # 3. 2-launch zero-CPU-sync Grouped Indirect MoE over VRAM-resident slab (with fused shared_i8 add + optional hc_post!).
         slab = (
             stage.routed_slab.slab_info
             if (not stage.routed_slab.ram_offload and stage.routed_slab.slab_info is not None)
@@ -2610,7 +3472,38 @@ class DSparkSpeculativeEngine:
             k_dim=cfg.dim,
             prng_seed=self._wire_seed(),
             workspace=ks.workspace,
+            **gw13_extra,
         )
+        if (
+            ks.moe_grouped_w2_hc is not None
+            and h_q is not None
+            and h_s is not None
+            and ffn_post is not None
+            and ffn_comb is not None
+        ):
+            run_sm120_moe_grouped_w2_reduce(
+                ks.moe_grouped_w2_hc,
+                mid_i8=mid_i8,
+                mid_scale=mid_sc,
+                topk_indices=topk_indices,
+                topk_weights=topk_weights,
+                slab=slab,
+                n_dim=cfg.dim,
+                k_dim=cfg.moe_inter_dim,
+                out_mode=wm,
+                shared_i8=sh_i8,
+                shared_scale=sh_sc,
+                epilogue="hc_post_blk64",
+                h_q=h_q,
+                h_s=h_s,
+                post=ffn_post,
+                comb=ffn_comb,
+                inplace=True,
+                prng_seed=self._wire_seed(),
+                workspace=ks.workspace,
+                **gw2_extra,
+            )
+            return None, None
         y_moe_i8, y_moe_sc = run_sm120_moe_grouped_w2_reduce(
             ks.moe_grouped_w2,
             mid_i8=mid_i8,
@@ -2620,11 +3513,12 @@ class DSparkSpeculativeEngine:
             slab=slab,
             n_dim=cfg.dim,
             k_dim=cfg.moe_inter_dim,
-            out_mode="i8",
+            out_mode=wm,
             shared_i8=sh_i8,
             shared_scale=sh_sc,
             prng_seed=self._wire_seed(),
             workspace=ks.workspace,
+            **gw2_extra,
         )
         return y_moe_i8, y_moe_sc
 
@@ -2914,8 +3808,12 @@ class DSparkSpeculativeEngine:
             pre_mix[:, :, 0] = 1.0
 
             # 2. Run mtp.0 -> mtp.1 -> mtp.2 (100% compiler-emitted SM 120 kernels, 0 BF16 tensors!).
+            is_b64 = self.use_blk64_wires
+            wm = self.wire_mode
+            hc_pre_k = ks.hc_mix_pre_norm_blk64 if (is_b64 and ks.hc_mix_pre_norm_blk64 is not None) else ks.hc_mix_pre_norm
+            hc_post_k = ks.hc_post_blk64_from_blk64 if (is_b64 and ks.hc_post_blk64_from_blk64 is not None) else ks.hc_post_blk64_i8
             for stage in self.stages:
-                # Attention sub-block: fused hc_mix_pre_norm -> zero-BF16 attention -> hc_post_blk64_i8
+                # Attention sub-block: fused hc_mix_pre_norm -> zero-BF16 attention (+ optional fused hc_post)
                 x_i8, x_sc, attn_pre, attn_post, attn_comb = run_sm120_hc_mix_pre_norm(
                     h_q,
                     h_s,
@@ -2925,16 +3823,17 @@ class DSparkSpeculativeEngine:
                     stage.hc_attn_base,
                     stage.attn_norm_w,
                     pre_in=pre_mix,
+                    out_mode=wm,
                     sinkhorn_iters=cfg.hc_sinkhorn_iters,
                     norm_eps=cfg.norm_eps,
                     hc_eps=cfg.hc_eps,
                     prng_seed=self._wire_seed(),
-                    compiled=ks.hc_mix_pre_norm,
+                    compiled=hc_pre_k,
                 )
                 y_attn_i8, y_attn_sc = self._run_stage_attention_i8(
                     stage,
                     x_i8.view(m_tok, cfg.dim),
-                    x_sc.view(m_tok),
+                    x_sc.view(m_tok, cfg.dim // 64) if is_b64 else x_sc.view(m_tok),
                     bsz,
                     block_size,
                     main_x_i8,
@@ -2944,20 +3843,26 @@ class DSparkSpeculativeEngine:
                     topk_idxs,
                     draft_cos_i16,
                     draft_sin_i16,
+                    h_q=h_q,
+                    h_s=h_s,
+                    attn_post=attn_post,
+                    attn_comb=attn_comb,
                 )
-                h_q, h_s = run_sm120_hc_post_blk64_i8(
-                    y_attn_i8.view(bsz, block_size, cfg.dim),
-                    y_attn_sc.view(bsz, block_size),
-                    h_q,
-                    h_s,
-                    attn_post,
-                    attn_comb,
-                    inplace=True,
-                    prng_seed=self._wire_seed(),
-                    compiled=ks.hc_post_blk64_i8,
-                )
+                if y_attn_i8 is not None and y_attn_sc is not None:
+                    h_q, h_s = run_sm120_hc_post_blk64_i8(
+                        y_attn_i8.view(bsz, block_size, cfg.dim),
+                        y_attn_sc.view(bsz, block_size, cfg.dim // 64) if is_b64 else y_attn_sc.view(bsz, block_size),
+                        h_q,
+                        h_s,
+                        attn_post,
+                        attn_comb,
+                        act_mode=wm,
+                        inplace=True,
+                        prng_seed=self._wire_seed(),
+                        compiled=hc_post_k,
+                    )
 
-                # FFN (MoE) sub-block: fused hc_mix_pre_norm -> INT8 router + fused shared + 2-launch grouped MoE -> hc_post_blk64_i8
+                # FFN (MoE) sub-block: fused hc_mix_pre_norm -> INT8 router + fused shared + 2-launch grouped MoE (+ optional fused hc_post)
                 x_i8, x_sc, ffn_pre, ffn_post, ffn_comb = run_sm120_hc_mix_pre_norm(
                     h_q,
                     h_s,
@@ -2967,28 +3872,35 @@ class DSparkSpeculativeEngine:
                     stage.hc_ffn_base,
                     stage.ffn_norm_w,
                     pre_in=attn_pre,
+                    out_mode=wm,
                     sinkhorn_iters=cfg.hc_sinkhorn_iters,
                     norm_eps=cfg.norm_eps,
                     hc_eps=cfg.hc_eps,
                     prng_seed=self._wire_seed(),
-                    compiled=ks.hc_mix_pre_norm,
+                    compiled=hc_pre_k,
                 )
                 y_moe_i8, y_moe_sc = self._run_stage_moe_i8(
                     stage,
                     x_i8.view(m_tok, cfg.dim),
-                    x_sc.view(m_tok),
+                    x_sc.view(m_tok, cfg.dim // 64) if is_b64 else x_sc.view(m_tok),
+                    h_q=h_q,
+                    h_s=h_s,
+                    ffn_post=ffn_post,
+                    ffn_comb=ffn_comb,
                 )
-                h_q, h_s = run_sm120_hc_post_blk64_i8(
-                    y_moe_i8.view(bsz, block_size, cfg.dim),
-                    y_moe_sc.view(bsz, block_size),
-                    h_q,
-                    h_s,
-                    ffn_post,
-                    ffn_comb,
-                    inplace=True,
-                    prng_seed=self._wire_seed(),
-                    compiled=ks.hc_post_blk64_i8,
-                )
+                if y_moe_i8 is not None and y_moe_sc is not None:
+                    h_q, h_s = run_sm120_hc_post_blk64_i8(
+                        y_moe_i8.view(bsz, block_size, cfg.dim),
+                        y_moe_sc.view(bsz, block_size, cfg.dim // 64) if is_b64 else y_moe_sc.view(bsz, block_size),
+                        h_q,
+                        h_s,
+                        ffn_post,
+                        ffn_comb,
+                        act_mode=wm,
+                        inplace=True,
+                        prng_seed=self._wire_seed(),
+                        compiled=hc_post_k,
+                    )
                 pre_mix = ffn_pre
 
             # 3. Final Head: fused hc_pre + final_norm -> INT8 IMMA lm_head (Q15.16 int32) -> 5-step INT8 MarkovHead -> GumbelMax.

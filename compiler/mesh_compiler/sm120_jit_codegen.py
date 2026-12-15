@@ -4732,22 +4732,254 @@ def _f32_to_q15_consts(val: float) -> tuple[int, int]:
     return m_q15, exp_p2
 
 
+def emit_sm120_swar_rmsnorm_blk64_cuda(
+    dim: int,
+    eps: float = 1e-6,
+    *,
+    act_mode: Literal["i8", "blk64_i8"] = "blk64_i8",
+    out_mode: Literal["i8", "blk64_i8"] = "blk64_i8",
+    weight_mode: Literal["bf16", "i8"] = "bf16",
+    kernel_name: str | None = None,
+) -> Sm120JitKernelSource:
+    """Emit standalone SM 120 SWAR RMSNorm kernel with ``blk64_i8`` UE8M0 input and/or output wires (0 I2F/F2I/BF16)."""
+    d_val = int(dim)
+    if d_val <= 0 or (d_val % 64) != 0:
+        raise ValueError(f"dim must be a positive multiple of 64 for blk64 RMSNorm, got {dim}")
+    if float(eps) < 0.0:
+        raise ValueError(f"eps must be >= 0, got {eps}")
+    if act_mode not in ("i8", "blk64_i8"):
+        raise ValueError(f"Unsupported act_mode={act_mode!r}; expected 'i8' or 'blk64_i8'")
+    if out_mode not in ("i8", "blk64_i8"):
+        raise ValueError(f"Unsupported out_mode={out_mode!r}; expected 'i8' or 'blk64_i8'")
+    if weight_mode not in ("bf16", "i8"):
+        raise ValueError(f"Unsupported weight_mode={weight_mode!r}; expected 'bf16' or 'i8'")
+
+    n_warps = 4
+    threads = n_warps * _SM120_WARP_SIZE
+    n_blk64 = d_val // 64
+    n_iters = (n_blk64 + n_warps - 1) // n_warps
+    cache_in_regs = n_iters <= 12
+    kname = _sanitize_ident(
+        kernel_name or f"sm120_swar_rmsnorm_blk64_{act_mode}_to_{out_mode}_{weight_mode}_d{d_val}"
+    )
+
+    x_sc_param = (
+        ("const uint8_t* __restrict__ x_scale", "x_scale", "ptr")
+        if act_mode == "blk64_i8"
+        else ("const float* __restrict__ x_scale", "x_scale", "ptr")
+    )
+    o_sc_param = (
+        ("uint8_t* __restrict__ o_scale", "o_scale", "ptr")
+        if out_mode == "blk64_i8"
+        else ("float* __restrict__ o_scale", "o_scale", "ptr")
+    )
+    if weight_mode == "bf16":
+        w_params: list[tuple[str, str, str]] = [("const uint16_t* __restrict__ W", "W", "ptr")]
+        w_load0 = "((W != nullptr) ? bf16_to_f32(W[c0]) : 1.0f)"
+        w_load1 = "((W != nullptr) ? bf16_to_f32(W[c1]) : 1.0f)"
+    else:
+        w_params = [
+            ("const int8_t* __restrict__ W", "W", "ptr"),
+            ("float w_scale", "w_scale", "f32"),
+        ]
+        w_load0 = "((W != nullptr) ? (sm120_i22_to_f32_no_i2f(static_cast<int32_t>(W[c0])) * w_scale) : 1.0f)"
+        w_load1 = "((W != nullptr) ? (sm120_i22_to_f32_no_i2f(static_cast<int32_t>(W[c1])) * w_scale) : 1.0f)"
+
+    params: list[tuple[str, str, str]] = [
+        ("const int8_t* __restrict__ X", "X", "ptr"),
+        x_sc_param,
+        *w_params,
+        ("int8_t* __restrict__ O", "O", "ptr"),
+        o_sc_param,
+        ("int32_t rows", "rows", "i32"),
+        ("uint32_t prng_seed", "prng_seed", "u32"),
+    ]
+    sx_expr = (
+        "sm120_swar_ue8m0_to_f32(x_scale[row_s_off + blk])"
+        if act_mode == "blk64_i8"
+        else "x_scale[row]"
+    )
+
+    body: list[str] = [
+        f"    constexpr int32_t DIM = {d_val}, N_BLK64 = {n_blk64}, N_ITERS = {n_iters};",
+        f"    constexpr float INV_DIM = {_fmt_f32(1.0 / float(d_val))}, EPS = {_fmt_f32(float(eps))};",
+        f"    __shared__ float sm_red[{n_warps}];",
+        "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+        "    if (row >= rows) return;",
+        "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
+        "    const int64_t row_off = static_cast<int64_t>(row) * DIM;",
+        "    const int64_t row_s_off = static_cast<int64_t>(row) * N_BLK64;",
+        "    (void)row_s_off;",
+        "    float loc_ss = 0.0f;",
+    ]
+    if cache_in_regs:
+        body.extend([
+            "    float x0_buf[N_ITERS], x1_buf[N_ITERS];",
+            "    #pragma unroll",
+            "    for (int it = 0; it < N_ITERS; ++it) {",
+            f"        const int32_t blk = warp + it * {n_warps};",
+            "        if (blk < N_BLK64) {",
+            "            const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+            f"            const float sx = {sx_expr};",
+            "            const float v0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(X[row_off + c0])) * sx;",
+            "            const float v1 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(X[row_off + c1])) * sx;",
+            "            x0_buf[it] = v0; x1_buf[it] = v1;",
+            "            loc_ss = fmaf(v0, v0, fmaf(v1, v1, loc_ss));",
+            "        } else {",
+            "            x0_buf[it] = 0.0f; x1_buf[it] = 0.0f;",
+            "        }",
+            "    }",
+        ])
+    else:
+        body.extend([
+            f"    for (int32_t blk = warp; blk < N_BLK64; blk += {n_warps}) {{",
+            "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+            f"        const float sx = {sx_expr};",
+            "        const float v0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(X[row_off + c0])) * sx;",
+            "        const float v1 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(X[row_off + c1])) * sx;",
+            "        loc_ss = fmaf(v0, v0, fmaf(v1, v1, loc_ss));",
+            "    }",
+        ])
+
+    body.extend([
+        f"    const float tot_ss = sm120_block_reduce_sum<{threads}>(loc_ss, sm_red);",
+        "    const float rstd = sm120_swar_rsqrtf_no_cvt(fmaf(tot_ss, INV_DIM, EPS));",
+        "    const uint32_t row_seed = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(row) * 0x9E3779B9u));",
+    ])
+
+    if out_mode == "blk64_i8":
+        if cache_in_regs:
+            body.extend([
+                "    #pragma unroll",
+                "    for (int it = 0; it < N_ITERS; ++it) {",
+                f"        const int32_t blk = warp + it * {n_warps};",
+                "        if (blk < N_BLK64) {",
+                "            const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+                f"            const float y0 = x0_buf[it] * rstd * {w_load0};",
+                f"            const float y1 = x1_buf[it] * rstd * {w_load1};",
+                "            const float amax = warp_reduce_max(fmaxf(fabsf(y0), fabsf(y1)));",
+                "            uint8_t exp_u8 = 0u; float inv_s = 0.0f;",
+                "            sm120_swar_amax_to_ue8m0_inv(amax, exp_u8, inv_s);",
+                "            const uint32_t h0 = sm120_swar_hash32(row_seed ^ (static_cast<uint32_t>(c0) * 0x85EBCA6Bu));",
+                "            const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+                "            O[row_off + c0] = sm120_swar_f32_to_i8_opt_sr(y0 * inv_s, prng_seed, h0);",
+                "            O[row_off + c1] = sm120_swar_f32_to_i8_opt_sr(y1 * inv_s, prng_seed, h1);",
+                "            if (lane == 0) o_scale[row_s_off + blk] = exp_u8;",
+                "        }",
+                "    }",
+            ])
+        else:
+            body.extend([
+                f"    for (int32_t blk = warp; blk < N_BLK64; blk += {n_warps}) {{",
+                "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+                f"        const float sx = {sx_expr};",
+                f"        const float y0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(X[row_off + c0])) * sx * rstd * {w_load0};",
+                f"        const float y1 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(X[row_off + c1])) * sx * rstd * {w_load1};",
+                "        const float amax = warp_reduce_max(fmaxf(fabsf(y0), fabsf(y1)));",
+                "        uint8_t exp_u8 = 0u; float inv_s = 0.0f;",
+                "        sm120_swar_amax_to_ue8m0_inv(amax, exp_u8, inv_s);",
+                "        const uint32_t h0 = sm120_swar_hash32(row_seed ^ (static_cast<uint32_t>(c0) * 0x85EBCA6Bu));",
+                "        const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+                "        O[row_off + c0] = sm120_swar_f32_to_i8_opt_sr(y0 * inv_s, prng_seed, h0);",
+                "        O[row_off + c1] = sm120_swar_f32_to_i8_opt_sr(y1 * inv_s, prng_seed, h1);",
+                "        if (lane == 0) o_scale[row_s_off + blk] = exp_u8;",
+                "    }",
+            ])
+    else:
+        body.append("    float loc_amax = 0.0f;")
+        if cache_in_regs:
+            body.extend([
+                "    #pragma unroll",
+                "    for (int it = 0; it < N_ITERS; ++it) {",
+                f"        const int32_t blk = warp + it * {n_warps};",
+                "        if (blk < N_BLK64) {",
+                "            const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+                f"            const float y0 = x0_buf[it] * rstd * {w_load0};",
+                f"            const float y1 = x1_buf[it] * rstd * {w_load1};",
+                "            x0_buf[it] = y0; x1_buf[it] = y1;",
+                "            loc_amax = fmaxf(loc_amax, fmaxf(fabsf(y0), fabsf(y1)));",
+                "        }",
+                "    }",
+                f"    const float row_amax = sm120_block_reduce_max<{threads}>(loc_amax, sm_red);",
+                "    if (tid == 0) o_scale[row] = (row_amax > 1e-12f) ? (row_amax * (1.0f / 127.0f)) : 0.0f;",
+                "    const float inv_s = (row_amax > 1e-12f) ? (127.0f / row_amax) : 0.0f;",
+                "    #pragma unroll",
+                "    for (int it = 0; it < N_ITERS; ++it) {",
+                f"        const int32_t blk = warp + it * {n_warps};",
+                "        if (blk < N_BLK64) {",
+                "            const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+                "            const uint32_t h0 = sm120_swar_hash32(row_seed ^ (static_cast<uint32_t>(c0) * 0x85EBCA6Bu));",
+                "            const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+                "            O[row_off + c0] = sm120_swar_f32_to_i8_opt_sr(x0_buf[it] * inv_s, prng_seed, h0);",
+                "            O[row_off + c1] = sm120_swar_f32_to_i8_opt_sr(x1_buf[it] * inv_s, prng_seed, h1);",
+                "        }",
+                "    }",
+            ])
+        else:
+            body.extend([
+                f"    for (int32_t blk = warp; blk < N_BLK64; blk += {n_warps}) {{",
+                "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+                f"        const float sx = {sx_expr};",
+                f"        const float y0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(X[row_off + c0])) * sx * rstd * {w_load0};",
+                f"        const float y1 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(X[row_off + c1])) * sx * rstd * {w_load1};",
+                "        loc_amax = fmaxf(loc_amax, fmaxf(fabsf(y0), fabsf(y1)));",
+                "    }",
+                f"    const float row_amax = sm120_block_reduce_max<{threads}>(loc_amax, sm_red);",
+                "    if (tid == 0) o_scale[row] = (row_amax > 1e-12f) ? (row_amax * (1.0f / 127.0f)) : 0.0f;",
+                "    const float inv_s = (row_amax > 1e-12f) ? (127.0f / row_amax) : 0.0f;",
+                f"    for (int32_t blk = warp; blk < N_BLK64; blk += {n_warps}) {{",
+                "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+                f"        const float sx = {sx_expr};",
+                f"        const float y0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(X[row_off + c0])) * sx * rstd * {w_load0};",
+                f"        const float y1 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(X[row_off + c1])) * sx * rstd * {w_load1};",
+                "        const uint32_t h0 = sm120_swar_hash32(row_seed ^ (static_cast<uint32_t>(c0) * 0x85EBCA6Bu));",
+                "        const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+                "        O[row_off + c0] = sm120_swar_f32_to_i8_opt_sr(y0 * inv_s, prng_seed, h0);",
+                "        O[row_off + c1] = sm120_swar_f32_to_i8_opt_sr(y1 * inv_s, prng_seed, h1);",
+                "    }",
+            ])
+
+    return _emit_kernel(
+        kernel_name=kname, params=params, body_stmts=body, program_kind="swar_rmsnorm_blk64",
+        monoid_kind=MonoidKind.RMS_SQ_SUM, epilogue_ops=(), default_block=(threads, 1, 1), smem_bytes=0,
+        features=("swar_i8", "rmsnorm_blk64", f"act_{act_mode}", f"out_{out_mode}", "blk64_ue8m0", "zero_i2f", "zero_f2i"),
+        stage_role=StageRole.RMS_NORM, output_param_names=("O", "o_scale"), weight_param_names=("W",),
+        extra_helpers=(_SM120_SWAR_I8_HELPERS,), bf16=False,
+        tile_config=(("num_warps", n_warps), ("dim", d_val), ("act_mode", act_mode), ("out_mode", out_mode)),
+        ptr_bindings=(("X", "in_edge", "0"), ("x_scale", "in_edge", "1"), ("W", "in_edge", "2"), ("O", "out_edge", "0"), ("o_scale", "out_edge", "1")),
+    )
+
+
 def emit_sm120_swar_i8_rmsnorm_wire_cuda(
     dim: int,
     eps: float = 1e-6,
     *,
-    in_mode: Literal["i8", "bf16"] = "i8",
+    in_mode: Literal["i8", "bf16", "blk64_i8"] = "i8",
+    out_mode: Literal["i8", "blk64_i8"] = "i8",
     weight_mode: Literal["bf16", "i8"] = "bf16",
     kernel_name: str | None = None,
 ) -> Sm120JitKernelSource:
     """Emit standalone SM 120 Tier-2 4x_i8 SWAR RMSNorm wire kernel (0 I2F/F2I/f32_to_bf16_rn)."""
+    if in_mode == "blk64_i8" or out_mode == "blk64_i8":
+        if in_mode == "bf16":
+            raise ValueError("in_mode='bf16' with out_mode='blk64_i8' is not supported; use act_mode='i8' or 'blk64_i8'")
+        return emit_sm120_swar_rmsnorm_blk64_cuda(
+            dim=dim,
+            eps=eps,
+            act_mode="blk64_i8" if in_mode == "blk64_i8" else "i8",
+            out_mode=out_mode,
+            weight_mode=weight_mode,
+            kernel_name=kernel_name,
+        )
     d_val = int(dim)
     if d_val <= 0:
         raise ValueError(f"dim must be > 0, got {dim}")
     if float(eps) < 0.0:
         raise ValueError(f"eps must be >= 0, got {eps}")
     if in_mode not in ("i8", "bf16"):
-        raise ValueError(f"Unsupported in_mode={in_mode!r}; expected 'i8' or 'bf16'")
+        raise ValueError(f"Unsupported in_mode={in_mode!r}; expected 'i8', 'bf16', or 'blk64_i8'")
+    if out_mode != "i8":
+        raise ValueError(f"Unsupported out_mode={out_mode!r}; expected 'i8' or 'blk64_i8'")
     if weight_mode not in ("bf16", "i8"):
         raise ValueError(f"Unsupported weight_mode={weight_mode!r}; expected 'bf16' or 'i8'")
     if in_mode == "bf16" and weight_mode != "bf16":
@@ -5052,16 +5284,154 @@ def emit_sm120_swar_i8_rmsnorm_wire_cuda(
 def emit_sm120_swar_i8_swiglu_wire_cuda(
     *,
     swiglu_limit: float = 10.0,
+    act_mode: Literal["i8", "blk64_i8"] = "i8",
+    out_mode: Literal["i8", "blk64_i8"] = "i8",
     kernel_name: str | None = None,
 ) -> Sm120JitKernelSource:
     """Emit standalone SM 120 Tier-2 4x_i8 SWAR SwiGLU wire kernel with swiglu_limit clamp (0 I2F/F2I/f32_to_bf16_rn)."""
+    if act_mode not in ("i8", "blk64_i8"):
+        raise ValueError(f"Unsupported act_mode={act_mode!r}; expected 'i8' or 'blk64_i8'")
+    if out_mode not in ("i8", "blk64_i8"):
+        raise ValueError(f"Unsupported out_mode={out_mode!r}; expected 'i8' or 'blk64_i8'")
     lim = float(swiglu_limit)
     has_lim = lim > 0.0
+    lim_tag = f"lim{int(round(lim * 100))}" if has_lim else "nolim"
+
+    if act_mode == "blk64_i8" or out_mode == "blk64_i8":
+        n_warps = 4
+        threads = n_warps * _SM120_WARP_SIZE
+        kname = _sanitize_ident(
+            kernel_name or f"sm120_swar_swiglu_blk64_{act_mode}_to_{out_mode}_{lim_tag}"
+        )
+        g_sc_param = (
+            ("const uint8_t* __restrict__ gate_sc", "gate_sc", "ptr")
+            if act_mode == "blk64_i8"
+            else ("const float* __restrict__ gate_sc", "gate_sc", "ptr")
+        )
+        u_sc_param = (
+            ("const uint8_t* __restrict__ up_sc", "up_sc", "ptr")
+            if act_mode == "blk64_i8"
+            else ("const float* __restrict__ up_sc", "up_sc", "ptr")
+        )
+        o_sc_param = (
+            ("uint8_t* __restrict__ o_scale", "o_scale", "ptr")
+            if out_mode == "blk64_i8"
+            else ("float* __restrict__ o_scale", "o_scale", "ptr")
+        )
+        params = [
+            ("const int8_t* __restrict__ gate_q", "gate_q", "ptr"),
+            g_sc_param,
+            ("const int8_t* __restrict__ up_q", "up_q", "ptr"),
+            u_sc_param,
+            ("int8_t* __restrict__ O", "O", "ptr"),
+            o_sc_param,
+            ("int32_t rows", "rows", "i32"),
+            ("int32_t dim", "dim", "i32"),
+            ("uint32_t prng_seed", "prng_seed", "u32"),
+        ]
+        sg_expr = (
+            "sm120_swar_ue8m0_to_f32(gate_sc[static_cast<int64_t>(row) * n_blk64 + blk])"
+            if act_mode == "blk64_i8"
+            else "gate_sc[row]"
+        )
+        su_expr = (
+            "sm120_swar_ue8m0_to_f32(up_sc[static_cast<int64_t>(row) * n_blk64 + blk])"
+            if act_mode == "blk64_i8"
+            else "up_sc[row]"
+        )
+        clamp_g0 = "g0 = fminf(g0, LIM); g1 = fminf(g1, LIM);" if has_lim else ""
+        clamp_u0 = "u0 = fmaxf(-LIM, fminf(LIM, u0)); u1 = fmaxf(-LIM, fminf(LIM, u1));" if has_lim else ""
+        if out_mode == "blk64_i8":
+            body = [
+                f"    constexpr float LIM = {_fmt_f32(lim)};",
+                "    (void)LIM;",
+                "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
+                "    const int32_t n_blk64 = dim >> 6;",
+                "    const int64_t gblk = static_cast<int64_t>(blockIdx.x) * 4 + warp;",
+                "    const int64_t total_blks = static_cast<int64_t>(rows) * n_blk64;",
+                "    if (gblk >= total_blks || n_blk64 <= 0) return;",
+                "    const int32_t row = static_cast<int32_t>(gblk / n_blk64);",
+                "    const int32_t blk = static_cast<int32_t>(gblk - static_cast<int64_t>(row) * n_blk64);",
+                "    const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+                "    const int64_t row_off = static_cast<int64_t>(row) * dim;",
+                f"    const float sg = {sg_expr};",
+                f"    const float su = {su_expr};",
+                "    float g0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(gate_q[row_off + c0])) * sg;",
+                "    float g1 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(gate_q[row_off + c1])) * sg;",
+                "    float u0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(up_q[row_off + c0])) * su;",
+                "    float u1 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(up_q[row_off + c1])) * su;",
+                *( [f"    {clamp_g0}", f"    {clamp_u0}"] if has_lim else [] ),
+                "    const float y0 = (g0 * sm120_swar_sigmoid_no_cvt(g0)) * u0;",
+                "    const float y1 = (g1 * sm120_swar_sigmoid_no_cvt(g1)) * u1;",
+                "    const float amax = warp_reduce_max(fmaxf(fabsf(y0), fabsf(y1)));",
+                "    uint8_t exp_u8 = 0u; float inv_s = 0.0f;",
+                "    sm120_swar_amax_to_ue8m0_inv(amax, exp_u8, inv_s);",
+                "    const uint32_t blk_seed = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(gblk) * 0x9E3779B9u));",
+                "    const uint32_t h0 = sm120_swar_hash32(blk_seed ^ (static_cast<uint32_t>(lane) * 0x85EBCA6Bu));",
+                "    const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+                "    O[row_off + c0] = sm120_swar_f32_to_i8_opt_sr(y0 * inv_s, prng_seed, h0);",
+                "    O[row_off + c1] = sm120_swar_f32_to_i8_opt_sr(y1 * inv_s, prng_seed, h1);",
+                "    if (lane == 0) o_scale[gblk] = exp_u8;",
+            ]
+        else:
+            body = [
+                f"    constexpr float LIM = {_fmt_f32(lim)};",
+                "    (void)LIM;",
+                f"    __shared__ float sm_red[{n_warps}];",
+                "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+                "    const int32_t n_blk64 = dim >> 6;",
+                "    if (row >= rows || n_blk64 <= 0) return;",
+                "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
+                "    const int64_t row_off = static_cast<int64_t>(row) * dim;",
+                "    float loc_amax = 0.0f;",
+                f"    for (int32_t blk = warp; blk < n_blk64; blk += {n_warps}) {{",
+                "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+                f"        const float sg = {sg_expr};",
+                f"        const float su = {su_expr};",
+                "        float g0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(gate_q[row_off + c0])) * sg;",
+                "        float g1 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(gate_q[row_off + c1])) * sg;",
+                "        float u0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(up_q[row_off + c0])) * su;",
+                "        float u1 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(up_q[row_off + c1])) * su;",
+                *( [f"        {clamp_g0}", f"        {clamp_u0}"] if has_lim else [] ),
+                "        const float y0 = (g0 * sm120_swar_sigmoid_no_cvt(g0)) * u0;",
+                "        const float y1 = (g1 * sm120_swar_sigmoid_no_cvt(g1)) * u1;",
+                "        loc_amax = fmaxf(loc_amax, fmaxf(fabsf(y0), fabsf(y1)));",
+                "    }",
+                f"    const float row_amax = sm120_block_reduce_max<{threads}>(loc_amax, sm_red);",
+                "    if (tid == 0) o_scale[row] = (row_amax > 1e-12f) ? (row_amax * (1.0f / 127.0f)) : 0.0f;",
+                "    const float inv_s = (row_amax > 1e-12f) ? (127.0f / row_amax) : 0.0f;",
+                "    const uint32_t row_seed = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(row) * 0x9E3779B9u));",
+                f"    for (int32_t blk = warp; blk < n_blk64; blk += {n_warps}) {{",
+                "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+                f"        const float sg = {sg_expr};",
+                f"        const float su = {su_expr};",
+                "        float g0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(gate_q[row_off + c0])) * sg;",
+                "        float g1 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(gate_q[row_off + c1])) * sg;",
+                "        float u0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(up_q[row_off + c0])) * su;",
+                "        float u1 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(up_q[row_off + c1])) * su;",
+                *( [f"        {clamp_g0}", f"        {clamp_u0}"] if has_lim else [] ),
+                "        const float y0 = (g0 * sm120_swar_sigmoid_no_cvt(g0)) * u0;",
+                "        const float y1 = (g1 * sm120_swar_sigmoid_no_cvt(g1)) * u1;",
+                "        const uint32_t h0 = sm120_swar_hash32(row_seed ^ (static_cast<uint32_t>(c0) * 0x85EBCA6Bu));",
+                "        const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+                "        O[row_off + c0] = sm120_swar_f32_to_i8_opt_sr(y0 * inv_s, prng_seed, h0);",
+                "        O[row_off + c1] = sm120_swar_f32_to_i8_opt_sr(y1 * inv_s, prng_seed, h1);",
+                "    }",
+            ]
+        return _emit_kernel(
+            kernel_name=kname, params=params, body_stmts=body, program_kind="swar_swiglu_blk64",
+            monoid_kind=MonoidKind.OVERWRITE, epilogue_ops=(), default_block=(threads, 1, 1), smem_bytes=0,
+            features=("swar_i8", "swiglu_blk64", f"act_{act_mode}", f"out_{out_mode}", f"swiglu_limit={lim:g}", "blk64_ue8m0", "zero_i2f", "zero_f2i"),
+            stage_role=StageRole.POINTWISE, output_param_names=("O", "o_scale"),
+            extra_helpers=(_SM120_SWAR_I8_HELPERS,), bf16=False,
+            tile_config=(("num_warps", n_warps), ("swiglu_limit", lim), ("act_mode", act_mode), ("out_mode", out_mode)),
+            ptr_bindings=(("gate_q", "in_edge", "0"), ("gate_sc", "in_edge", "1"), ("up_q", "in_edge", "2"), ("up_sc", "in_edge", "3"), ("O", "out_edge", "0"), ("o_scale", "out_edge", "1")),
+        )
+
     lim_m15, lim_e = _f32_to_q15_consts(lim) if has_lim else (0, -126)
     inv127_m15, inv127_e = _f32_to_q15_consts(1.0 / 127.0)
     n_warps = 4
     threads = n_warps * _SM120_WARP_SIZE
-    lim_tag = f"lim{int(round(lim * 100))}" if has_lim else "nolim"
     kname = _sanitize_ident(kernel_name or f"sm120_swar_i8_swiglu_wire_{lim_tag}")
 
     params = [
@@ -5363,18 +5733,164 @@ def emit_sm120_swar_i8_residual_add_wire_cuda(
     )
 
 
+def emit_sm120_swar_weighted_sum_k_blk64_i8_cuda(
+    *,
+    max_k: int = 8,
+    act_mode: Literal["i8", "blk64_i8"] = "blk64_i8",
+    out_mode: Literal["i8", "blk64_i8"] = "blk64_i8",
+    kernel_name: str | None = None,
+) -> Sm120JitKernelSource:
+    """Emit SM 120 SWAR K-way weighted sum with ``blk64_i8`` UE8M0 input and/or output wires (0 I2F/F2I/BF16)."""
+    mk = int(max_k)
+    if mk < 1 or mk > 16:
+        raise ValueError(f"max_k must be in [1, 16], got {max_k}")
+    if act_mode not in ("i8", "blk64_i8"):
+        raise ValueError(f"Unsupported act_mode={act_mode!r}; expected 'i8' or 'blk64_i8'")
+    if out_mode not in ("i8", "blk64_i8"):
+        raise ValueError(f"Unsupported out_mode={out_mode!r}; expected 'i8' or 'blk64_i8'")
+    n_warps = 4
+    threads = n_warps * _SM120_WARP_SIZE
+    kname = _sanitize_ident(
+        kernel_name or f"sm120_swar_weighted_sum_k{mk}_blk64_{act_mode}_to_{out_mode}"
+    )
+    x_sc_param = (
+        ("const uint8_t* __restrict__ X_sc", "X_sc", "ptr")
+        if act_mode == "blk64_i8"
+        else ("const float* __restrict__ X_sc", "X_sc", "ptr")
+    )
+    o_sc_param = (
+        ("uint8_t* __restrict__ out_sc", "out_sc", "ptr")
+        if out_mode == "blk64_i8"
+        else ("float* __restrict__ out_sc", "out_sc", "ptr")
+    )
+    params = [
+        ("const int8_t* __restrict__ X_q", "X_q", "ptr"),
+        x_sc_param,
+        ("const float* __restrict__ weights", "weights", "ptr"),
+        ("int8_t* __restrict__ out_q", "out_q", "ptr"),
+        o_sc_param,
+        ("int32_t rows", "rows", "i32"),
+        ("int32_t k_active", "k_active", "i32"),
+        ("int32_t dim", "dim", "i32"),
+        ("uint32_t prng_seed", "prng_seed", "u32"),
+    ]
+    sk_expr = (
+        "sm120_swar_ue8m0_to_f32(X_sc[(rk_base + k) * n_blk64 + blk])"
+        if act_mode == "blk64_i8"
+        else "X_sc[rk_base + k]"
+    )
+    if out_mode == "blk64_i8":
+        body = [
+            f"    constexpr int32_t MAX_K = {mk};",
+            "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
+            "    const int32_t n_blk64 = dim >> 6;",
+            "    const int64_t gblk = static_cast<int64_t>(blockIdx.x) * 4 + warp;",
+            "    const int64_t total_blks = static_cast<int64_t>(rows) * n_blk64;",
+            "    if (gblk >= total_blks || n_blk64 <= 0) return;",
+            "    const int32_t row = static_cast<int32_t>(gblk / n_blk64);",
+            "    const int32_t blk = static_cast<int32_t>(gblk - static_cast<int64_t>(row) * n_blk64);",
+            "    const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+            "    const int32_t k_eff = (k_active < MAX_K) ? k_active : MAX_K;",
+            "    const int64_t rk_base = static_cast<int64_t>(row) * k_active;",
+            "    const int64_t row_off = static_cast<int64_t>(row) * dim;",
+            "    float acc0 = 0.0f, acc1 = 0.0f;",
+            "    for (int32_t k = 0; k < k_eff; ++k) {",
+            f"        float sk = {sk_expr};",
+            "        if (weights != nullptr) sk *= weights[rk_base + k];",
+            "        if (sk == 0.0f) continue;",
+            "        const int64_t x_off = (rk_base + k) * dim;",
+            "        acc0 = fmaf(sm120_i22_to_f32_no_i2f(static_cast<int32_t>(X_q[x_off + c0])), sk, acc0);",
+            "        acc1 = fmaf(sm120_i22_to_f32_no_i2f(static_cast<int32_t>(X_q[x_off + c1])), sk, acc1);",
+            "    }",
+            "    const float amax = warp_reduce_max(fmaxf(fabsf(acc0), fabsf(acc1)));",
+            "    uint8_t exp_u8 = 0u; float inv_s = 0.0f;",
+            "    sm120_swar_amax_to_ue8m0_inv(amax, exp_u8, inv_s);",
+            "    const uint32_t blk_seed = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(gblk) * 0x9E3779B9u));",
+            "    const uint32_t h0 = sm120_swar_hash32(blk_seed ^ (static_cast<uint32_t>(lane) * 0x85EBCA6Bu));",
+            "    const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+            "    out_q[row_off + c0] = sm120_swar_f32_to_i8_opt_sr(acc0 * inv_s, prng_seed, h0);",
+            "    out_q[row_off + c1] = sm120_swar_f32_to_i8_opt_sr(acc1 * inv_s, prng_seed, h1);",
+            "    if (lane == 0) out_sc[gblk] = exp_u8;",
+        ]
+    else:
+        body = [
+            f"    constexpr int32_t MAX_K = {mk};",
+            f"    __shared__ float sm_red[{n_warps}];",
+            "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
+            "    const int32_t n_blk64 = dim >> 6;",
+            "    if (row >= rows || n_blk64 <= 0) return;",
+            "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
+            "    const int32_t k_eff = (k_active < MAX_K) ? k_active : MAX_K;",
+            "    const int64_t rk_base = static_cast<int64_t>(row) * k_active;",
+            "    const int64_t row_off = static_cast<int64_t>(row) * dim;",
+            "    float loc_amax = 0.0f;",
+            f"    for (int32_t blk = warp; blk < n_blk64; blk += {n_warps}) {{",
+            "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+            "        float acc0 = 0.0f, acc1 = 0.0f;",
+            "        for (int32_t k = 0; k < k_eff; ++k) {",
+            f"            float sk = {sk_expr};",
+            "            if (weights != nullptr) sk *= weights[rk_base + k];",
+            "            if (sk == 0.0f) continue;",
+            "            const int64_t x_off = (rk_base + k) * dim;",
+            "            acc0 = fmaf(sm120_i22_to_f32_no_i2f(static_cast<int32_t>(X_q[x_off + c0])), sk, acc0);",
+            "            acc1 = fmaf(sm120_i22_to_f32_no_i2f(static_cast<int32_t>(X_q[x_off + c1])), sk, acc1);",
+            "        }",
+            "        loc_amax = fmaxf(loc_amax, fmaxf(fabsf(acc0), fabsf(acc1)));",
+            "    }",
+            f"    const float row_amax = sm120_block_reduce_max<{threads}>(loc_amax, sm_red);",
+            "    if (tid == 0) out_sc[row] = (row_amax > 1e-12f) ? (row_amax * (1.0f / 127.0f)) : 0.0f;",
+            "    const float inv_s = (row_amax > 1e-12f) ? (127.0f / row_amax) : 0.0f;",
+            "    const uint32_t row_seed = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(row) * 0x9E3779B9u));",
+            f"    for (int32_t blk = warp; blk < n_blk64; blk += {n_warps}) {{",
+            "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
+            "        float acc0 = 0.0f, acc1 = 0.0f;",
+            "        for (int32_t k = 0; k < k_eff; ++k) {",
+            f"            float sk = {sk_expr};",
+            "            if (weights != nullptr) sk *= weights[rk_base + k];",
+            "            if (sk == 0.0f) continue;",
+            "            const int64_t x_off = (rk_base + k) * dim;",
+            "            acc0 = fmaf(sm120_i22_to_f32_no_i2f(static_cast<int32_t>(X_q[x_off + c0])), sk, acc0);",
+            "            acc1 = fmaf(sm120_i22_to_f32_no_i2f(static_cast<int32_t>(X_q[x_off + c1])), sk, acc1);",
+            "        }",
+            "        const uint32_t h0 = sm120_swar_hash32(row_seed ^ (static_cast<uint32_t>(c0) * 0x85EBCA6Bu));",
+            "        const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+            "        out_q[row_off + c0] = sm120_swar_f32_to_i8_opt_sr(acc0 * inv_s, prng_seed, h0);",
+            "        out_q[row_off + c1] = sm120_swar_f32_to_i8_opt_sr(acc1 * inv_s, prng_seed, h1);",
+            "    }",
+        ]
+    return _emit_kernel(
+        kernel_name=kname, params=params, body_stmts=body, program_kind="swar_weighted_sum_k_blk64",
+        monoid_kind=MonoidKind.C0_ADD, epilogue_ops=(), default_block=(threads, 1, 1), smem_bytes=0,
+        features=("swar_i8", f"weighted_sum_k{mk}", f"act_{act_mode}", f"out_{out_mode}", "blk64_ue8m0", "zero_i2f", "zero_f2i"),
+        stage_role=StageRole.POINTWISE, output_param_names=("out_q", "out_sc"),
+        extra_helpers=(_SM120_SWAR_I8_HELPERS,), bf16=False,
+        tile_config=(("num_warps", n_warps), ("max_k", mk), ("act_mode", act_mode), ("out_mode", out_mode)),
+        ptr_bindings=(("X_q", "in_edge", "0"), ("X_sc", "in_edge", "1"), ("weights", "in_edge", "2"), ("out_q", "out_edge", "0"), ("out_sc", "out_edge", "1")),
+    )
+
+
 def emit_sm120_swar_i8_weighted_sum_k_cuda(
     *,
     max_k: int = 8,
-    out_mode: Literal["i8", "bf16"] = "i8",
+    act_mode: Literal["i8", "blk64_i8"] = "i8",
+    out_mode: Literal["i8", "bf16", "blk64_i8"] = "i8",
     kernel_name: str | None = None,
 ) -> Sm120JitKernelSource:
     """Emit standalone SM 120 Tier-2 4x_i8 SWAR K-way weighted sum kernel (0 I2F/F2I/f32_to_bf16_rn)."""
+    if act_mode == "blk64_i8" or out_mode == "blk64_i8":
+        if out_mode == "bf16":
+            raise ValueError("act_mode='blk64_i8' with out_mode='bf16' is not supported; use out_mode='i8' or 'blk64_i8'")
+        return emit_sm120_swar_weighted_sum_k_blk64_i8_cuda(
+            max_k=max_k,
+            act_mode=act_mode,
+            out_mode=out_mode,
+            kernel_name=kernel_name,
+        )
     mk = int(max_k)
     if mk < 1 or mk > 16:
         raise ValueError(f"max_k must be in [1, 16], got {max_k}")
     if out_mode not in ("i8", "bf16"):
-        raise ValueError(f"Unsupported out_mode={out_mode!r}; expected 'i8' or 'bf16'")
+        raise ValueError(f"Unsupported out_mode={out_mode!r}; expected 'i8', 'bf16', or 'blk64_i8'")
     inv127_m15, inv127_e = _f32_to_q15_consts(1.0 / 127.0)
     n_warps = 4
     threads = n_warps * _SM120_WARP_SIZE
@@ -6099,20 +6615,27 @@ def emit_sm120_kv_norm_rope_nvfp4_cuda(
     head_dim: int = 512,
     eps: float = 1e-6,
     weight_mode: Literal["bf16", "i8"] = "bf16",
+    act_mode: Literal["i8", "blk64_i8"] = "i8",
     kernel_name: str | None = None,
 ) -> Sm120JitKernelSource:
     """Emit fused SM 120 INT8-wire KV RMSNorm + Q1.14 RoPE -> NVFP4 KV cache kernel (0 I2F/F2I/BF16)."""
     d_val = int(head_dim)
     if d_val <= 0 or (d_val % 16) != 0:
         raise ValueError(f"head_dim must be a positive multiple of 16, got {head_dim}")
+    if act_mode not in ("i8", "blk64_i8"):
+        raise ValueError(f"Unsupported act_mode={act_mode!r}; expected 'i8' or 'blk64_i8'")
+    if act_mode == "blk64_i8" and (d_val % 64) != 0:
+        raise ValueError(f"head_dim must be a multiple of 64 for act_mode='blk64_i8', got {head_dim}")
     if float(eps) < 0.0:
         raise ValueError(f"eps must be >= 0, got {eps}")
     if weight_mode not in ("bf16", "i8"):
         raise ValueError(f"Unsupported weight_mode={weight_mode!r}; expected 'bf16' or 'i8'")
     threads = 128
     n_blk16 = d_val // 16
+    n_blk64 = d_val // 64
     n_steps = (n_blk16 + 31) // 32
-    kname = _sanitize_ident(kernel_name or f"sm120_kv_norm_rope_nvfp4_d{d_val}_{weight_mode}")
+    act_tag = "_blk64" if act_mode == "blk64_i8" else ""
+    kname = _sanitize_ident(kernel_name or f"sm120_kv_norm_rope_nvfp4_d{d_val}_{weight_mode}{act_tag}")
 
     if weight_mode == "bf16":
         w_params: list[tuple[str, str, str]] = [("const uint16_t* __restrict__ kv_norm_w", "kv_norm_w", "ptr")]
@@ -6124,9 +6647,14 @@ def emit_sm120_kv_norm_rope_nvfp4_cuda(
         ]
         w_load_l = "((kv_norm_w != nullptr) ? (sm120_i22_to_f32_no_i2f(static_cast<int32_t>(kv_norm_w[d0 + l])) * kv_norm_w_sc) : 1.0f)"
 
+    kv_sc_param = (
+        ("const uint8_t* __restrict__ kv_sc", "kv_sc", "ptr")
+        if act_mode == "blk64_i8"
+        else ("const float* __restrict__ kv_sc", "kv_sc", "ptr")
+    )
     params: list[tuple[str, str, str]] = [
         ("const int8_t* __restrict__ kv_i8", "kv_i8", "ptr"),
-        ("const float* __restrict__ kv_sc", "kv_sc", "ptr"),
+        kv_sc_param,
         *w_params,
         ("const int16_t* __restrict__ cos_i16", "cos_i16", "ptr"),
         ("const int16_t* __restrict__ sin_i16", "sin_i16", "ptr"),
@@ -6138,51 +6666,82 @@ def emit_sm120_kv_norm_rope_nvfp4_cuda(
         ("int32_t seqlen", "seqlen", "i32"),
         ("int32_t rope_dim", "rope_dim", "i32"),
     ]
+    if act_mode == "blk64_i8":
+        load_and_rms = [
+            f"    constexpr int32_t N_BLK64 = {n_blk64};",
+            "    const uint8_t* row_sc = kv_sc + static_cast<int64_t>(row) * N_BLK64;",
+            "    float vals[N_STEPS * 4];",
+            "    float loc_ss = 0.0f;",
+            "    #pragma unroll",
+            "    for (int st = 0; st < N_STEPS; ++st) {",
+            "        const int32_t b16 = quad_id + st * 32;",
+            "        if (b16 < N_BLK16) {",
+            "            const int32_t d0 = (b16 << 4) + (quad_lane << 2);",
+            "            const float bs = sm120_swar_ue8m0_to_f32(row_sc[b16 >> 2]);",
+            "            const uint32_t x4 = *reinterpret_cast<const uint32_t*>(row_in + d0);",
+            "            const int32_t sq_i = sm120_swar_dp4a_s8(x4, x4, 0);",
+            "            loc_ss = fmaf(sm120_i22_to_f32_no_i2f(sq_i), bs * bs, loc_ss);",
+            "            vals[st * 4 + 0] = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(static_cast<int8_t>(x4 & 0xFFu))) * bs;",
+            "            vals[st * 4 + 1] = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(static_cast<int8_t>((x4 >> 8) & 0xFFu))) * bs;",
+            "            vals[st * 4 + 2] = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(static_cast<int8_t>((x4 >> 16) & 0xFFu))) * bs;",
+            "            vals[st * 4 + 3] = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(static_cast<int8_t>((x4 >> 24) & 0xFFu))) * bs;",
+            "        } else {",
+            "            vals[st * 4 + 0] = 0.0f; vals[st * 4 + 1] = 0.0f; vals[st * 4 + 2] = 0.0f; vals[st * 4 + 3] = 0.0f;",
+            "        }",
+            "    }",
+            "    const float tot_ss = sm120_block_reduce_sum<128>(loc_ss, sm_red);",
+            "    const float eff_sc = (tot_ss > 0.0f) ? sm120_swar_rsqrtf_no_cvt(fmaf(tot_ss, INV_D, EPS)) : 0.0f;",
+        ]
+    else:
+        load_and_rms = [
+            "    __shared__ uint64_t sm_sq[4];",
+            "    float vals[N_STEPS * 4];",
+            "    int32_t loc_sq = 0;",
+            "    #pragma unroll",
+            "    for (int st = 0; st < N_STEPS; ++st) {",
+            "        const int32_t b16 = quad_id + st * 32;",
+            "        if (b16 < N_BLK16) {",
+            "            const int32_t d0 = (b16 << 4) + (quad_lane << 2);",
+            "            const uint32_t x4 = *reinterpret_cast<const uint32_t*>(row_in + d0);",
+            "            loc_sq = sm120_swar_dp4a_s8(x4, x4, loc_sq);",
+            "            vals[st * 4 + 0] = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(static_cast<int8_t>(x4 & 0xFFu)));",
+            "            vals[st * 4 + 1] = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(static_cast<int8_t>((x4 >> 8) & 0xFFu)));",
+            "            vals[st * 4 + 2] = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(static_cast<int8_t>((x4 >> 16) & 0xFFu)));",
+            "            vals[st * 4 + 3] = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(static_cast<int8_t>((x4 >> 24) & 0xFFu)));",
+            "        } else {",
+            "            vals[st * 4 + 0] = 0.0f; vals[st * 4 + 1] = 0.0f; vals[st * 4 + 2] = 0.0f; vals[st * 4 + 3] = 0.0f;",
+            "        }",
+            "    }",
+            "    const uint64_t w_sq = sm120_swar_warp_sum_u64(static_cast<uint64_t>(static_cast<uint32_t>(loc_sq)));",
+            "    if (lane == 0) sm_sq[warp] = w_sq;",
+            "    __syncthreads();",
+            "    if (warp == 0) {",
+            "        const uint64_t tot_sq = sm120_swar_warp_sum_u64((lane < 4) ? sm_sq[lane] : 0ull);",
+            "        if (lane == 0) {",
+            "            const float x_sc = kv_sc[row];",
+            "            const float sq_f = sm120_u32_to_f32_no_i2f(static_cast<uint32_t>(tot_sq));",
+            "            const float denom = fmaf(sq_f * (x_sc * x_sc), INV_D, EPS);",
+            "            sm_red[0] = (tot_sq > 0ull && x_sc != 0.0f) ? (x_sc * sm120_swar_rsqrtf_no_cvt(denom)) : 0.0f;",
+            "        }",
+            "    }",
+            "    __syncthreads();",
+            "    const float eff_sc = sm_red[0];",
+        ]
     body = [
         f"    constexpr int32_t D = {d_val}, D_HALF = {d_val // 2}, N_BLK16 = {n_blk16}, N_STEPS = {n_steps};",
         f"    constexpr float INV_D = {_fmt_f32(1.0 / float(d_val))}, EPS = {_fmt_f32(float(eps))};",
-        "    __shared__ uint64_t sm_sq[4];",
         "    __shared__ float sm_red[4];",
         "    const int32_t row = static_cast<int32_t>(blockIdx.x);",
         "    if (row >= rows) return;",
         "    const int64_t out_row = (dst_slots != nullptr) ? static_cast<int64_t>(dst_slots[row]) : static_cast<int64_t>(row);",
         "    if (out_row < 0) return;",
         "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
+        "    (void)warp; (void)lane;",
         "    const int32_t quad_id = tid >> 2, quad_lane = tid & 3;",
         "    const int8_t* row_in = kv_i8 + static_cast<int64_t>(row) * D;",
         "    uint8_t* row_fp4 = kv_fp4 + out_row * D_HALF;",
         "    uint8_t* row_sf = kv_sf + out_row * N_BLK16;",
-        "    float vals[N_STEPS * 4];",
-        "    int32_t loc_sq = 0;",
-        "    #pragma unroll",
-        "    for (int st = 0; st < N_STEPS; ++st) {",
-        "        const int32_t b16 = quad_id + st * 32;",
-        "        if (b16 < N_BLK16) {",
-        "            const int32_t d0 = (b16 << 4) + (quad_lane << 2);",
-        "            const uint32_t x4 = *reinterpret_cast<const uint32_t*>(row_in + d0);",
-        "            loc_sq = sm120_swar_dp4a_s8(x4, x4, loc_sq);",
-        "            vals[st * 4 + 0] = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(static_cast<int8_t>(x4 & 0xFFu)));",
-        "            vals[st * 4 + 1] = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(static_cast<int8_t>((x4 >> 8) & 0xFFu)));",
-        "            vals[st * 4 + 2] = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(static_cast<int8_t>((x4 >> 16) & 0xFFu)));",
-        "            vals[st * 4 + 3] = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(static_cast<int8_t>((x4 >> 24) & 0xFFu)));",
-        "        } else {",
-        "            vals[st * 4 + 0] = 0.0f; vals[st * 4 + 1] = 0.0f; vals[st * 4 + 2] = 0.0f; vals[st * 4 + 3] = 0.0f;",
-        "        }",
-        "    }",
-        "    const uint64_t w_sq = sm120_swar_warp_sum_u64(static_cast<uint64_t>(static_cast<uint32_t>(loc_sq)));",
-        "    if (lane == 0) sm_sq[warp] = w_sq;",
-        "    __syncthreads();",
-        "    if (warp == 0) {",
-        "        const uint64_t tot_sq = sm120_swar_warp_sum_u64((lane < 4) ? sm_sq[lane] : 0ull);",
-        "        if (lane == 0) {",
-        "            const float x_sc = kv_sc[row];",
-        "            const float sq_f = sm120_u32_to_f32_no_i2f(static_cast<uint32_t>(tot_sq));",
-        "            const float denom = fmaf(sq_f * (x_sc * x_sc), INV_D, EPS);",
-        "            sm_red[0] = (tot_sq > 0ull && x_sc != 0.0f) ? (x_sc * sm120_swar_rsqrtf_no_cvt(denom)) : 0.0f;",
-        "        }",
-        "    }",
-        "    __syncthreads();",
-        "    const float eff_sc = sm_red[0];",
+        *load_and_rms,
         "    const int32_t rope_start = D - rope_dim;",
         "    const int32_t pos_m = (seqlen > 0) ? (row % seqlen) : row;",
         "    const int32_t r_pairs = rope_dim >> 1;",
@@ -6257,20 +6816,32 @@ def emit_sm120_q_rope_i8_cuda(
     *,
     head_dim: int = 512,
     inverse: bool = False,
+    act_mode: Literal["i8", "blk64_i8"] = "i8",
     kernel_name: str | None = None,
 ) -> Sm120JitKernelSource:
     """Emit SM 120 Q1.14 mantissa-form FFMA RoPE on INT8 wire Q -> per-head INT8 wire (0 I2F/F2I/BF16)."""
     d_val = int(head_dim)
     if d_val <= 0 or (d_val % 2) != 0:
         raise ValueError(f"head_dim must be a positive even integer, got {head_dim}")
+    if act_mode not in ("i8", "blk64_i8"):
+        raise ValueError(f"Unsupported act_mode={act_mode!r}; expected 'i8' or 'blk64_i8'")
+    if act_mode == "blk64_i8" and (d_val % 64) != 0:
+        raise ValueError(f"head_dim must be a multiple of 64 for act_mode='blk64_i8', got {head_dim}")
     threads = 128
     n_pairs = d_val // 2
+    n_blk64 = d_val // 64
     ppt = (n_pairs + threads - 1) // threads
     dir_tag = "inv" if inverse else "fwd"
-    kname = _sanitize_ident(kernel_name or f"sm120_q_rope_i8_d{d_val}_{dir_tag}")
+    act_tag = "_blk64" if act_mode == "blk64_i8" else ""
+    kname = _sanitize_ident(kernel_name or f"sm120_q_rope_i8_d{d_val}_{dir_tag}{act_tag}")
+    q_sc_param = (
+        ("const uint8_t* __restrict__ q_sc", "q_sc", "ptr")
+        if act_mode == "blk64_i8"
+        else ("const float* __restrict__ q_sc", "q_sc", "ptr")
+    )
     params = [
         ("const int8_t* __restrict__ q_i8", "q_i8", "ptr"),
-        ("const float* __restrict__ q_sc", "q_sc", "ptr"),
+        q_sc_param,
         ("const int16_t* __restrict__ cos_i16", "cos_i16", "ptr"),
         ("const int16_t* __restrict__ sin_i16", "sin_i16", "ptr"),
         ("int8_t* __restrict__ out_i8", "out_i8", "ptr"),
@@ -6284,6 +6855,35 @@ def emit_sm120_q_rope_i8_cuda(
     ]
     rot_re = "fmaf(r0, c0, i0 * s0)" if inverse else "fmaf(r0, c0, -i0 * s0)"
     rot_im = "fmaf(i0, c0, -r0 * s0)" if inverse else "fmaf(r0, s0, i0 * c0)"
+    if act_mode == "blk64_i8":
+        sc_setup = [
+            f"    constexpr int32_t N_BLK64 = {n_blk64};",
+            "    (void)q_sc_per_head;",
+            "    const uint8_t* head_sc = q_sc + head_idx * N_BLK64;",
+        ]
+        load_pair = [
+            "            const float bs = sm120_swar_ue8m0_to_f32(head_sc[d0 >> 6]);",
+            "            float r0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(q_i8[q_off + d0])) * bs;",
+            "            float i0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(q_i8[q_off + d0 + 1])) * bs;",
+        ]
+        out_sc_lines = [
+            "    const bool nz = (head_amax > 1e-12f);",
+            "    if (tid == 0) out_sc[head_idx] = nz ? (head_amax * (1.0f / 127.0f)) : 0.0f;",
+            "    const float inv_sc = nz ? (127.0f / head_amax) : 0.0f;",
+        ]
+    else:
+        sc_setup = [
+            "    const float in_sc = q_sc[(q_sc_per_head != 0) ? head_idx : tok];",
+        ]
+        load_pair = [
+            "            float r0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(q_i8[q_off + d0]));",
+            "            float i0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(q_i8[q_off + d0 + 1]));",
+        ]
+        out_sc_lines = [
+            "    const bool nz = (head_amax > 1e-12f && in_sc != 0.0f);",
+            "    if (tid == 0) out_sc[head_idx] = nz ? (head_amax * fabsf(in_sc) * (1.0f / 127.0f)) : 0.0f;",
+            "    const float inv_sc = nz ? (((in_sc < 0.0f) ? -127.0f : 127.0f) / head_amax) : 0.0f;",
+        ]
     body = [
         f"    constexpr int32_t D = {d_val}, N_PAIRS = {n_pairs}, PPT = {ppt};",
         "    __shared__ float sm_red[4];",
@@ -6293,7 +6893,7 @@ def emit_sm120_q_rope_i8_cuda(
         "    const int64_t tok = static_cast<int64_t>(b) * seqlen + m;",
         "    const int64_t head_idx = tok * H + h;",
         "    const int64_t q_off = head_idx * D;",
-        "    const float in_sc = q_sc[(q_sc_per_head != 0) ? head_idx : tok];",
+        *sc_setup,
         "    const int32_t rope_start = D - rope_dim;",
         "    const int32_t r_pairs = rope_dim >> 1;",
         "    const bool has_rope = (cos_i16 != nullptr && sin_i16 != nullptr && rope_dim > 0);",
@@ -6306,8 +6906,7 @@ def emit_sm120_q_rope_i8_cuda(
         f"        const int32_t p = tid + e * {threads};",
         "        if (p < N_PAIRS) {",
         "            const int32_t d0 = p << 1;",
-        "            float r0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(q_i8[q_off + d0]));",
-        "            float i0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(q_i8[q_off + d0 + 1]));",
+        *load_pair,
         "            if (has_rope && d0 >= rope_start) {",
         "                const int32_t rp = (d0 - rope_start) >> 1;",
         "                const float c0 = sm120_swar_q14_to_f32(cos_row[rp]);",
@@ -6323,9 +6922,7 @@ def emit_sm120_q_rope_i8_cuda(
         "        }",
         "    }",
         "    const float head_amax = sm120_block_reduce_max<128>(loc_amax, sm_red);",
-        "    const bool nz = (head_amax > 1e-12f && in_sc != 0.0f);",
-        "    if (tid == 0) out_sc[head_idx] = nz ? (head_amax * fabsf(in_sc) * (1.0f / 127.0f)) : 0.0f;",
-        "    const float inv_sc = nz ? (((in_sc < 0.0f) ? -127.0f : 127.0f) / head_amax) : 0.0f;",
+        *out_sc_lines,
         "    const uint32_t h_seed = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(head_idx) * 0x9E3779B9u));",
         "    #pragma unroll",
         "    for (int e = 0; e < PPT; ++e) {",
@@ -6342,10 +6939,10 @@ def emit_sm120_q_rope_i8_cuda(
     return _emit_kernel(
         kernel_name=kname, params=params, body_stmts=body, program_kind="sm120_q_rope_i8",
         monoid_kind=MonoidKind.OVERWRITE, epilogue_ops=(), default_block=(threads, 1, 1), smem_bytes=0,
-        features=("sm120_q_rope_i8", f"head_dim={d_val}", f"rope_{dir_tag}", "q14_rope", "zero_i2f", "zero_f2i"),
+        features=("sm120_q_rope_i8", f"head_dim={d_val}", f"rope_{dir_tag}", f"act_{act_mode}", "q14_rope", "zero_i2f", "zero_f2i"),
         stage_role=StageRole.POINTWISE, output_param_names=("out_i8", "out_sc"),
         extra_helpers=(_SM120_SWAR_I8_HELPERS,), bf16=False,
-        tile_config=(("head_dim", d_val), ("threads", threads), ("inverse", inverse)),
+        tile_config=(("head_dim", d_val), ("threads", threads), ("inverse", inverse), ("act_mode", act_mode)),
         ptr_bindings=(("q_i8", "in_edge", "0"), ("q_sc", "in_edge", "1"), ("cos_i16", "in_edge", "2"), ("sin_i16", "in_edge", "3"), ("out_i8", "out_edge", "0"), ("out_sc", "out_edge", "1")),
     )
 
@@ -7805,9 +8402,10 @@ def emit_sm120_hc_mix_pre_norm_cuda(
     norm_eps: float = 1e-20,
     hc_eps: float = 1e-6,
     weight_mode: Literal["bf16", "i8"] = "bf16",
+    out_mode: Literal["i8", "blk64_i8"] = "i8",
     kernel_name: str | None = None,
 ) -> Sm120JitKernelSource:
-    """Emit fused SM 120 block-64 INT8 hc_mixes + Sinkhorn + hc_pre + RMSNorm -> INT8 wire kernel (0 I2F/F2I/BF16)."""
+    """Emit fused SM 120 block-64 INT8 hc_mixes + Sinkhorn + hc_pre + RMSNorm -> INT8 / blk64_i8 wire kernel (0 I2F/F2I/BF16)."""
     d_val = int(dim)
     hc = int(hc_mult)
     iters = int(sinkhorn_iters)
@@ -7821,6 +8419,8 @@ def emit_sm120_hc_mix_pre_norm_cuda(
         raise ValueError(f"norm_eps and hc_eps must be >= 0, got {norm_eps}, {hc_eps}")
     if weight_mode not in ("bf16", "i8"):
         raise ValueError(f"Unsupported weight_mode={weight_mode!r}; expected 'bf16' or 'i8'")
+    if out_mode not in ("i8", "blk64_i8"):
+        raise ValueError(f"Unsupported out_mode={out_mode!r}; expected 'i8' or 'blk64_i8'")
 
     mix_hc = (2 + hc) * hc
     threads = 256
@@ -7829,18 +8429,28 @@ def emit_sm120_hc_mix_pre_norm_cuda(
     n_d_quads = d_val // 4
     n_iters_b = (n_d_quads + threads - 1) // threads
     cache_in_regs = n_iters_b <= 8
-    kname = _sanitize_ident(kernel_name or f"sm120_hc_mix_pre_norm_d{d_val}_hc{hc}_it{iters}_{weight_mode}")
+    out_tag = "_blk64" if out_mode == "blk64_i8" else ""
+    kname = _sanitize_ident(kernel_name or f"sm120_hc_mix_pre_norm_d{d_val}_hc{hc}_it{iters}_{weight_mode}{out_tag}")
 
     if weight_mode == "bf16":
         w_params: list[tuple[str, str, str]] = [("const uint16_t* __restrict__ norm_w", "norm_w", "ptr")]
         w_load_l = "((norm_w != nullptr) ? bf16_to_f32(norm_w[c4 + l]) : 1.0f)"
+        w_load0 = "((norm_w != nullptr) ? bf16_to_f32(norm_w[c0]) : 1.0f)"
+        w_load1 = "((norm_w != nullptr) ? bf16_to_f32(norm_w[c1]) : 1.0f)"
     else:
         w_params = [
             ("const int8_t* __restrict__ norm_w", "norm_w", "ptr"),
             ("float norm_w_sc", "norm_w_sc", "f32"),
         ]
         w_load_l = "((norm_w != nullptr) ? (sm120_i22_to_f32_no_i2f(static_cast<int32_t>(norm_w[c4 + l])) * norm_w_sc) : 1.0f)"
+        w_load0 = "((norm_w != nullptr) ? (sm120_i22_to_f32_no_i2f(static_cast<int32_t>(norm_w[c0])) * norm_w_sc) : 1.0f)"
+        w_load1 = "((norm_w != nullptr) ? (sm120_i22_to_f32_no_i2f(static_cast<int32_t>(norm_w[c1])) * norm_w_sc) : 1.0f)"
 
+    x_sc_param = (
+        ("uint8_t* __restrict__ x_sc", "x_sc", "ptr")
+        if out_mode == "blk64_i8"
+        else ("float* __restrict__ x_sc", "x_sc", "ptr")
+    )
     params: list[tuple[str, str, str]] = [
         ("const int8_t* __restrict__ h_q", "h_q", "ptr"),
         ("const uint8_t* __restrict__ h_s", "h_s", "ptr"),
@@ -7851,7 +8461,7 @@ def emit_sm120_hc_mix_pre_norm_cuda(
         ("const float* __restrict__ pre_in", "pre_in", "ptr"),
         *w_params,
         ("int8_t* __restrict__ x_i8", "x_i8", "ptr"),
-        ("float* __restrict__ x_sc", "x_sc", "ptr"),
+        x_sc_param,
         ("float* __restrict__ pre_out", "pre_out", "ptr"),
         ("float* __restrict__ post_out", "post_out", "ptr"),
         ("float* __restrict__ comb_out", "comb_out", "ptr"),
@@ -7859,7 +8469,97 @@ def emit_sm120_hc_mix_pre_norm_cuda(
         ("uint32_t prng_seed", "prng_seed", "u32"),
     ]
 
-    if cache_in_regs:
+    if out_mode == "blk64_i8":
+        n_blk_iters = (n_blk64 + n_warps - 1) // n_warps
+        cache_blk = n_blk_iters <= 12
+        if cache_blk:
+            stage_b = [
+                f"    constexpr int32_t N_BLK_ITERS = {n_blk_iters};",
+                "    const int32_t warp_b = tid >> 5, lane_b = tid & 31;",
+                "    float xb0[N_BLK_ITERS], xb1[N_BLK_ITERS];",
+                "    float loc_x_ss = 0.0f;",
+                "    #pragma unroll",
+                "    for (int it = 0; it < N_BLK_ITERS; ++it) {",
+                f"        const int32_t blk = warp_b + it * {n_warps};",
+                "        if (blk < N_BLK64) {",
+                "            const int32_t c0 = (blk << 6) + (lane_b << 1), c1 = c0 + 1;",
+                "            float x0 = 0.0f, x1 = 0.0f;",
+                "            #pragma unroll",
+                "            for (int j = 0; j < HC; ++j) {",
+                "                const float pj_s = sm_pre[j] * sm120_swar_ue8m0_to_f32(h_s[row_s_off + static_cast<int64_t>(j) * N_BLK64 + blk]);",
+                "                const int64_t hj_off = row_h_off + static_cast<int64_t>(j) * DIM;",
+                "                x0 = fmaf(pj_s, sm120_i22_to_f32_no_i2f(static_cast<int32_t>(h_q[hj_off + c0])), x0);",
+                "                x1 = fmaf(pj_s, sm120_i22_to_f32_no_i2f(static_cast<int32_t>(h_q[hj_off + c1])), x1);",
+                "            }",
+                "            xb0[it] = x0; xb1[it] = x1;",
+                "            loc_x_ss = fmaf(x0, x0, fmaf(x1, x1, loc_x_ss));",
+                "        } else {",
+                "            xb0[it] = 0.0f; xb1[it] = 0.0f;",
+                "        }",
+                "    }",
+                f"    const float tot_x_ss = sm120_block_reduce_sum<{threads}>(loc_x_ss, sm_red);",
+                "    const float rstd_x = sm120_swar_rsqrtf_no_cvt(fmaf(tot_x_ss, INV_D, NORM_EPS));",
+                "    const uint32_t row_seed = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(row) * 0x9E3779B9u));",
+                "    #pragma unroll",
+                "    for (int it = 0; it < N_BLK_ITERS; ++it) {",
+                f"        const int32_t blk = warp_b + it * {n_warps};",
+                "        if (blk < N_BLK64) {",
+                "            const int32_t c0 = (blk << 6) + (lane_b << 1), c1 = c0 + 1;",
+                f"            const float y0 = xb0[it] * rstd_x * {w_load0};",
+                f"            const float y1 = xb1[it] * rstd_x * {w_load1};",
+                "            const float amax = warp_reduce_max(fmaxf(fabsf(y0), fabsf(y1)));",
+                "            uint8_t exp_u8 = 0u; float inv_s = 0.0f;",
+                "            sm120_swar_amax_to_ue8m0_inv(amax, exp_u8, inv_s);",
+                "            const uint32_t h0 = sm120_swar_hash32(row_seed ^ (static_cast<uint32_t>(c0) * 0x85EBCA6Bu));",
+                "            const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+                "            x_i8[static_cast<int64_t>(row) * DIM + c0] = sm120_swar_f32_to_i8_opt_sr(y0 * inv_s, prng_seed, h0);",
+                "            x_i8[static_cast<int64_t>(row) * DIM + c1] = sm120_swar_f32_to_i8_opt_sr(y1 * inv_s, prng_seed, h1);",
+                "            if (lane_b == 0) x_sc[static_cast<int64_t>(row) * N_BLK64 + blk] = exp_u8;",
+                "        }",
+                "    }",
+            ]
+        else:
+            stage_b = [
+                "    const int32_t warp_b = tid >> 5, lane_b = tid & 31;",
+                "    float loc_x_ss = 0.0f;",
+                f"    for (int32_t blk = warp_b; blk < N_BLK64; blk += {n_warps}) {{",
+                "        const int32_t c0 = (blk << 6) + (lane_b << 1), c1 = c0 + 1;",
+                "        float x0 = 0.0f, x1 = 0.0f;",
+                "        #pragma unroll",
+                "        for (int j = 0; j < HC; ++j) {",
+                "            const float pj_s = sm_pre[j] * sm120_swar_ue8m0_to_f32(h_s[row_s_off + static_cast<int64_t>(j) * N_BLK64 + blk]);",
+                "            const int64_t hj_off = row_h_off + static_cast<int64_t>(j) * DIM;",
+                "            x0 = fmaf(pj_s, sm120_i22_to_f32_no_i2f(static_cast<int32_t>(h_q[hj_off + c0])), x0);",
+                "            x1 = fmaf(pj_s, sm120_i22_to_f32_no_i2f(static_cast<int32_t>(h_q[hj_off + c1])), x1);",
+                "        }",
+                "        loc_x_ss = fmaf(x0, x0, fmaf(x1, x1, loc_x_ss));",
+                "    }",
+                f"    const float tot_x_ss = sm120_block_reduce_sum<{threads}>(loc_x_ss, sm_red);",
+                "    const float rstd_x = sm120_swar_rsqrtf_no_cvt(fmaf(tot_x_ss, INV_D, NORM_EPS));",
+                "    const uint32_t row_seed = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(row) * 0x9E3779B9u));",
+                f"    for (int32_t blk = warp_b; blk < N_BLK64; blk += {n_warps}) {{",
+                "        const int32_t c0 = (blk << 6) + (lane_b << 1), c1 = c0 + 1;",
+                "        float x0 = 0.0f, x1 = 0.0f;",
+                "        #pragma unroll",
+                "        for (int j = 0; j < HC; ++j) {",
+                "            const float pj_s = sm_pre[j] * sm120_swar_ue8m0_to_f32(h_s[row_s_off + static_cast<int64_t>(j) * N_BLK64 + blk]);",
+                "            const int64_t hj_off = row_h_off + static_cast<int64_t>(j) * DIM;",
+                "            x0 = fmaf(pj_s, sm120_i22_to_f32_no_i2f(static_cast<int32_t>(h_q[hj_off + c0])), x0);",
+                "            x1 = fmaf(pj_s, sm120_i22_to_f32_no_i2f(static_cast<int32_t>(h_q[hj_off + c1])), x1);",
+                "        }",
+                f"        const float y0 = x0 * rstd_x * {w_load0};",
+                f"        const float y1 = x1 * rstd_x * {w_load1};",
+                "        const float amax = warp_reduce_max(fmaxf(fabsf(y0), fabsf(y1)));",
+                "        uint8_t exp_u8 = 0u; float inv_s = 0.0f;",
+                "        sm120_swar_amax_to_ue8m0_inv(amax, exp_u8, inv_s);",
+                "        const uint32_t h0 = sm120_swar_hash32(row_seed ^ (static_cast<uint32_t>(c0) * 0x85EBCA6Bu));",
+                "        const uint32_t h1 = sm120_swar_hash32(h0 ^ 0xA5A5A5A5u);",
+                "        x_i8[static_cast<int64_t>(row) * DIM + c0] = sm120_swar_f32_to_i8_opt_sr(y0 * inv_s, prng_seed, h0);",
+                "        x_i8[static_cast<int64_t>(row) * DIM + c1] = sm120_swar_f32_to_i8_opt_sr(y1 * inv_s, prng_seed, h1);",
+                "        if (lane_b == 0) x_sc[static_cast<int64_t>(row) * N_BLK64 + blk] = exp_u8;",
+                "    }",
+            ]
+    elif cache_in_regs:
         stage_b = [
             f"    float xbuf[{n_iters_b * 4}];",
             "    float loc_x_ss = 0.0f;",
@@ -8113,17 +8813,31 @@ def emit_sm120_hc_mix_pre_norm_cuda(
 def emit_sm120_hc_post_blk64_i8_cuda(
     *,
     hc_mult: int = 4,
+    act_mode: Literal["i8", "blk64_i8"] = "i8",
     kernel_name: str | None = None,
 ) -> Sm120JitKernelSource:
     """Emit SM 120 block-64 INT8 + UE8M0 Hyper-Connections post-merge (post * y + comb @ h, in-place safe, 0 I2F/F2I/BF16)."""
     hc = int(hc_mult)
     if hc < 1 or hc > 8:
         raise ValueError(f"hc_mult must be in [1, 8], got {hc_mult}")
+    if act_mode not in ("i8", "blk64_i8"):
+        raise ValueError(f"Unsupported act_mode={act_mode!r}; expected 'i8' or 'blk64_i8'")
     threads = 128
-    kname = _sanitize_ident(kernel_name or f"sm120_hc_post_blk64_i8_hc{hc}")
+    act_tag = "_yblk64" if act_mode == "blk64_i8" else ""
+    kname = _sanitize_ident(kernel_name or f"sm120_hc_post_blk64_i8_hc{hc}{act_tag}")
+    y_sc_param = (
+        ("const uint8_t* __restrict__ y_sc", "y_sc", "ptr")
+        if act_mode == "blk64_i8"
+        else ("const float* __restrict__ y_sc", "y_sc", "ptr")
+    )
+    sy_stmt = (
+        "    const float sy = sm120_swar_ue8m0_to_f32(y_sc[gblk]);"
+        if act_mode == "blk64_i8"
+        else "    const float sy = y_sc[row];"
+    )
     params = [
         ("const int8_t* __restrict__ y_i8", "y_i8", "ptr"),
-        ("const float* __restrict__ y_sc", "y_sc", "ptr"),
+        y_sc_param,
         ("const int8_t* __restrict__ h_q_in", "h_q_in", "ptr"),
         ("const uint8_t* __restrict__ h_s_in", "h_s_in", "ptr"),
         ("const float* __restrict__ post", "post", "ptr"),
@@ -8145,7 +8859,7 @@ def emit_sm120_hc_post_blk64_i8_cuda(
         "    const int32_t blk = static_cast<int32_t>(gblk - static_cast<int64_t>(row) * n_blk64);",
         "    const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
         "    const int64_t y_base = static_cast<int64_t>(row) * dim;",
-        "    const float sy = y_sc[row];",
+        sy_stmt,
         "    const float yf0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(y_i8[y_base + c0])) * sy;",
         "    const float yf1 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(y_i8[y_base + c1])) * sy;",
         "    float hf0[HC], hf1[HC];",
@@ -8200,9 +8914,18 @@ def emit_sm120_hc_post_blk64_i8_cuda(
 def emit_sm120_swar_weighted_sum_k_i8_cuda(
     *,
     max_k: int = 8,
+    act_mode: Literal["i8", "blk64_i8"] = "i8",
+    out_mode: Literal["i8", "blk64_i8"] = "i8",
     kernel_name: str | None = None,
 ) -> Sm120JitKernelSource:
-    """Emit SM 120 Tier-2 4xi8 SWAR K-way weighted sum directly to INT8 wire (out_q, out_sc) (0 I2F/F2I/BF16)."""
+    """Emit SM 120 Tier-2 4xi8 SWAR K-way weighted sum directly to INT8 / blk64_i8 wire (out_q, out_sc) (0 I2F/F2I/BF16)."""
+    if act_mode == "blk64_i8" or out_mode == "blk64_i8":
+        return emit_sm120_swar_weighted_sum_k_blk64_i8_cuda(
+            max_k=max_k,
+            act_mode=act_mode,
+            out_mode=out_mode,
+            kernel_name=kernel_name,
+        )
     return emit_sm120_swar_i8_weighted_sum_k_cuda(
         max_k=max_k,
         out_mode="i8",
@@ -8218,14 +8941,19 @@ def emit_sm120_moe_router_i8_cuda(
     score_func: Literal["sqrtsoftplus", "sigmoid", "softmax"] = "sqrtsoftplus",
     norm_topk_prob: bool = True,
     route_scale: float = 1.5,
+    act_mode: Literal["i8", "blk64_i8"] = "i8",
     kernel_name: str | None = None,
 ) -> Sm120JitKernelSource:
-    """Emit SM 120 INT8-wire MoE router (DP4A + mantissa-FFMA + score_func + warp top-k, 0 I2F/F2I/BF16)."""
+    """Emit SM 120 INT8-wire / blk64_i8 MoE router (DP4A + mantissa-FFMA + score_func + warp top-k, 0 I2F/F2I/BF16)."""
     d_val = int(dim)
     ne = int(n_experts)
     tk = int(topk)
     if d_val <= 0 or (d_val % 4) != 0:
         raise ValueError(f"dim must be a positive multiple of 4, got {dim}")
+    if act_mode not in ("i8", "blk64_i8"):
+        raise ValueError(f"Unsupported act_mode={act_mode!r}; expected 'i8' or 'blk64_i8'")
+    if act_mode == "blk64_i8" and (d_val % 64) != 0:
+        raise ValueError(f"dim must be a positive multiple of 64 for act_mode='blk64_i8', got {dim}")
     if ne < 1 or ne > 4096:
         raise ValueError(f"n_experts must be in [1, 4096], got {n_experts}")
     if tk < 1 or tk > ne or tk > 32:
@@ -8236,10 +8964,17 @@ def emit_sm120_moe_router_i8_cuda(
     threads = 256
     n_warps = threads // 32
     d_quads = d_val // 4
-    kname = _sanitize_ident(kernel_name or f"sm120_moe_router_i8_d{d_val}_e{ne}_k{tk}_{score_func}")
+    n_blk64 = d_val // 64
+    act_tag = "_blk64" if act_mode == "blk64_i8" else ""
+    kname = _sanitize_ident(kernel_name or f"sm120_moe_router_i8_d{d_val}_e{ne}_k{tk}_{score_func}{act_tag}")
+    x_sc_param = (
+        ("const uint8_t* __restrict__ X_sc", "X_sc", "ptr")
+        if act_mode == "blk64_i8"
+        else ("const float* __restrict__ X_sc", "X_sc", "ptr")
+    )
     params = [
         ("const int8_t* __restrict__ X_i8", "X_i8", "ptr"),
-        ("const float* __restrict__ X_sc", "X_sc", "ptr"),
+        x_sc_param,
         ("const int8_t* __restrict__ W_i8", "W_i8", "ptr"),
         ("const float* __restrict__ W_sc", "W_sc", "ptr"),
         ("const float* __restrict__ bias", "bias", "ptr"),
@@ -8305,10 +9040,46 @@ def emit_sm120_moe_router_i8_cuda(
         ]
     )
 
+    if act_mode == "blk64_i8":
+        router_sm_sc = [f"    constexpr int32_t N_BLK64 = {n_blk64};", "    __shared__ float sm_x_sc[N_BLK64];"]
+        router_load_sc = [
+            f"    for (int32_t b = tid; b < N_BLK64; b += {threads}) sm_x_sc[b] = sm120_swar_ue8m0_to_f32(X_sc[static_cast<int64_t>(row) * N_BLK64 + b]);",
+        ]
+        router_dot_loop = [
+            "    const int32_t half = lane >> 4, ql = lane & 15;",
+            f"    for (int32_t e = warp; e < N_EXPERTS; e += {n_warps}) {{",
+            "        const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(W_i8 + static_cast<int64_t>(e) * DIM);",
+            "        float acc_f = 0.0f;",
+            "        for (int32_t blk = half; blk < N_BLK64; blk += 2) {",
+            "            const int32_t q = (blk << 4) + ql;",
+            "            const int32_t d = sm120_swar_dp4a_s8(sm_x[q], w_u32[q], 0);",
+            "            acc_f = fmaf(sm120_i22_to_f32_no_i2f(d), sm_x_sc[blk], acc_f);",
+            "        }",
+            "        acc_f = warp_reduce_sum(acc_f);",
+            "        if (lane == 0) sm_logits[e] = acc_f * W_sc[e];",
+            "    }",
+        ]
+    else:
+        router_sm_sc = []
+        router_load_sc = []
+        router_dot_loop = [
+            "    const float x_sc = X_sc[row];",
+            f"    for (int32_t e = warp; e < N_EXPERTS; e += {n_warps}) {{",
+            "        const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(W_i8 + static_cast<int64_t>(e) * DIM);",
+            "        int32_t acc = 0;",
+            "        for (int32_t q = lane; q < D_QUADS; q += 32) {",
+            "            acc = sm120_swar_dp4a_s8(sm_x[q], w_u32[q], acc);",
+            "        }",
+            "        acc = sm120_swar_warp_sum_i32(acc);",
+            "        if (lane == 0) sm_logits[e] = sm120_i32_to_f32_no_i2f(acc) * (x_sc * W_sc[e]);",
+            "    }",
+        ]
+
     body = [
         f"    constexpr int32_t DIM = {d_val}, D_QUADS = {d_quads}, N_EXPERTS = {ne}, TOPK = {tk};",
         f"    constexpr float ROUTE_SCALE = {_fmt_f32(float(route_scale))};",
         f"    __shared__ uint32_t sm_x[D_QUADS];",
+        *router_sm_sc,
         f"    __shared__ float sm_logits[N_EXPERTS];",
         f"    __shared__ float sm_scores[N_EXPERTS];",
         f"    __shared__ float sm_biased[N_EXPERTS];",
@@ -8318,17 +9089,9 @@ def emit_sm120_moe_router_i8_cuda(
         "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
         "    const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(X_i8 + static_cast<int64_t>(row) * DIM);",
         f"    for (int32_t q = tid; q < D_QUADS; q += {threads}) sm_x[q] = x_u32[q];",
+        *router_load_sc,
         "    __syncthreads();",
-        "    const float x_sc = X_sc[row];",
-        f"    for (int32_t e = warp; e < N_EXPERTS; e += {n_warps}) {{",
-        "        const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(W_i8 + static_cast<int64_t>(e) * DIM);",
-        "        int32_t acc = 0;",
-        "        for (int32_t q = lane; q < D_QUADS; q += 32) {",
-        "            acc = sm120_swar_dp4a_s8(sm_x[q], w_u32[q], acc);",
-        "        }",
-        "        acc = sm120_swar_warp_sum_i32(acc);",
-        "        if (lane == 0) sm_logits[e] = sm120_i32_to_f32_no_i2f(acc) * (x_sc * W_sc[e]);",
-        "    }",
+        *router_dot_loop,
         "    __syncthreads();",
         *score_block,
         "    __syncthreads();",
@@ -8482,6 +9245,7 @@ def emit_sm120_compressor_i8_cuda(
     compress_ratio: int = 2,
     eps: float = 1e-20,
     weight_mode: Literal["bf16", "i8"] = "bf16",
+    act_mode: Literal["i8", "blk64_i8"] = "i8",
     kernel_name: str | None = None,
 ) -> Sm120JitKernelSource:
     """Emit SM 120 INT8-wire KV compressor (wkv + gated softmax + RMSNorm + Q1.14 RoPE -> NVFP4 + optional pre-RoPE INT8 latent, 0 I2F/F2I/BF16)."""
@@ -8490,6 +9254,10 @@ def emit_sm120_compressor_i8_cuda(
     ratio = int(compress_ratio)
     if d_in <= 0 or (d_in % 4) != 0:
         raise ValueError(f"dim must be a positive multiple of 4, got {dim}")
+    if act_mode not in ("i8", "blk64_i8"):
+        raise ValueError(f"Unsupported act_mode={act_mode!r}; expected 'i8' or 'blk64_i8'")
+    if act_mode == "blk64_i8" and (d_in % 64) != 0:
+        raise ValueError(f"dim must be a positive multiple of 64 for act_mode='blk64_i8', got {dim}")
     if d_out <= 0 or (d_out % 16) != 0:
         raise ValueError(f"head_dim must be a positive multiple of 16, got {head_dim}")
     if ratio < 1 or ratio > 8:
@@ -8502,9 +9270,11 @@ def emit_sm120_compressor_i8_cuda(
     threads = 256
     n_warps = threads // 32
     in_quads = d_in // 4
+    in_blk64 = d_in // 64
     n_blk16 = d_out // 16
     n_steps = (n_blk16 + 31) // 32
-    kname = _sanitize_ident(kernel_name or f"sm120_compressor_i8_d{d_in}_hd{d_out}_r{ratio}_{weight_mode}")
+    act_tag = "_blk64" if act_mode == "blk64_i8" else ""
+    kname = _sanitize_ident(kernel_name or f"sm120_compressor_i8_d{d_in}_hd{d_out}_r{ratio}_{weight_mode}{act_tag}")
 
     gate_params: list[tuple[str, str, str]] = (
         [
@@ -8524,9 +9294,14 @@ def emit_sm120_compressor_i8_cuda(
         ]
         norm_w_l = "((norm_w != nullptr) ? (sm120_i22_to_f32_no_i2f(static_cast<int32_t>(norm_w[d0 + l])) * norm_w_sc) : 1.0f)"
 
+    x_sc_param = (
+        ("const uint8_t* __restrict__ x_sc", "x_sc", "ptr")
+        if act_mode == "blk64_i8"
+        else ("const float* __restrict__ x_sc", "x_sc", "ptr")
+    )
     params: list[tuple[str, str, str]] = [
         ("const int8_t* __restrict__ x_i8", "x_i8", "ptr"),
-        ("const float* __restrict__ x_sc", "x_sc", "ptr"),
+        x_sc_param,
         ("const int8_t* __restrict__ wkv_i8", "wkv_i8", "ptr"),
         ("const float* __restrict__ wkv_sc", "wkv_sc", "ptr"),
         *gate_params,
@@ -8545,7 +9320,71 @@ def emit_sm120_compressor_i8_cuda(
         ("uint32_t prng_seed", "prng_seed", "u32"),
     ]
 
-    if ratio == 1:
+    if act_mode == "blk64_i8":
+        comp_sm_sc = [f"    constexpr int32_t IN_BLK64 = {in_blk64};", "    __shared__ float sm_x_sc[RATIO * IN_BLK64];"]
+        comp_load_sc = [
+            f"    for (int32_t b = tid; b < RATIO * IN_BLK64; b += {threads}) sm_x_sc[b] = sm120_swar_ue8m0_to_f32(x_sc[static_cast<int64_t>(blk) * (RATIO * IN_BLK64) + b]);",
+        ]
+        if ratio == 1:
+            proj_body = [
+                "    const int32_t half = lane >> 4, ql = lane & 15;",
+                f"    for (int32_t d = warp; d < D_OUT; d += {n_warps}) {{",
+                "        const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(wkv_i8 + static_cast<int64_t>(d) * D_IN);",
+                "        float acc_f = 0.0f;",
+                "        for (int32_t b64 = half; b64 < IN_BLK64; b64 += 2) {",
+                "            const int32_t q = (b64 << 4) + ql;",
+                "            const int32_t dv = sm120_swar_dp4a_s8(sm_x[q], w_u32[q], 0);",
+                "            acc_f = fmaf(sm120_i22_to_f32_no_i2f(dv), sm_x_sc[b64], acc_f);",
+                "        }",
+                "        acc_f = warp_reduce_sum(acc_f);",
+                "        if (lane == 0) sm_kv[d] = acc_f * wkv_sc[d];",
+                "    }",
+            ]
+        else:
+            proj_body = [
+                "    const int32_t half = lane >> 4, ql = lane & 15;",
+                f"    for (int32_t d = warp; d < D_OUT; d += {n_warps}) {{",
+                "        const uint32_t* wkv_u32 = reinterpret_cast<const uint32_t*>(wkv_i8 + static_cast<int64_t>(d) * D_IN);",
+                "        const uint32_t* wg_u32 = reinterpret_cast<const uint32_t*>(wgate_i8 + static_cast<int64_t>(d) * D_IN);",
+                "        const float sc_kv_d = wkv_sc[d], sc_g_d = wgate_sc[d];",
+                "        float kv_r[RATIO], sc_r[RATIO];",
+                "        #pragma unroll",
+                "        for (int r = 0; r < RATIO; ++r) {",
+                "            float acc_kv = 0.0f, acc_g = 0.0f;",
+                "            const uint32_t* xr = sm_x + r * IN_QUADS;",
+                "            const float* xsr = sm_x_sc + r * IN_BLK64;",
+                "            for (int32_t b64 = half; b64 < IN_BLK64; b64 += 2) {",
+                "                const int32_t q = (b64 << 4) + ql;",
+                "                const uint32_t xv = xr[q];",
+                "                const float xs_b = xsr[b64];",
+                "                acc_kv = fmaf(sm120_i22_to_f32_no_i2f(sm120_swar_dp4a_s8(xv, wkv_u32[q], 0)), xs_b, acc_kv);",
+                "                acc_g = fmaf(sm120_i22_to_f32_no_i2f(sm120_swar_dp4a_s8(xv, wg_u32[q], 0)), xs_b, acc_g);",
+                "            }",
+                "            acc_kv = warp_reduce_sum(acc_kv);",
+                "            acc_g = warp_reduce_sum(acc_g);",
+                "            if (lane == 0) {",
+                "                kv_r[r] = acc_kv * sc_kv_d;",
+                "                sc_r[r] = acc_g * sc_g_d;",
+                "            }",
+                "        }",
+                "        if (lane == 0) {",
+                "            float smax = sc_r[0];",
+                "            #pragma unroll",
+                "            for (int r = 1; r < RATIO; ++r) smax = fmaxf(smax, sc_r[r]);",
+                "            float wsum = 0.0f, num = 0.0f;",
+                "            #pragma unroll",
+                "            for (int r = 0; r < RATIO; ++r) {",
+                "                const float wr = sm120_swar_expf_no_cvt(sc_r[r] - smax);",
+                "                wsum += wr;",
+                "                num = fmaf(wr, kv_r[r], num);",
+                "            }",
+                "            sm_kv[d] = (wsum > 0.0f) ? (num / wsum) : 0.0f;",
+                "        }",
+                "    }",
+            ]
+    elif ratio == 1:
+        comp_sm_sc = []
+        comp_load_sc = []
         proj_body = [
             f"    for (int32_t d = warp; d < D_OUT; d += {n_warps}) {{",
             "        const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(wkv_i8 + static_cast<int64_t>(d) * D_IN);",
@@ -8558,6 +9397,8 @@ def emit_sm120_compressor_i8_cuda(
             "    }",
         ]
     else:
+        comp_sm_sc = []
+        comp_load_sc = []
         proj_body = [
             f"    for (int32_t d = warp; d < D_OUT; d += {n_warps}) {{",
             "        const uint32_t* wkv_u32 = reinterpret_cast<const uint32_t*>(wkv_i8 + static_cast<int64_t>(d) * D_IN);",
@@ -8601,6 +9442,7 @@ def emit_sm120_compressor_i8_cuda(
         f"    constexpr int32_t D_IN = {d_in}, IN_QUADS = {in_quads}, D_OUT = {d_out}, D_HALF = {d_out // 2}, N_BLK16 = {n_blk16}, N_STEPS = {n_steps}, RATIO = {ratio};",
         f"    constexpr float INV_D_OUT = {_fmt_f32(1.0 / float(d_out))}, EPS = {_fmt_f32(float(eps))};",
         "    __shared__ uint32_t sm_x[RATIO * IN_QUADS];",
+        *comp_sm_sc,
         "    __shared__ float sm_kv[D_OUT];",
         f"    __shared__ float sm_red[{n_warps}];",
         "    const int32_t blk = static_cast<int32_t>(blockIdx.x);",
@@ -8610,6 +9452,7 @@ def emit_sm120_compressor_i8_cuda(
         "    const int32_t tid = static_cast<int32_t>(threadIdx.x), warp = tid >> 5, lane = tid & 31;",
         "    const uint32_t* x_blk_u32 = reinterpret_cast<const uint32_t*>(x_i8 + static_cast<int64_t>(blk) * (RATIO * D_IN));",
         f"    for (int32_t q = tid; q < RATIO * IN_QUADS; q += {threads}) sm_x[q] = x_blk_u32[q];",
+        *comp_load_sc,
         "    __syncthreads();",
         *proj_body,
         "    __syncthreads();",
@@ -8738,6 +9581,7 @@ def emit_sm120_indexer_i8_cuda(
     head_dim: int = 128,
     fuse_weights_proj: bool = False,
     x_dim: int = 5120,
+    x_act_mode: Literal["i8", "blk64_i8"] = "i8",
     kernel_name: str | None = None,
 ) -> Sm120JitKernelSource:
     """Emit SM 120 INT8 sparse indexer (q_i8 . index_k_i8 + integer SWAR ReLU + exact 8-pass radix top-k & optional candidate blocks, 0 I2F/F2I/BF16)."""
@@ -8748,20 +9592,29 @@ def emit_sm120_indexer_i8_cuda(
         raise ValueError(f"n_heads must be in [1, 128], got {n_heads}")
     if hd <= 0 or (hd % 4) != 0:
         raise ValueError(f"head_dim must be a positive multiple of 4, got {head_dim}")
+    if x_act_mode not in ("i8", "blk64_i8"):
+        raise ValueError(f"Unsupported x_act_mode={x_act_mode!r}; expected 'i8' or 'blk64_i8'")
     if fuse_weights_proj and (xd <= 0 or (xd % 4) != 0):
         raise ValueError(f"x_dim must be a positive multiple of 4 when fuse_weights_proj=True, got {x_dim}")
+    if fuse_weights_proj and x_act_mode == "blk64_i8" and (xd % 64) != 0:
+        raise ValueError(f"x_dim must be a positive multiple of 64 for x_act_mode='blk64_i8', got {x_dim}")
 
     threads = 256
     n_warps = threads // 32
     hd_quads = hd // 4
     h_steps = (nh + 31) // 32
-    f_tag = f"_fwp{xd}" if fuse_weights_proj else ""
+    f_tag = f"_fwp{xd}{'_blk64' if x_act_mode == 'blk64_i8' else ''}" if fuse_weights_proj else ""
     kname = _sanitize_ident(kernel_name or f"sm120_indexer_i8_h{nh}_d{hd}{f_tag}")
 
+    x_sc_param = (
+        ("const uint8_t* __restrict__ x_sc", "x_sc", "ptr")
+        if x_act_mode == "blk64_i8"
+        else ("const float* __restrict__ x_sc", "x_sc", "ptr")
+    )
     weight_params: list[tuple[str, str, str]] = (
         [
             ("const int8_t* __restrict__ x_i8", "x_i8", "ptr"),
-            ("const float* __restrict__ x_sc", "x_sc", "ptr"),
+            x_sc_param,
             ("const int8_t* __restrict__ wp_i8", "wp_i8", "ptr"),
             ("const float* __restrict__ wp_sc", "wp_sc", "ptr"),
             ("float weight_scale", "weight_scale", "f32"),
@@ -8789,7 +9642,25 @@ def emit_sm120_indexer_i8_cuda(
         ("int32_t cand_block_size", "cand_block_size", "i32"),
     ]
 
-    if fuse_weights_proj:
+    if fuse_weights_proj and x_act_mode == "blk64_i8":
+        wp_setup = [
+            f"    constexpr int32_t X_DIM = {xd}, X_BLK64 = {xd // 64};",
+            "    const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x_i8 + tok * X_DIM);",
+            "    const uint8_t* x_sc_row = x_sc + tok * X_BLK64;",
+            "    const int32_t half = lane >> 4, ql = lane & 15;",
+            f"    for (int32_t h = warp; h < H; h += {n_warps}) {{",
+            "        const uint32_t* wp_u32 = reinterpret_cast<const uint32_t*>(wp_i8 + static_cast<int64_t>(h) * X_DIM);",
+            "        float acc_f = 0.0f;",
+            "        for (int32_t b64 = half; b64 < X_BLK64; b64 += 2) {",
+            "            const int32_t q = (b64 << 4) + ql;",
+            "            const int32_t dv = sm120_swar_dp4a_s8(x_u32[q], wp_u32[q], 0);",
+            "            acc_f = fmaf(sm120_i22_to_f32_no_i2f(dv), sm120_swar_ue8m0_to_f32(x_sc_row[b64]), acc_f);",
+            "        }",
+            "        acc_f = warp_reduce_sum(acc_f);",
+            "        if (lane == 0) sm_eff_w[h] = acc_f * (weight_scale * wp_sc[h]) * q_sc[tok * H + h];",
+            "    }",
+        ]
+    elif fuse_weights_proj:
         wp_setup = [
             f"    constexpr int32_t X_DIM = {xd}, X_QUADS = {xd // 4};",
             "    const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x_i8 + tok * X_DIM);",
@@ -9143,6 +10014,7 @@ def run_sm120_kv_norm_rope_nvfp4(
     *,
     eps: float = 1e-6,
     kv_norm_w_sc: float | None = None,
+    act_mode: Literal["i8", "blk64_i8"] | None = None,
     rope_dim: int = 0,
     dst_slots: Any | None = None,
     out_fp4: Any | None = None,
@@ -9162,10 +10034,13 @@ def run_sm120_kv_norm_rope_nvfp4(
     seqlen = int(lead[-1]) if len(lead) >= 2 else rows
     dev_idx, st = _resolve_sm120_stream_and_dev(kv_c, stream)
     w_mode: Literal["bf16", "i8"] = "i8" if (kv_norm_w is not None and kv_norm_w.dtype == torch.int8) else "bf16"
+    a_mode: Literal["i8", "blk64_i8"] = (
+        act_mode if act_mode is not None else ("blk64_i8" if sc_c.dtype == torch.uint8 else "i8")
+    )
     if w_mode == "i8" and kv_norm_w_sc is None:
         raise ValueError("kv_norm_w_sc is required when kv_norm_w is int8")
     ker = compiled or get_default_sm120_jit_cache().get_or_compile(
-        emit_sm120_kv_norm_rope_nvfp4_cuda(head_dim=d, eps=eps, weight_mode=w_mode), device=dev_idx
+        emit_sm120_kv_norm_rope_nvfp4_cuda(head_dim=d, eps=eps, weight_mode=w_mode, act_mode=a_mode), device=dev_idx
     )
     if out_fp4 is None:
         out_fp4 = torch.empty((*lead, d // 2), dtype=torch.uint8, device=kv_c.device)
@@ -9195,13 +10070,14 @@ def run_sm120_q_rope_i8(
     *,
     rope_dim: int = 0,
     inverse: bool = False,
+    act_mode: Literal["i8", "blk64_i8"] | None = None,
     prng_seed: int = 0,
     out_i8: Any | None = None,
     out_sc: Any | None = None,
     compiled: Sm120CompiledKernel | None = None,
     stream: int | None = None,
 ) -> tuple[Any, Any]:
-    """Launch SM 120 Q1.14 mantissa-form FFMA RoPE on INT8-wire Q ``[B, S, H, D]`` -> per-head INT8 wire."""
+    """Launch SM 120 Q1.14 mantissa-form FFMA RoPE on INT8-wire / blk64_i8 Q ``[B, S, H, D]`` -> per-head INT8 wire."""
     import torch
 
     q_c = q_i8.contiguous()
@@ -9209,12 +10085,21 @@ def run_sm120_q_rope_i8(
         raise ValueError(f"Expected 4D q_i8 [B, S, H, D], got shape {tuple(q_c.shape)}")
     bsz, seqlen, heads, d = (int(q_c.size(0)), int(q_c.size(1)), int(q_c.size(2)), int(q_c.size(3)))
     sc_c = q_sc.contiguous()
-    q_sc_per_head = 1 if int(sc_c.numel()) == bsz * seqlen * heads else 0
-    if q_sc_per_head == 0 and int(sc_c.numel()) != bsz * seqlen:
-        raise ValueError(f"q_sc numel {sc_c.numel()} matches neither B*S={bsz * seqlen} nor B*S*H={bsz * seqlen * heads}")
+    a_mode: Literal["i8", "blk64_i8"] = (
+        act_mode if act_mode is not None else ("blk64_i8" if sc_c.dtype == torch.uint8 else "i8")
+    )
+    if a_mode == "blk64_i8":
+        need = bsz * seqlen * heads * (d // 64)
+        if int(sc_c.numel()) != need:
+            raise ValueError(f"blk64_i8 q_sc numel {sc_c.numel()} != expected B*S*H*(D/64)={need}")
+        q_sc_per_head = 1
+    else:
+        q_sc_per_head = 1 if int(sc_c.numel()) == bsz * seqlen * heads else 0
+        if q_sc_per_head == 0 and int(sc_c.numel()) != bsz * seqlen:
+            raise ValueError(f"q_sc numel {sc_c.numel()} matches neither B*S={bsz * seqlen} nor B*S*H={bsz * seqlen * heads}")
     dev_idx, st = _resolve_sm120_stream_and_dev(q_c, stream)
     ker = compiled or get_default_sm120_jit_cache().get_or_compile(
-        emit_sm120_q_rope_i8_cuda(head_dim=d, inverse=inverse), device=dev_idx
+        emit_sm120_q_rope_i8_cuda(head_dim=d, inverse=inverse, act_mode=a_mode), device=dev_idx
     )
     if out_i8 is None:
         out_i8 = torch.empty_like(q_c)
@@ -9512,6 +10397,165 @@ def run_sm120_quant_blk64_i8(
     return out_q, out_s
 
 
+def run_sm120_swar_rmsnorm_blk64(
+    x_i8: Any,
+    x_sc: Any,
+    weight: Any | None = None,
+    *,
+    eps: float = 1e-6,
+    act_mode: Literal["i8", "blk64_i8"] | None = None,
+    out_mode: Literal["i8", "blk64_i8"] = "blk64_i8",
+    weight_sc: float | None = None,
+    prng_seed: int = 0,
+    out_i8: Any | None = None,
+    out_sc: Any | None = None,
+    compiled: Sm120CompiledKernel | None = None,
+    stream: int | None = None,
+) -> tuple[Any, Any]:
+    """Launch SM 120 SWAR RMSNorm with ``blk64_i8`` UE8M0 input and/or output wires (0 I2F/F2I/BF16)."""
+    import torch
+
+    xc = x_i8.contiguous()
+    sc_c = x_sc.contiguous()
+    lead = xc.shape[:-1]
+    dim = int(xc.shape[-1])
+    rows = int(math.prod(lead))
+    dev_idx, st = _resolve_sm120_stream_and_dev(xc, stream)
+    a_mode: Literal["i8", "blk64_i8"] = (
+        act_mode if act_mode is not None else ("blk64_i8" if sc_c.dtype == torch.uint8 else "i8")
+    )
+    w_mode: Literal["bf16", "i8"] = "i8" if (weight is not None and weight.dtype == torch.int8) else "bf16"
+    if w_mode == "i8" and weight_sc is None:
+        raise ValueError("weight_sc is required when weight is int8")
+    ker = compiled or get_default_sm120_jit_cache().get_or_compile(
+        emit_sm120_swar_rmsnorm_blk64_cuda(
+            dim=dim, eps=eps, act_mode=a_mode, out_mode=out_mode, weight_mode=w_mode
+        ),
+        device=dev_idx,
+    )
+    if out_i8 is None:
+        out_i8 = torch.empty((*lead, dim), dtype=torch.int8, device=xc.device)
+    if out_sc is None:
+        out_sc = (
+            torch.empty((*lead, dim // 64), dtype=torch.uint8, device=xc.device)
+            if out_mode == "blk64_i8"
+            else torch.empty(lead, dtype=torch.float32, device=xc.device)
+        )
+    w_ptr = 0 if weight is None else int(weight.contiguous().data_ptr())
+    args: list[Any] = [xc.data_ptr(), sc_c.data_ptr(), w_ptr]
+    if w_mode == "i8":
+        args.append(float(weight_sc))
+    args.extend([out_i8.data_ptr(), out_sc.data_ptr(), rows, int(prng_seed) & 0xFFFFFFFF])
+    with torch.cuda.device(xc.device):
+        ker.launch((rows, 1, 1), args, stream=st)
+    return out_i8, out_sc
+
+
+def run_sm120_swar_i8_swiglu_wire(
+    gate_q: Any,
+    gate_sc: Any,
+    up_q: Any,
+    up_sc: Any,
+    *,
+    swiglu_limit: float = 10.0,
+    act_mode: Literal["i8", "blk64_i8"] | None = None,
+    out_mode: Literal["i8", "blk64_i8"] = "blk64_i8",
+    prng_seed: int = 0,
+    out_q: Any | None = None,
+    out_sc: Any | None = None,
+    compiled: Sm120CompiledKernel | None = None,
+    stream: int | None = None,
+) -> tuple[Any, Any]:
+    """Launch SM 120 SWAR SwiGLU wire kernel supporting ``i8`` and ``blk64_i8`` UE8M0 wires (0 I2F/F2I/BF16)."""
+    import torch
+
+    gq_c = gate_q.contiguous()
+    gsc_c = gate_sc.contiguous()
+    uq_c = up_q.contiguous()
+    usc_c = up_sc.contiguous()
+    lead = gq_c.shape[:-1]
+    dim = int(gq_c.shape[-1])
+    rows = int(math.prod(lead))
+    dev_idx, st = _resolve_sm120_stream_and_dev(gq_c, stream)
+    a_mode: Literal["i8", "blk64_i8"] = (
+        act_mode if act_mode is not None else ("blk64_i8" if gsc_c.dtype == torch.uint8 else "i8")
+    )
+    ker = compiled or get_default_sm120_jit_cache().get_or_compile(
+        emit_sm120_swar_i8_swiglu_wire_cuda(
+            swiglu_limit=swiglu_limit, act_mode=a_mode, out_mode=out_mode
+        ),
+        device=dev_idx,
+    )
+    if out_q is None:
+        out_q = torch.empty((*lead, dim), dtype=torch.int8, device=gq_c.device)
+    if out_sc is None:
+        out_sc = (
+            torch.empty((*lead, dim // 64), dtype=torch.uint8, device=gq_c.device)
+            if out_mode == "blk64_i8"
+            else torch.empty(lead, dtype=torch.float32, device=gq_c.device)
+        )
+    grid = (((rows * (dim // 64)) + 3) // 4, 1, 1) if out_mode == "blk64_i8" else (rows, 1, 1)
+    with torch.cuda.device(gq_c.device):
+        ker.launch(
+            grid,
+            [gq_c.data_ptr(), gsc_c.data_ptr(), uq_c.data_ptr(), usc_c.data_ptr(), out_q.data_ptr(), out_sc.data_ptr(), rows, dim, int(prng_seed) & 0xFFFFFFFF],
+            stream=st,
+        )
+    return out_q, out_sc
+
+
+def run_sm120_swar_weighted_sum_k_blk64_i8(
+    x_q: Any,
+    x_sc: Any,
+    *,
+    weights: Any | None = None,
+    act_mode: Literal["i8", "blk64_i8"] | None = None,
+    out_mode: Literal["i8", "blk64_i8"] = "blk64_i8",
+    prng_seed: int = 0,
+    max_k: int = 8,
+    out_q: Any | None = None,
+    out_sc: Any | None = None,
+    compiled: Sm120CompiledKernel | None = None,
+    stream: int | None = None,
+) -> tuple[Any, Any]:
+    """Launch SM 120 SWAR K-way weighted sum with ``blk64_i8`` UE8M0 input and/or output wires."""
+    import torch
+
+    xq_c = x_q.contiguous()
+    xsc_c = x_sc.contiguous()
+    if xq_c.ndim != 3:
+        raise ValueError(f"Expected 3D x_q [rows, k_active, dim], got shape {tuple(xq_c.shape)}")
+    rows, k_active, dim = (int(xq_c.size(0)), int(xq_c.size(1)), int(xq_c.size(2)))
+    if (dim % 64) != 0:
+        raise ValueError(f"dim must be a multiple of 64 for blk64 weighted sum, got {dim}")
+    dev_idx, st = _resolve_sm120_stream_and_dev(xq_c, stream)
+    a_mode: Literal["i8", "blk64_i8"] = (
+        act_mode if act_mode is not None else ("blk64_i8" if xsc_c.dtype == torch.uint8 else "i8")
+    )
+    eff_mk = max(int(max_k), k_active)
+    ker = compiled or get_default_sm120_jit_cache().get_or_compile(
+        emit_sm120_swar_weighted_sum_k_blk64_i8_cuda(max_k=eff_mk, act_mode=a_mode, out_mode=out_mode),
+        device=dev_idx,
+    )
+    if out_q is None:
+        out_q = torch.empty((rows, dim), dtype=torch.int8, device=xq_c.device)
+    if out_sc is None:
+        out_sc = (
+            torch.empty((rows, dim // 64), dtype=torch.uint8, device=xq_c.device)
+            if out_mode == "blk64_i8"
+            else torch.empty((rows,), dtype=torch.float32, device=xq_c.device)
+        )
+    w_ptr = 0 if weights is None else int(weights.contiguous().data_ptr())
+    grid = (((rows * (dim // 64)) + 3) // 4, 1, 1) if out_mode == "blk64_i8" else (rows, 1, 1)
+    with torch.cuda.device(xq_c.device):
+        ker.launch(
+            grid,
+            [xq_c.data_ptr(), xsc_c.data_ptr(), w_ptr, out_q.data_ptr(), out_sc.data_ptr(), rows, k_active, dim, int(prng_seed) & 0xFFFFFFFF],
+            stream=st,
+        )
+    return out_q, out_sc
+
+
 def run_sm120_hc_mix_pre_norm(
     h_q: Any,
     h_s: Any,
@@ -9526,6 +10570,7 @@ def run_sm120_hc_mix_pre_norm(
     sinkhorn_iters: int = 20,
     norm_eps: float = 1e-20,
     hc_eps: float = 1e-6,
+    out_mode: Literal["i8", "blk64_i8"] = "i8",
     prng_seed: int = 0,
     x_i8: Any | None = None,
     x_sc: Any | None = None,
@@ -9550,14 +10595,18 @@ def run_sm120_hc_mix_pre_norm(
         raise ValueError("norm_w_sc is required when norm_w is int8")
     ker = compiled or get_default_sm120_jit_cache().get_or_compile(
         emit_sm120_hc_mix_pre_norm_cuda(
-            dim=dim, hc_mult=hc, sinkhorn_iters=sinkhorn_iters, norm_eps=norm_eps, hc_eps=hc_eps, weight_mode=w_mode
+            dim=dim, hc_mult=hc, sinkhorn_iters=sinkhorn_iters, norm_eps=norm_eps, hc_eps=hc_eps, weight_mode=w_mode, out_mode=out_mode
         ),
         device=dev_idx,
     )
     if x_i8 is None:
         x_i8 = torch.empty((*lead, dim), dtype=torch.int8, device=hq_c.device)
     if x_sc is None:
-        x_sc = torch.empty(lead, dtype=torch.float32, device=hq_c.device)
+        x_sc = (
+            torch.empty((*lead, dim // 64), dtype=torch.uint8, device=hq_c.device)
+            if out_mode == "blk64_i8"
+            else torch.empty(lead, dtype=torch.float32, device=hq_c.device)
+        )
     if pre_out is None:
         pre_out = torch.empty((*lead, hc), dtype=torch.float32, device=hq_c.device)
     if post_out is None:
@@ -9586,6 +10635,7 @@ def run_sm120_hc_post_blk64_i8(
     post: Any,
     comb: Any,
     *,
+    act_mode: Literal["i8", "blk64_i8"] | None = None,
     inplace: bool = False,
     prng_seed: int = 0,
     h_q_out: Any | None = None,
@@ -9598,13 +10648,17 @@ def run_sm120_hc_post_blk64_i8(
 
     hq_c = h_q.contiguous()
     hs_c = h_s.contiguous()
+    ysc_c = y_sc.contiguous()
     lead = hq_c.shape[:-2]
     hc = int(hq_c.shape[-2])
     dim = int(hq_c.shape[-1])
     rows = int(math.prod(lead))
     dev_idx, st = _resolve_sm120_stream_and_dev(hq_c, stream)
+    a_mode: Literal["i8", "blk64_i8"] = (
+        act_mode if act_mode is not None else ("blk64_i8" if ysc_c.dtype == torch.uint8 else "i8")
+    )
     ker = compiled or get_default_sm120_jit_cache().get_or_compile(
-        emit_sm120_hc_post_blk64_i8_cuda(hc_mult=hc), device=dev_idx
+        emit_sm120_hc_post_blk64_i8_cuda(hc_mult=hc, act_mode=a_mode), device=dev_idx
     )
     if h_q_out is None:
         h_q_out = hq_c if inplace else torch.empty_like(hq_c)
@@ -9615,7 +10669,7 @@ def run_sm120_hc_post_blk64_i8(
         ker.launch(
             ((total_blks + 3) // 4, 1, 1),
             [
-                y_i8.contiguous().data_ptr(), y_sc.contiguous().data_ptr(),
+                y_i8.contiguous().data_ptr(), ysc_c.data_ptr(),
                 hq_c.data_ptr(), hs_c.data_ptr(), post.contiguous().data_ptr(), comb.contiguous().data_ptr(),
                 h_q_out.data_ptr(), h_s_out.data_ptr(), rows, dim, int(prng_seed) & 0xFFFFFFFF,
             ],
@@ -9629,6 +10683,8 @@ def run_sm120_swar_weighted_sum_k_i8(
     x_sc: Any,
     *,
     weights: Any | None = None,
+    act_mode: Literal["i8", "blk64_i8"] | None = None,
+    out_mode: Literal["i8", "blk64_i8"] = "i8",
     prng_seed: int = 0x12345678,
     max_k: int = 8,
     out_q: Any | None = None,
@@ -9636,11 +10692,28 @@ def run_sm120_swar_weighted_sum_k_i8(
     compiled: Sm120CompiledKernel | None = None,
     stream: int | None = None,
 ) -> tuple[Any, Any]:
-    """Launch SM 120 Tier-2 4xi8 SWAR K-way weighted sum directly to INT8 wire ``(out_q, out_sc)``."""
+    """Launch SM 120 Tier-2 4xi8 SWAR K-way weighted sum directly to INT8 / blk64_i8 wire ``(out_q, out_sc)``."""
     import torch
 
-    xq_c = x_q.contiguous()
     xsc_c = x_sc.contiguous()
+    a_mode: Literal["i8", "blk64_i8"] = (
+        act_mode if act_mode is not None else ("blk64_i8" if xsc_c.dtype == torch.uint8 else "i8")
+    )
+    if a_mode == "blk64_i8" or out_mode == "blk64_i8":
+        return run_sm120_swar_weighted_sum_k_blk64_i8(
+            x_q,
+            xsc_c,
+            weights=weights,
+            act_mode=a_mode,
+            out_mode=out_mode,
+            prng_seed=prng_seed,
+            max_k=max_k,
+            out_q=out_q,
+            out_sc=out_sc,
+            compiled=compiled,
+            stream=stream,
+        )
+    xq_c = x_q.contiguous()
     if xq_c.ndim != 3:
         raise ValueError(f"Expected 3D x_q [rows, k_active, dim], got shape {tuple(xq_c.shape)}")
     rows, k_active, dim = (int(xq_c.size(0)), int(xq_c.size(1)), int(xq_c.size(2)))
@@ -9674,23 +10747,28 @@ def run_sm120_moe_router_i8(
     score_func: Literal["sqrtsoftplus", "sigmoid", "softmax"] = "sqrtsoftplus",
     norm_topk_prob: bool = True,
     route_scale: float = 1.5,
+    act_mode: Literal["i8", "blk64_i8"] | None = None,
     topk_indices: Any | None = None,
     topk_weights: Any | None = None,
     compiled: Sm120CompiledKernel | None = None,
     stream: int | None = None,
 ) -> tuple[Any, Any]:
-    """Launch SM 120 INT8-wire MoE router -> ``(topk_indices [..., topk] int32, topk_weights [..., topk] float32)``."""
+    """Launch SM 120 INT8-wire / blk64_i8 MoE router -> ``(topk_indices [..., topk] int32, topk_weights [..., topk] float32)``."""
     import torch
 
     xc = x_i8.contiguous()
+    xsc_c = x_sc.contiguous()
     lead = xc.shape[:-1]
     dim = int(xc.shape[-1])
     rows = int(math.prod(lead))
     n_experts = int(w_i8.shape[0])
     dev_idx, st = _resolve_sm120_stream_and_dev(xc, stream)
+    a_mode: Literal["i8", "blk64_i8"] = (
+        act_mode if act_mode is not None else ("blk64_i8" if xsc_c.dtype == torch.uint8 else "i8")
+    )
     ker = compiled or get_default_sm120_jit_cache().get_or_compile(
         emit_sm120_moe_router_i8_cuda(
-            dim=dim, n_experts=n_experts, topk=topk, score_func=score_func, norm_topk_prob=norm_topk_prob, route_scale=route_scale
+            dim=dim, n_experts=n_experts, topk=topk, score_func=score_func, norm_topk_prob=norm_topk_prob, route_scale=route_scale, act_mode=a_mode
         ),
         device=dev_idx,
     )
@@ -9703,7 +10781,7 @@ def run_sm120_moe_router_i8(
         ker.launch(
             (rows, 1, 1),
             [
-                xc.data_ptr(), x_sc.contiguous().data_ptr(), w_i8.contiguous().data_ptr(), w_sc.contiguous().data_ptr(),
+                xc.data_ptr(), xsc_c.data_ptr(), w_i8.contiguous().data_ptr(), w_sc.contiguous().data_ptr(),
                 b_ptr, topk_indices.data_ptr(), topk_weights.data_ptr(), rows,
             ],
             stream=st,
@@ -9768,6 +10846,7 @@ def run_sm120_compressor_i8(
     wgate_i8: Any | None = None,
     wgate_sc: Any | None = None,
     norm_w_sc: float | None = None,
+    act_mode: Literal["i8", "blk64_i8"] | None = None,
     cos_i16: Any | None = None,
     sin_i16: Any | None = None,
     rope_dim: int = 0,
@@ -9787,6 +10866,7 @@ def run_sm120_compressor_i8(
     import torch
 
     xc = x_i8.contiguous()
+    xsc_c = x_sc.contiguous()
     if wgate_i8 is not None:
         if xc.ndim < 3:
             raise ValueError(f"Expected x_i8 [..., ratio, dim] when wgate_i8 is provided, got shape {tuple(xc.shape)}")
@@ -9802,10 +10882,13 @@ def run_sm120_compressor_i8(
     d_out = int(wkv_i8.shape[0])
     dev_idx, st = _resolve_sm120_stream_and_dev(xc, stream)
     w_mode: Literal["bf16", "i8"] = "i8" if (norm_w is not None and norm_w.dtype == torch.int8) else "bf16"
+    a_mode: Literal["i8", "blk64_i8"] = (
+        act_mode if act_mode is not None else ("blk64_i8" if xsc_c.dtype == torch.uint8 else "i8")
+    )
     if w_mode == "i8" and norm_w_sc is None:
         raise ValueError("norm_w_sc is required when norm_w is int8")
     ker = compiled or get_default_sm120_jit_cache().get_or_compile(
-        emit_sm120_compressor_i8_cuda(dim=d_in, head_dim=d_out, compress_ratio=ratio, eps=eps, weight_mode=w_mode),
+        emit_sm120_compressor_i8_cuda(dim=d_in, head_dim=d_out, compress_ratio=ratio, eps=eps, weight_mode=w_mode, act_mode=a_mode),
         device=dev_idx,
     )
     if out_fp4 is None:
@@ -9820,7 +10903,7 @@ def run_sm120_compressor_i8(
         if out_latent_sc is None:
             out_latent_sc = torch.empty(lead, dtype=torch.float32, device=xc.device)
     eff_rd = int(rope_dim) if rope_dim > 0 else (int(cos_i16.shape[-1]) * 2 if cos_i16 is not None else 0)
-    args: list[Any] = [xc.data_ptr(), x_sc.contiguous().data_ptr(), wkv_i8.contiguous().data_ptr(), wkv_sc.contiguous().data_ptr()]
+    args: list[Any] = [xc.data_ptr(), xsc_c.data_ptr(), wkv_i8.contiguous().data_ptr(), wkv_sc.contiguous().data_ptr()]
     if ratio > 1:
         assert wgate_i8 is not None and wgate_sc is not None
         args.extend([wgate_i8.contiguous().data_ptr(), wgate_sc.contiguous().data_ptr()])
@@ -9852,6 +10935,7 @@ def run_sm120_indexer_i8(
     weights_f32: Any | None = None,
     x_i8: Any | None = None,
     x_sc: Any | None = None,
+    x_act_mode: Literal["i8", "blk64_i8"] | None = None,
     wp_i8: Any | None = None,
     wp_sc: Any | None = None,
     weight_scale: float = 1.0,
@@ -9879,9 +10963,12 @@ def run_sm120_indexer_i8(
     n_k = int(kc.size(1))
     fuse_wp = wp_i8 is not None
     x_dim = int(x_i8.shape[-1]) if (fuse_wp and x_i8 is not None) else 5120
+    xa_mode: Literal["i8", "blk64_i8"] = (
+        x_act_mode if x_act_mode is not None else ("blk64_i8" if (x_sc is not None and x_sc.dtype == torch.uint8) else "i8")
+    )
     dev_idx, st = _resolve_sm120_stream_and_dev(qc, stream)
     ker = compiled or get_default_sm120_jit_cache().get_or_compile(
-        emit_sm120_indexer_i8_cuda(n_heads=nh, head_dim=hd, fuse_weights_proj=fuse_wp, x_dim=x_dim),
+        emit_sm120_indexer_i8_cuda(n_heads=nh, head_dim=hd, fuse_weights_proj=fuse_wp, x_dim=x_dim, x_act_mode=xa_mode),
         device=dev_idx,
     )
     if scores_ws is None:
@@ -9956,7 +11043,8 @@ __all__ = [
     "emit_sm120_quant_blk64_i8_cuda", "emit_sm120_sparse_attn_cuda",
     "emit_sm120_swar_i8_gumbel_max_wire_cuda", "emit_sm120_swar_i8_residual_add_wire_cuda",
     "emit_sm120_swar_i8_rmsnorm_wire_cuda", "emit_sm120_swar_i8_swiglu_wire_cuda",
-    "emit_sm120_swar_i8_weighted_sum_k_cuda", "emit_sm120_swar_weighted_sum_k_i8_cuda",
+    "emit_sm120_swar_i8_weighted_sum_k_cuda", "emit_sm120_swar_rmsnorm_blk64_cuda",
+    "emit_sm120_swar_weighted_sum_k_blk64_i8_cuda", "emit_sm120_swar_weighted_sum_k_i8_cuda",
     "emit_sm120_wire_codec_kernels", "get_default_sm120_jit_cache",
     "lower_chunked_c2_affine_scan_to_sm120_cuda", "lower_tile_monoid_to_sm120_cuda",
     "normalize_epilogue_ops", "precompute_rope_q14_tables", "quantize_per_channel_i8",
@@ -9965,6 +11053,8 @@ __all__ = [
     "run_sm120_hc_post_blk64_i8", "run_sm120_indexer_i8",
     "run_sm120_kv_norm_rope_nvfp4", "run_sm120_moe_router_i8",
     "run_sm120_nvfp4_sparse_attn_i8", "run_sm120_q_rope_i8",
-    "run_sm120_quant_blk64_i8", "run_sm120_swar_weighted_sum_k_i8",
+    "run_sm120_quant_blk64_i8", "run_sm120_swar_i8_swiglu_wire",
+    "run_sm120_swar_rmsnorm_blk64", "run_sm120_swar_weighted_sum_k_blk64_i8",
+    "run_sm120_swar_weighted_sum_k_i8",
     "select_sm120_mqa_split_kv",
 ]
