@@ -865,13 +865,13 @@ class _Sm120DeviceKernelSuite:
             self.grouped_w13_mxfp4 = _compile_and_audit(
                 f"grouped_w13_swiglu_mxfp4{mid_tag}",
                 emit_sm120_moe_grouped_w13_swiglu_cuda(
-                    weight_kind="mxfp4", swiglu_limit=swiglu_limit, **gw13_blk_kw, **sub4_tma_kw
+                    weight_kind="mxfp4", swiglu_limit=swiglu_limit, **gw13_blk_kw
                 ),
             )
             self.grouped_w2_mxfp4 = _compile_and_audit(
                 f"grouped_w2_reduce_mxfp4_i8{mid_tag}",
                 emit_sm120_moe_grouped_w2_reduce_cuda(
-                    weight_kind="mxfp4", out_mode="i8", **gw2_blk_kw, **sub4_tma_kw
+                    weight_kind="mxfp4", out_mode="i8", **gw2_blk_kw
                 ),
             )
         self.sub4_copacked: bool = bool(
@@ -884,6 +884,7 @@ class _Sm120DeviceKernelSuite:
             if sub4_codec_expr is None:
                 raise ValueError("sub4_codec_expr is required when weight_mode='sm120_sub4'")
             sub4_cp_kw: dict[str, Any] = {"copacked": True} if self.sub4_copacked else {}
+            sub4_eff_tma_kw: dict[str, Any] = sub4_tma_kw if self.sub4_copacked else {}
             cp_tag = "_copack" if self.sub4_copacked else ""
             self.grouped_w13_sub4 = _compile_and_audit(
                 f"grouped_w13_swiglu_sub4{cp_tag}{mid_tag}",
@@ -894,7 +895,7 @@ class _Sm120DeviceKernelSuite:
                     fwht64_act=bool(fwht64_act),
                     **sub4_cp_kw,
                     **gw13_blk_kw,
-                    **sub4_tma_kw,
+                    **sub4_eff_tma_kw,
                 ),
             )
             self.grouped_w2_sub4 = _compile_and_audit(
@@ -906,11 +907,12 @@ class _Sm120DeviceKernelSuite:
                     fwht64_act=bool(fwht64_act),
                     **sub4_cp_kw,
                     **gw2_blk_kw,
-                    **sub4_tma_kw,
+                    **sub4_eff_tma_kw,
                 ),
             )
             if protected_codec_expr is not None:
                 prot_cp_kw: dict[str, Any] = {"copacked": True} if self.protected_copacked else {}
+                prot_eff_tma_kw: dict[str, Any] = sub4_tma_kw if self.protected_copacked else {}
                 pcp_tag = "_copack" if self.protected_copacked else ""
                 self.grouped_w13_prot = _compile_and_audit(
                     f"grouped_w13_swiglu_prot{pcp_tag}{mid_tag}",
@@ -921,7 +923,7 @@ class _Sm120DeviceKernelSuite:
                         fwht64_act=bool(fwht64_act),
                         **prot_cp_kw,
                         **gw13_blk_kw,
-                        **sub4_tma_kw,
+                        **prot_eff_tma_kw,
                     ),
                 )
                 self.grouped_w2_prot = _compile_and_audit(
@@ -933,7 +935,7 @@ class _Sm120DeviceKernelSuite:
                         fwht64_act=bool(fwht64_act),
                         **prot_cp_kw,
                         **gw2_blk_kw,
-                        **sub4_tma_kw,
+                        **prot_eff_tma_kw,
                     ),
                 )
 
@@ -1026,7 +1028,6 @@ class _Sm120DeviceKernelSuite:
                     w_scale_row_block=32,
                     bm=16,
                     **sh_w13_blk_kw,
-                    **fused_w13_tma_kw,
                 ),
             )
             self.i8_pc_i8 = _compile_and_audit(
@@ -2642,12 +2643,25 @@ class DeepSeekV41FlashEp4Coordinator:
                     if k_name in open_params:
                         extra_cache_kw[k_name] = k_val
 
+                eff_dspark_codec = str(self.dspark_sub4_codec or self.sub4_codec or "trit5_sparse_outlier")
+                dspark_extra_reserve_bytes = 0
+                if self.use_dspark and not self.dspark_ram_offload:
+                    if self.dspark_weight_mode == "mxfp4_native":
+                        dspark_extra_reserve_bytes = int(3.0 * (1024 ** 3))
+                    elif eff_dspark_codec in ("bitplane_ternary_sparse_outlier", "lut2b_sparse_outlier", "lut3b"):
+                        dspark_extra_reserve_bytes = int(1.0 * (1024 ** 3))
+
                 for rank, dev in ((0, self.dev0), (1, self.dev1)):
+                    rank_vram_bytes = (
+                        max(int(1.0 * (1024 ** 3)), vram_bytes - dspark_extra_reserve_bytes)
+                        if rank == 1
+                        else vram_bytes
+                    )
                     cache = Safetensors1214MoECache.open(
                         self.checkpoint_dir,
                         layers=self.active_layers,
                         device=dev,
-                        vram_budget_bytes=vram_bytes,
+                        vram_budget_bytes=rank_vram_bytes,
                         ram_budget_bytes=ram_bytes,
                         weight_mode=self.weight_mode,
                         sub4_bits=self.sub4_bits,

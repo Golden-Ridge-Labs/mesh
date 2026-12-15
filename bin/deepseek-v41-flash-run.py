@@ -1550,7 +1550,7 @@ class DeepSeekV41Flash1214Runner:
         )
         src_shared_w13 = emit_sm120_moe_fused_w13_swiglu_cuda(
             weight_kind="mxfp8", swiglu_limit=cfg.swiglu_limit, w_scale_row_block=FP8_BLOCK_SIZE, bm=16,
-            kernel_name=f"ds1214_shared_w13_swiglu_mxfp8{blk_tag}", **sh_w13_blk_kw, **fused_w13_tma_kw,
+            kernel_name=f"ds1214_shared_w13_swiglu_mxfp8{blk_tag}", **sh_w13_blk_kw,
         )
 
         # Pass #3 fused attention sources (compiled strictly per layer_fusion_plan).
@@ -1594,7 +1594,7 @@ class DeepSeekV41Flash1214Runner:
         src_gw13_mxfp4: Sm120JitKernelSource | None = (
             emit_sm120_moe_grouped_w13_swiglu_cuda(
                 weight_kind="mxfp4", swiglu_limit=cfg.swiglu_limit, w_scale_row_block=1,
-                kernel_name=f"ds1214_moe_grouped_w13_mxfp4{blk_tag}", **gw13_blk_kw, **sub4_tma_kw,
+                kernel_name=f"ds1214_moe_grouped_w13_mxfp4{blk_tag}", **gw13_blk_kw,
             )
             if need_mxfp4_grouped
             else None
@@ -1602,7 +1602,7 @@ class DeepSeekV41Flash1214Runner:
         src_gw2_mxfp4: Sm120JitKernelSource | None = (
             emit_sm120_moe_grouped_w2_reduce_cuda(
                 weight_kind="mxfp4", out_mode=wm, w_scale_row_block=1,
-                kernel_name=f"ds1214_moe_grouped_w2_mxfp4_{wm}", **gw2_blk_kw, **sub4_tma_kw,
+                kernel_name=f"ds1214_moe_grouped_w2_mxfp4_{wm}", **gw2_blk_kw,
             )
             if need_mxfp4_grouped
             else None
@@ -1611,7 +1611,7 @@ class DeepSeekV41Flash1214Runner:
             emit_sm120_moe_grouped_w2_reduce_cuda(
                 weight_kind="mxfp4", out_mode=wm, w_scale_row_block=1,
                 epilogue="hc_post_blk64", hc_mult=cfg.hc_mult,
-                kernel_name=f"ds1214_moe_grouped_w2_mxfp4_{wm}_hc", **gw2_blk_kw, **sub4_tma_kw,
+                kernel_name=f"ds1214_moe_grouped_w2_mxfp4_{wm}_hc", **gw2_blk_kw,
             )
             if (need_mxfp4_grouped and plan_has_w2_hc)
             else None
@@ -1640,7 +1640,7 @@ class DeepSeekV41Flash1214Runner:
                 "fwht64_act": self.use_fwht64,
                 "kernel_name": f"ds1214_moe_grouped_w13_{codec_tag}{fwht_tag}{copack_tag}{blk_tag}",
                 **gw13_blk_kw,
-                **sub4_tma_kw,
+                **(sub4_tma_kw if bulk_copacked else {}),
             }
             if accepts_copacked_w13:
                 gw13_sub4_kw["copacked"] = bulk_copacked
@@ -1651,7 +1651,7 @@ class DeepSeekV41Flash1214Runner:
                 "fwht64_act": self.use_fwht64,
                 "kernel_name": f"ds1214_moe_grouped_w2_{codec_tag}{fwht_tag}{copack_tag}_{wm}",
                 **gw2_blk_kw,
-                **sub4_tma_kw,
+                **(sub4_tma_kw if bulk_copacked else {}),
             }
             if accepts_copacked_w2:
                 gw2_sub4_kw["copacked"] = bulk_copacked
@@ -1675,7 +1675,7 @@ class DeepSeekV41Flash1214Runner:
                 "fwht64_act": self.use_fwht64,
                 "kernel_name": f"ds1214_moe_grouped_w13_prot_{self.layer0_mode}{fwht_tag}{prot_copack_tag}{blk_tag}",
                 **gw13_blk_kw,
-                **sub4_tma_kw,
+                **(sub4_tma_kw if prot_copacked else {}),
             }
             if accepts_copacked_w13:
                 gw13_prot_kw["copacked"] = prot_copacked
@@ -1686,7 +1686,7 @@ class DeepSeekV41Flash1214Runner:
                 "fwht64_act": self.use_fwht64,
                 "kernel_name": f"ds1214_moe_grouped_w2_prot_{self.layer0_mode}{fwht_tag}{prot_copack_tag}_{wm}",
                 **gw2_blk_kw,
-                **sub4_tma_kw,
+                **(sub4_tma_kw if prot_copacked else {}),
             }
             if accepts_copacked_w2:
                 gw2_prot_kw["copacked"] = prot_copacked

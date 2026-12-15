@@ -1356,26 +1356,26 @@ class DSparkSpeculativeEngine:
                 "swiglu_limit": cfg.swiglu_limit,
                 "w_scale_row_block": FP8_BLOCK_SIZE,
                 "bm": 16,
-                **sh_tma_kw,
             }
             if eff_blk64:
                 sh_w13_kw["act_mode"] = "blk64_i8"
                 sh_w13_kw["out_mode"] = "blk64_i8"
             shared_w13_swiglu = _get_or_compile(
                 "dspark_shared_w13_swiglu",
-                None if (eff_blk64 or sh_tma_kw) else _lookup_external_kernel(swar_ops, "shared_w13_swiglu"),
+                None if eff_blk64 else _lookup_external_kernel(swar_ops, "shared_w13_swiglu"),
                 lambda: emit_sm120_moe_fused_w13_swiglu_cuda(**sh_w13_kw),
                 is_i8_wire=True,
             )
             moe_grouped_w2_hc: Sm120CompiledKernel | None = None
             if mtp_weight_mode == "sm120_sub4":
                 assert mtp_sub4_codec_expr is not None
+                sub4_eff_tma_kw: dict[str, Any] = sub4_tma_kw if mtp_sub4_copacked else {}
                 gw13_kw: dict[str, Any] = {
                     "weight_kind": "sub4",
                     "weight_codec": mtp_sub4_codec_expr,
                     "swiglu_limit": cfg.swiglu_limit,
                     "fwht64_act": mtp_fwht64,
-                    **sub4_tma_kw,
+                    **sub4_eff_tma_kw,
                 }
                 if eff_blk64:
                     gw13_kw["act_mode"] = "blk64_i8"
@@ -1387,7 +1387,7 @@ class DSparkSpeculativeEngine:
                     "weight_codec": mtp_sub4_codec_expr,
                     "out_mode": wm,
                     "fwht64_act": mtp_fwht64,
-                    **sub4_tma_kw,
+                    **sub4_eff_tma_kw,
                 }
                 if eff_blk64:
                     gw2_kw["act_mode"] = "blk64_i8"
@@ -1420,7 +1420,6 @@ class DSparkSpeculativeEngine:
                     "weight_kind": "mxfp4",
                     "swiglu_limit": cfg.swiglu_limit,
                     "w_scale_row_block": 1,
-                    **sub4_tma_kw,
                 }
                 if eff_blk64:
                     gw13_fp4_kw["act_mode"] = "blk64_i8"
@@ -1429,7 +1428,6 @@ class DSparkSpeculativeEngine:
                     "weight_kind": "mxfp4",
                     "out_mode": wm,
                     "w_scale_row_block": 1,
-                    **sub4_tma_kw,
                 }
                 if eff_blk64:
                     gw2_fp4_kw["act_mode"] = "blk64_i8"
