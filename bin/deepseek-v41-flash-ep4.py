@@ -359,21 +359,38 @@ def _get_window_topk_idxs(
         )
         idxs = torch.where(idxs > start_pos, -1, idxs).unsqueeze(0)
     else:
-        rows: list[list[int]] = []
-        for t in range(seqlen):
-            pos = start_pos + t
-            lo = max(0, pos - window_size + 1)
-            row: list[int] = []
-            for p in range(lo, pos + 1):
-                if p < start_pos:
-                    row.append(p % window_size)
-                else:
-                    row.append(window_size + (p - start_pos))
-            while len(row) < window_size:
-                row.append(-1)
-            rows.append(row)
-        idxs = torch.tensor(rows, dtype=torch.int32, device=device)
+        pos = torch.arange(start_pos, start_pos + seqlen, device=device, dtype=torch.int32).unsqueeze(1)
+        lo = (pos - (window_size - 1)).clamp(min=0)
+        p = lo + torch.arange(window_size, device=device, dtype=torch.int32).unsqueeze(0)
+        in_ring = torch.remainder(p, window_size)
+        in_new = window_size + (p - start_pos)
+        idxs = torch.where(p > pos, -1, torch.where(p < start_pos, in_ring, in_new))
     return idxs.to(torch.int32).unsqueeze(0).expand(bsz, -1, -1).contiguous()
+
+
+_EMIT_GROUPED_W13_HAS_COPACKED: bool = "copacked" in inspect.signature(emit_sm120_moe_grouped_w13_swiglu_cuda).parameters
+_EMIT_GROUPED_W2_HAS_COPACKED: bool = "copacked" in inspect.signature(emit_sm120_moe_grouped_w2_reduce_cuda).parameters
+_DEC_SCRATCH_MAX_M: int = 16
+
+
+def _cache_slab_has_copack(cache: Any, *, protected: bool = False) -> bool:
+    """Safely inspect whether a MoE cache's VRAM slabs expose the ``copacked_64x64_v1`` ``'copack'`` stream."""
+    layers = getattr(cache, "layers", ())
+    for li in layers:
+        is_prot = bool(cache.is_layer_protected(li)) if hasattr(cache, "is_layer_protected") else False
+        if is_prot != bool(protected):
+            continue
+        try:
+            slab = cache.get_gpu_slab_info(li)
+        except Exception:
+            continue
+        if getattr(slab, "weight_mode", "") != "sm120_sub4":
+            return False
+        w1_ptrs = getattr(slab, "w1_stream_ptrs", None)
+        if isinstance(w1_ptrs, dict) and "copack" in w1_ptrs:
+            return True
+        return False
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -531,6 +548,8 @@ class _Sm120DeviceKernelSuite:
         protected_codec_expr: Any | None = None,
         layer0_mode: Literal["mxfp4_native", "lut3b", "same"] = "mxfp4_native",
         fwht64_act: bool = False,
+        sub4_copacked: bool = False,
+        protected_copacked: bool = False,
         dim: int = 5120,
         swiglu_limit: float = 10.0,
         norm_eps: float = 1e-6,
@@ -619,44 +638,58 @@ class _Sm120DeviceKernelSuite:
                 "grouped_w2_reduce_mxfp4_i8",
                 emit_sm120_moe_grouped_w2_reduce_cuda(weight_kind="mxfp4", out_mode="i8"),
             )
+        self.sub4_copacked: bool = bool(
+            sub4_copacked and _EMIT_GROUPED_W13_HAS_COPACKED and _EMIT_GROUPED_W2_HAS_COPACKED
+        )
+        self.protected_copacked: bool = bool(
+            protected_copacked and _EMIT_GROUPED_W13_HAS_COPACKED and _EMIT_GROUPED_W2_HAS_COPACKED
+        )
         if weight_mode == "sm120_sub4":
             if sub4_codec_expr is None:
                 raise ValueError("sub4_codec_expr is required when weight_mode='sm120_sub4'")
+            sub4_cp_kw: dict[str, Any] = {"copacked": True} if self.sub4_copacked else {}
+            cp_tag = "_copack" if self.sub4_copacked else ""
             self.grouped_w13_sub4 = _compile_and_audit(
-                "grouped_w13_swiglu_sub4",
+                f"grouped_w13_swiglu_sub4{cp_tag}",
                 emit_sm120_moe_grouped_w13_swiglu_cuda(
                     weight_kind="sub4",
                     weight_codec=sub4_codec_expr,
                     swiglu_limit=swiglu_limit,
                     fwht64_act=bool(fwht64_act),
+                    **sub4_cp_kw,
                 ),
             )
             self.grouped_w2_sub4 = _compile_and_audit(
-                "grouped_w2_reduce_sub4_i8",
+                f"grouped_w2_reduce_sub4_i8{cp_tag}",
                 emit_sm120_moe_grouped_w2_reduce_cuda(
                     weight_kind="sub4",
                     weight_codec=sub4_codec_expr,
                     out_mode="i8",
                     fwht64_act=bool(fwht64_act),
+                    **sub4_cp_kw,
                 ),
             )
             if protected_codec_expr is not None:
+                prot_cp_kw: dict[str, Any] = {"copacked": True} if self.protected_copacked else {}
+                pcp_tag = "_copack" if self.protected_copacked else ""
                 self.grouped_w13_prot = _compile_and_audit(
-                    "grouped_w13_swiglu_prot",
+                    f"grouped_w13_swiglu_prot{pcp_tag}",
                     emit_sm120_moe_grouped_w13_swiglu_cuda(
                         weight_kind="sub4",
                         weight_codec=protected_codec_expr,
                         swiglu_limit=swiglu_limit,
                         fwht64_act=bool(fwht64_act),
+                        **prot_cp_kw,
                     ),
                 )
                 self.grouped_w2_prot = _compile_and_audit(
-                    "grouped_w2_reduce_prot_i8",
+                    f"grouped_w2_reduce_prot_i8{pcp_tag}",
                     emit_sm120_moe_grouped_w2_reduce_cuda(
                         weight_kind="sub4",
                         weight_codec=protected_codec_expr,
                         out_mode="i8",
                         fwht64_act=bool(fwht64_act),
+                        **prot_cp_kw,
                     ),
                 )
 
@@ -1094,12 +1127,12 @@ class _RankMoEExecutor:
         self.zero_sync_layers: int = 0
         self.last_active_by_layer: dict[int, tuple[int, ...]] = {}
 
-        # Pre-allocated M=1 decode scratch buffers (zero alloc in steady-state decode & CUDA Graphs).
+        # Pre-allocated M<=16 decode scratch buffers (zero alloc in M=1 decode, M=6 DSpark verify & CUDA Graphs).
         with allow_compiler_frontend("deepseek_ep4.rank_scratch"), torch.cuda.device(self.device):
-            self._m1_mid_i8 = torch.empty((1, self.topk, self.moe_inter_dim), dtype=torch.int8, device=self.device)
-            self._m1_mid_sc = torch.empty((1, self.topk), dtype=torch.float32, device=self.device)
-            self._m1_out_i8 = torch.empty((1, self.hidden_dim), dtype=torch.int8, device=self.device)
-            self._m1_out_sc = torch.empty((1,), dtype=torch.float32, device=self.device)
+            self._dec_mid_i8 = torch.empty((_DEC_SCRATCH_MAX_M, self.topk, self.moe_inter_dim), dtype=torch.int8, device=self.device)
+            self._dec_mid_sc = torch.empty((_DEC_SCRATCH_MAX_M, self.topk), dtype=torch.float32, device=self.device)
+            self._dec_out_i8 = torch.empty((_DEC_SCRATCH_MAX_M, self.hidden_dim), dtype=torch.int8, device=self.device)
+            self._dec_out_sc = torch.empty((_DEC_SCRATCH_MAX_M,), dtype=torch.float32, device=self.device)
 
     def reset_counters(self) -> None:
         self.experts_executed = 0
@@ -1159,7 +1192,8 @@ class _RankMoEExecutor:
             slab = routing.slab
             k_w13, k_w2 = self.kernels.grouped_moe_kernels_for_slab(slab)
             m_tok = int(x_i8.size(0))
-            use_m1 = (m_tok == 1 and int(topk_indices.size(1)) == self.topk and out_i8 is None and out_sc is None)
+            use_dec_mid = (m_tok <= _DEC_SCRATCH_MAX_M and int(topk_indices.size(1)) == self.topk)
+            use_dec_out = (use_dec_mid and out_i8 is None and out_sc is None)
 
             ws = self.kernels.workspace if workspace is None else workspace
             s1 = (0x51A9C301 ^ ((layer * 0x9E3779B9) & 0xFFFFFFFF) ^ (self.rank * 0x85EBCA6B)) & 0xFFFFFFFF if prng_seed is None else (prng_seed & 0xFFFFFFFF)
@@ -1177,8 +1211,8 @@ class _RankMoEExecutor:
                 rank_expert_end=self.expert_hi,
                 prng_seed=s1,
                 workspace=ws,
-                out=self._m1_mid_i8 if use_m1 else None,
-                out_scale=self._m1_mid_sc if use_m1 else None,
+                out=self._dec_mid_i8[:m_tok] if use_dec_mid else None,
+                out_scale=self._dec_mid_sc[:m_tok] if use_dec_mid else None,
             )
             y_i8, y_sc = run_sm120_moe_grouped_w2_reduce(
                 k_w2,
@@ -1196,8 +1230,8 @@ class _RankMoEExecutor:
                 shared_scale=shared_scale,
                 prng_seed=s2,
                 workspace=ws,
-                out=self._m1_out_i8 if use_m1 else out_i8,
-                out_scale=self._m1_out_sc if use_m1 else out_sc,
+                out=self._dec_out_i8[:m_tok] if use_dec_out else out_i8,
+                out_scale=self._dec_out_sc[:m_tok] if use_dec_out else out_sc,
             )
             if not routing.all_range_resident and not torch.cuda.is_current_stream_capturing():
                 self.cache.mark_compute_submitted(st)
@@ -1322,6 +1356,8 @@ class DeepSeekV41FlashEp4Worker:
                         protected_codec_expr=cache.protected_codec_expr,
                         layer0_mode=layer0_mode,
                         fwht64_act=cache.uses_fwht64,
+                        sub4_copacked=_cache_slab_has_copack(cache, protected=False),
+                        protected_copacked=_cache_slab_has_copack(cache, protected=True),
                         dim=self.transport.hidden_dim,
                         swiglu_limit=swiglu_limit,
                         n_activated_experts=self.transport.topk,
@@ -1377,29 +1413,29 @@ class DeepSeekV41FlashEp4Worker:
     @torch.inference_mode()
     def _handle_dispatch(
         self, pkt: Ep4WorkerDispatchPacket
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, float, torch.cuda.Event | None]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, float, torch.cuda.Event | None, torch.cuda.Stream | None]:
         if self.transport_only:
-            return None, None, 0.0, None
+            return None, None, 0.0, None, None
         t0 = time.perf_counter()
         m = pkt.m_tokens
         if m > self._rx_cap:
             self._ensure_rx_bufs(m)
 
-        # Fast CPU inspection of pinned topk_indices (zero GPU sync, zero NumPy!) to know active ranks & IDs.
-        n_idx = m * pkt.topk
-        if n_idx <= 64:
-            raw_ids = tuple((ctypes.c_int32 * n_idx).from_address(int(pkt.topk_indices_pin.data_ptr())))
+        # Use C-prescanned rank expert IDs directly when available (zero Python unpacking on hot path).
+        if pkt.rank2_eids is not None and pkt.rank3_eids is not None:
+            eids2: Sequence[int] = pkt.rank2_eids
+            eids3: Sequence[int] = pkt.rank3_eids
         else:
             raw_ids = pkt.topk_indices_pin.reshape(-1).tolist()
-        lo2, hi2 = self.topology.range_for_rank(2)
-        lo3, hi3 = self.topology.range_for_rank(3)
-        eids2 = [e for e in raw_ids if lo2 <= e < hi2]
-        eids3 = [e for e in raw_ids if lo3 <= e < hi3]
+            lo2, hi2 = self.topology.range_for_rank(2)
+            lo3, hi3 = self.topology.range_for_rank(3)
+            eids2 = [e for e in raw_ids if lo2 <= e < hi2]
+            eids3 = [e for e in raw_ids if lo3 <= e < hi3]
 
         if not eids2 and not eids3:
-            return None, None, (time.perf_counter() - t0) * 1000.0, None
+            return None, None, (time.perf_counter() - t0) * 1000.0, None, None
 
-        def _launch_rank(rank: int, st: torch.cuda.Stream, ev: torch.cuda.Event, active_ids: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
+        def _launch_rank(rank: int, st: torch.cuda.Stream, ev: torch.cuda.Event, active_ids: Sequence[int]) -> tuple[torch.Tensor, torch.Tensor]:
             ex = self.executors[rank]
             bx, bsc, bidx, bw = self._rx_bufs[rank]
             with allow_compiler_frontend("deepseek_ep4.worker_rank"), torch.cuda.device(ex.device), torch.cuda.stream(st):
@@ -1434,10 +1470,13 @@ class DeepSeekV41FlashEp4Worker:
         y3_pair: tuple[torch.Tensor, torch.Tensor] | None = None
 
         if eids2 and eids3:
-            c2, c3 = self.caches[2], self.caches[3]
+            ex2, ex3 = self.executors[2], self.executors[3]
             both_vram = (
-                all(c2.is_expert_in_vram(pkt.layer, e) for e in eids2)
-                and all(c3.is_expert_in_vram(pkt.layer, e) for e in eids3)
+                (ex2.is_layer_vram_resident(pkt.layer) and ex3.is_layer_vram_resident(pkt.layer))
+                or (
+                    all(ex2.cache.is_expert_in_vram(pkt.layer, e) for e in eids2)
+                    and all(ex3.cache.is_expert_in_vram(pkt.layer, e) for e in eids3)
+                )
             )
             if both_vram:
                 # Zero-sync dual-GPU launch directly from main thread (no thread wakeup latency!).
@@ -1453,9 +1492,9 @@ class DeepSeekV41FlashEp4Worker:
             y3_pair = _launch_rank(3, self._st3, self._ev_done3, eids3)
 
         if y2_pair is not None and y3_pair is None:
-            return y2_pair[0], y2_pair[1], (time.perf_counter() - t0) * 1000.0, self._ev_done2
+            return y2_pair[0], y2_pair[1], (time.perf_counter() - t0) * 1000.0, self._ev_done2, self._st2
         if y3_pair is not None and y2_pair is None:
-            return y3_pair[0], y3_pair[1], (time.perf_counter() - t0) * 1000.0, self._ev_done3
+            return y3_pair[0], y3_pair[1], (time.perf_counter() - t0) * 1000.0, self._ev_done3, self._st3
 
         assert y2_pair is not None and y3_pair is not None and self._p2p_y3_on_2 is not None
         y2_i8, y2_sc = y2_pair
@@ -1470,7 +1509,7 @@ class DeepSeekV41FlashEp4Worker:
             y3_on_2_sc.copy_(y3_sc, non_blocking=True)
             self.kernels[2].residual_add_i8(y2_i8, y2_sc, y3_on_2_i8, y3_on_2_sc, inplace=True, prng_seed=comb_seed)
             self._ev_done2.record(self._st2)
-        return y2_i8, y2_sc, (time.perf_counter() - t0) * 1000.0, self._ev_done2
+        return y2_i8, y2_sc, (time.perf_counter() - t0) * 1000.0, self._ev_done2, self._st2
 
     def _stats_snapshot(self) -> dict[str, Any]:
         audit_all: dict[str, dict[str, int]] = {}
@@ -1946,11 +1985,13 @@ class DeepSeekV41FlashEp4Coordinator:
         with torch.cuda.device(self.dev0):
             self._ev_head_done = torch.cuda.Event(enable_timing=False)
 
-        # Pre-allocated M=1 static decode buffers & CUDA Graphs.
+        # Pre-allocated M<=16 static decode buffers & CUDA Graphs.
         self._m1_slot_buf: dict[torch.device, torch.Tensor] = {}
         self._m1_cslot_buf: dict[torch.device, torch.Tensor] = {}
         self._win_ring_buf: dict[torch.device, torch.Tensor] = {}
         self._m1_peer_p2p: dict[torch.device, dict[str, torch.Tensor]] = {}
+        self._dec_bufs: dict[torch.device, dict[str, torch.Tensor]] = {}
+        self._step_win_topk_by_dev: dict[torch.device, torch.Tensor] = {}
         self._m1_idx_pin: torch.Tensor | None = None
         self._moe_graphs: dict[tuple[int, int], _LayerMoeCudaGraph] = {}
         self._head_graph: tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
@@ -2023,6 +2064,8 @@ class DeepSeekV41FlashEp4Coordinator:
                         protected_codec_expr=getattr(cache, "protected_codec_expr", None),
                         layer0_mode=self.layer0_mode,
                         fwht64_act=bool(getattr(cache, "uses_fwht64", self.use_fwht64)),
+                        sub4_copacked=_cache_slab_has_copack(cache, protected=False),
+                        protected_copacked=_cache_slab_has_copack(cache, protected=True),
                         dim=self.cfg.dim,
                         swiglu_limit=self.cfg.swiglu_limit,
                         norm_eps=self.cfg.norm_eps,
@@ -2152,7 +2195,13 @@ class DeepSeekV41FlashEp4Coordinator:
 
     def _alloc_m1_buffers(self) -> None:
         cfg = self.cfg
-        self._m1_idx_pin = torch.empty((1, cfg.n_activated_experts), dtype=torch.int32, pin_memory=True)
+        mmax = _DEC_SCRATCH_MAX_M
+        n_h_loc = (cfg.n_heads // 2) if self.tp2_attn else cfg.n_heads
+        o_g_loc = (cfg.o_groups // 2) if self.tp2_attn else cfg.o_groups
+        sh_inter_loc = (cfg.moe_inter_dim // 2) if self.dense_tp2 else cfg.moe_inter_dim
+        kv_cat_cap = cfg.window_size + self.max_seq_len + mmax
+        topk_cat_cap = cfg.window_size + cfg.index_topk + mmax
+        self._m1_idx_pin = torch.empty((mmax, cfg.n_activated_experts), dtype=torch.int32, pin_memory=True)
         for dev in self.devices:
             with torch.cuda.device(dev):
                 self._m1_slot_buf[dev] = torch.zeros((1,), dtype=torch.int32, device=dev)
@@ -2160,16 +2209,58 @@ class DeepSeekV41FlashEp4Coordinator:
                 r0 = torch.arange(cfg.window_size, dtype=torch.int32, device=dev)
                 self._win_ring_buf[dev] = torch.cat([r0, r0], dim=0).view(1, 1, 2 * cfg.window_size).contiguous()
                 self._m1_peer_p2p[dev] = {
-                    "x_i8": torch.empty((1, cfg.dim), dtype=torch.int8, device=dev),
-                    "x_sc": torch.empty((1,), dtype=torch.float32, device=dev),
-                    "idx": torch.empty((1, cfg.n_activated_experts), dtype=torch.int32, device=dev),
-                    "w": torch.empty((1, cfg.n_activated_experts), dtype=torch.float32, device=dev),
-                    "qr_i8": torch.empty((1, cfg.q_lora_rank), dtype=torch.int8, device=dev),
-                    "qr_sc": torch.empty((1,), dtype=torch.float32, device=dev),
-                    "y_i8": torch.empty((1, cfg.dim), dtype=torch.int8, device=dev),
-                    "y_sc": torch.empty((1,), dtype=torch.float32, device=dev),
-                    "y_attn_i8": torch.empty((1, cfg.dim), dtype=torch.int8, device=dev),
-                    "y_attn_sc": torch.empty((1,), dtype=torch.float32, device=dev),
+                    "x_i8": torch.empty((mmax, cfg.dim), dtype=torch.int8, device=dev),
+                    "x_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "idx": torch.empty((mmax, cfg.n_activated_experts), dtype=torch.int32, device=dev),
+                    "w": torch.empty((mmax, cfg.n_activated_experts), dtype=torch.float32, device=dev),
+                    "qr_i8": torch.empty((mmax, cfg.q_lora_rank), dtype=torch.int8, device=dev),
+                    "qr_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "y_i8": torch.empty((mmax, cfg.dim), dtype=torch.int8, device=dev),
+                    "y_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "y_attn_i8": torch.empty((mmax, cfg.dim), dtype=torch.int8, device=dev),
+                    "y_attn_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "topk": torch.empty((1, mmax, topk_cat_cap), dtype=torch.int32, device=dev),
+                    "n_fp4": torch.empty((1, mmax, cfg.head_dim // 2), dtype=torch.uint8, device=dev),
+                    "n_sf": torch.empty((1, mmax, cfg.head_dim // 16), dtype=torch.uint8, device=dev),
+                    "n_gs": torch.empty((1, mmax), dtype=torch.float32, device=dev),
+                }
+                self._dec_bufs[dev] = {
+                    "hc_x_i8": torch.empty((1, mmax, cfg.dim), dtype=torch.int8, device=dev),
+                    "hc_x_sc": torch.empty((1, mmax), dtype=torch.float32, device=dev),
+                    "hc_pre_a": torch.empty((1, mmax, cfg.hc_mult), dtype=torch.float32, device=dev),
+                    "hc_pre_b": torch.empty((1, mmax, cfg.hc_mult), dtype=torch.float32, device=dev),
+                    "hc_post": torch.empty((1, mmax, cfg.hc_mult), dtype=torch.float32, device=dev),
+                    "hc_comb": torch.empty((1, mmax, cfg.hc_mult, cfg.hc_mult), dtype=torch.float32, device=dev),
+                    "qr_i8": torch.empty((mmax, cfg.q_lora_rank), dtype=torch.int8, device=dev),
+                    "qr_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "qr_norm_i8": torch.empty((mmax, cfg.q_lora_rank), dtype=torch.int8, device=dev),
+                    "qr_norm_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "kv_raw_i8": torch.empty((mmax, cfg.head_dim), dtype=torch.int8, device=dev),
+                    "kv_raw_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "q_i8": torch.empty((mmax, n_h_loc * cfg.head_dim), dtype=torch.int8, device=dev),
+                    "q_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "q_rope_i8": torch.empty((1, mmax, n_h_loc, cfg.head_dim), dtype=torch.int8, device=dev),
+                    "q_rope_sc": torch.empty((1, mmax, n_h_loc), dtype=torch.float32, device=dev),
+                    "attn_o_i8": torch.empty((1, mmax, n_h_loc, cfg.head_dim), dtype=torch.int8, device=dev),
+                    "attn_o_sc": torch.empty((1, mmax), dtype=torch.float32, device=dev),
+                    "wo_a_i8": torch.empty((mmax, o_g_loc * cfg.o_lora_rank), dtype=torch.int8, device=dev),
+                    "wo_a_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "wo_b_i8": torch.empty((mmax, cfg.dim), dtype=torch.int8, device=dev),
+                    "wo_b_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "kv_cat_fp4": torch.empty((1, kv_cat_cap, cfg.head_dim // 2), dtype=torch.uint8, device=dev),
+                    "kv_cat_sf": torch.empty((1, kv_cat_cap, cfg.head_dim // 16), dtype=torch.uint8, device=dev),
+                    "kv_cat_gs": torch.empty((1, kv_cat_cap), dtype=torch.float32, device=dev),
+                    "topk_cat": torch.empty((1, mmax, topk_cat_cap), dtype=torch.int32, device=dev),
+                    "router_idx": torch.empty((mmax, cfg.n_activated_experts), dtype=torch.int32, device=dev),
+                    "router_w": torch.empty((mmax, cfg.n_activated_experts), dtype=torch.float32, device=dev),
+                    "sh_mid_i8": torch.empty((mmax, sh_inter_loc), dtype=torch.int8, device=dev),
+                    "sh_mid_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "sh_out_i8": torch.empty((mmax, cfg.dim), dtype=torch.int8, device=dev),
+                    "sh_out_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
+                    "comb_xq": torch.empty((mmax, 3, cfg.dim), dtype=torch.int8, device=dev),
+                    "comb_xsc": torch.empty((mmax, 3), dtype=torch.float32, device=dev),
+                    "comb_out_q": torch.empty((mmax, cfg.dim), dtype=torch.int8, device=dev),
+                    "comb_out_sc": torch.empty((mmax,), dtype=torch.float32, device=dev),
                 }
 
     def _required_non_expert_keys(self) -> list[str]:
@@ -2636,25 +2727,41 @@ class DeepSeekV41FlashEp4Coordinator:
     def snapshot_decode_state(self, start_pos: int, max_draft_len: int) -> dict[str, Any]:
         """O(1) snapshot of window KV ring slots that a speculative verify step may overwrite."""
         win = self.cfg.window_size
-        slots = sorted({(start_pos + t) % win for t in range(max_draft_len + 1)})
+        count = min(win, max_draft_len + 1)
+        s0 = start_pos % win
+        contiguous = (s0 + count <= win)
+        if contiguous:
+            slices: tuple[tuple[int, int], ...] = ((s0, s0 + count),)
+        else:
+            rem = (s0 + count) - win
+            slices = ((s0, win), (0, rem))
         layer_snaps: dict[int, Any] = {}
         with allow_compiler_frontend("deepseek_ep4.snapshot"):
             for lid, lw in self.layers.items():
-                own_rec = (
-                    slots,
-                    lw.window_kv_nvfp4.fp4[:, slots].clone(),
-                    lw.window_kv_nvfp4.sf[:, slots].clone(),
-                    lw.window_kv_nvfp4.gs[:, slots].clone(),
-                )
-                peer_rec = None
-                if lw.tp2_peer is not None and lw.tp2_peer.window_kv_nvfp4 is not None:
-                    peer_rec = (
-                        lw.tp2_peer.window_kv_nvfp4.fp4[:, slots].clone(),
-                        lw.tp2_peer.window_kv_nvfp4.sf[:, slots].clone(),
-                        lw.tp2_peer.window_kv_nvfp4.gs[:, slots].clone(),
+                own_parts = tuple(
+                    (
+                        a,
+                        b,
+                        lw.window_kv_nvfp4.fp4[:, a:b].clone(),
+                        lw.window_kv_nvfp4.sf[:, a:b].clone(),
+                        lw.window_kv_nvfp4.gs[:, a:b].clone(),
                     )
-                layer_snaps[lid] = (own_rec, peer_rec)
-        return {"layers": layer_snaps, "start_pos": int(start_pos)}
+                    for a, b in slices
+                )
+                peer_parts = None
+                if lw.tp2_peer is not None and lw.tp2_peer.window_kv_nvfp4 is not None:
+                    peer_parts = tuple(
+                        (
+                            a,
+                            b,
+                            lw.tp2_peer.window_kv_nvfp4.fp4[:, a:b].clone(),
+                            lw.tp2_peer.window_kv_nvfp4.sf[:, a:b].clone(),
+                            lw.tp2_peer.window_kv_nvfp4.gs[:, a:b].clone(),
+                        )
+                        for a, b in slices
+                    )
+                layer_snaps[lid] = (own_parts, peer_parts)
+        return {"layers": layer_snaps, "start_pos": int(start_pos), "s0": s0, "count": count}
 
     def rollback_verify_rejected(
         self,
@@ -2664,29 +2771,42 @@ class DeepSeekV41FlashEp4Coordinator:
         n_accepted_draft: int,
         verify_seqlen: int,
     ) -> None:
-        """Restore exact pre-verify state for rejected draft tokens."""
+        """Restore exact pre-verify state for rejected draft tokens (contiguous slice copies)."""
         if n_accepted_draft + 1 >= verify_seqlen:
             for lw in self.layers.values():
                 if lw.compressor is not None:
                     lw.compressor.step_snapshots = None
             return
         win = self.cfg.window_size
-        rejected_slots = {(start_pos + t) % win for t in range(n_accepted_draft + 1, verify_seqlen)}
+        rej_start_off = n_accepted_draft + 1
+        rej_len = verify_seqlen - rej_start_off
         layer_snaps = snap["layers"]
         with allow_compiler_frontend("deepseek_ep4.rollback"):
             for lid, lw in self.layers.items():
-                own_rec, peer_rec = layer_snaps[lid]
-                slots = own_rec[0]
-                slot_to_pos = {s: i for i, s in enumerate(slots)}
-                for rs in rejected_slots:
-                    si = slot_to_pos[rs]
-                    lw.window_kv_nvfp4.fp4[:, rs] = own_rec[1][:, si]
-                    lw.window_kv_nvfp4.sf[:, rs] = own_rec[2][:, si]
-                    lw.window_kv_nvfp4.gs[:, rs] = own_rec[3][:, si]
-                    if peer_rec is not None and lw.tp2_peer is not None and lw.tp2_peer.window_kv_nvfp4 is not None:
-                        lw.tp2_peer.window_kv_nvfp4.fp4[:, rs] = peer_rec[0][:, si]
-                        lw.tp2_peer.window_kv_nvfp4.sf[:, rs] = peer_rec[1][:, si]
-                        lw.tp2_peer.window_kv_nvfp4.gs[:, rs] = peer_rec[2][:, si]
+                own_parts, peer_parts = layer_snaps[lid]
+                # Map rejected token offsets [rej_start_off, verify_seqlen) onto snapshot slices.
+                r_off = rej_start_off
+                rem_rej = rej_len
+                part_base = 0
+                for idx_p, (a, b, fp4_s, sf_s, gs_s) in enumerate(own_parts):
+                    plen = b - a
+                    p_end = part_base + plen
+                    lo = max(r_off, part_base)
+                    hi = min(r_off + rem_rej, p_end)
+                    if hi > lo:
+                        rel_lo = lo - part_base
+                        rel_hi = hi - part_base
+                        dst_lo = a + rel_lo
+                        dst_hi = a + rel_hi
+                        lw.window_kv_nvfp4.fp4[:, dst_lo:dst_hi].copy_(fp4_s[:, rel_lo:rel_hi])
+                        lw.window_kv_nvfp4.sf[:, dst_lo:dst_hi].copy_(sf_s[:, rel_lo:rel_hi])
+                        lw.window_kv_nvfp4.gs[:, dst_lo:dst_hi].copy_(gs_s[:, rel_lo:rel_hi])
+                        if peer_parts is not None and lw.tp2_peer is not None and lw.tp2_peer.window_kv_nvfp4 is not None:
+                            _pa, _pb, p_fp4_s, p_sf_s, p_gs_s = peer_parts[idx_p]
+                            lw.tp2_peer.window_kv_nvfp4.fp4[:, dst_lo:dst_hi].copy_(p_fp4_s[:, rel_lo:rel_hi])
+                            lw.tp2_peer.window_kv_nvfp4.sf[:, dst_lo:dst_hi].copy_(p_sf_s[:, rel_lo:rel_hi])
+                            lw.tp2_peer.window_kv_nvfp4.gs[:, dst_lo:dst_hi].copy_(p_gs_s[:, rel_lo:rel_hi])
+                    part_base = p_end
                 if lw.compressor is not None and lw.compressor.step_snapshots is not None:
                     xi8_s, xsc_s = lw.compressor.step_snapshots[n_accepted_draft]
                     assert lw.compressor.x_buf_i8 is not None and lw.compressor.x_buf_sc is not None
@@ -3013,24 +3133,56 @@ class DeepSeekV41FlashEp4Coordinator:
         assert ks.swar_rmsnorm_q_i8 is not None and ks.q_rope_512 is not None
         assert ks.kv_norm_rope_nvfp4 is not None and ks.nvfp4_sparse_attn_i8 is not None
 
+        use_dec = (bsz == 1 and rows <= _DEC_SCRATCH_MAX_M)
+        db = self._dec_bufs[lw.device] if use_dec else None
         x_2d = x_i8.reshape(rows, cfg.dim)
         x_sc_1d = x_sc.reshape(rows)
 
         with torch.cuda.device(lw.device):
-            # 1. wq_a (i8->i8) -> q_norm (i8->i8) & wkv (i8->i8) -> kv_norm_rope_nvfp4 (ZERO BF16!)
-            qr_i8, qr_sc = ks.mxfp8_i8_to_i8(x_2d, x_sc_1d, lw.wq_a_w, lw.wq_a_s)
-            qr_i8, qr_sc = ks.rmsnorm_i8(ks.swar_rmsnorm_q_i8, qr_i8, qr_sc, lw.q_norm_w, cfg.q_lora_rank)
+            # 1. wq_a (i8->i8) -> q_norm (i8->i8) & wkv (i8->i8) -> kv_norm_rope_nvfp4 (ZERO BF16, zero alloc in decode!)
+            qr_i8, qr_sc = ks.mxfp8_i8_to_i8(
+                x_2d,
+                x_sc_1d,
+                lw.wq_a_w,
+                lw.wq_a_s,
+                out=db["qr_i8"][:rows] if db is not None else None,
+                out_scale=db["qr_sc"][:rows] if db is not None else None,
+            )
+            qr_i8, qr_sc = ks.rmsnorm_i8(
+                ks.swar_rmsnorm_q_i8,
+                qr_i8,
+                qr_sc,
+                lw.q_norm_w,
+                cfg.q_lora_rank,
+                out_q=db["qr_norm_i8"][:rows] if db is not None else None,
+                out_sc=db["qr_norm_sc"][:rows] if db is not None else None,
+            )
 
-            kv_raw_i8, kv_raw_sc = ks.mxfp8_i8_to_i8(x_2d, x_sc_1d, lw.wkv_w, lw.wkv_s)
-            if start_pos > 0 and seqlen == 1 and bsz == 1:
-                if start_pos < win:
-                    topk_idxs = self._win_ring_buf[lw.device][:, :, : start_pos + 1]
+            kv_raw_i8, kv_raw_sc = ks.mxfp8_i8_to_i8(
+                x_2d,
+                x_sc_1d,
+                lw.wkv_w,
+                lw.wkv_s,
+                out=db["kv_raw_i8"][:rows] if db is not None else None,
+                out_scale=db["kv_raw_sc"][:rows] if db is not None else None,
+            )
+            topk_idxs = self._step_win_topk_by_dev.get(lw.device)
+            if topk_idxs is None:
+                if start_pos > 0 and seqlen == 1 and bsz == 1:
+                    if start_pos < win:
+                        topk_idxs = self._win_ring_buf[lw.device][:, :, : start_pos + 1]
+                    else:
+                        oldest = (start_pos % win) + 1
+                        topk_idxs = self._win_ring_buf[lw.device][:, :, oldest : oldest + win]
                 else:
-                    oldest = (start_pos % win) + 1
-                    topk_idxs = self._win_ring_buf[lw.device][:, :, oldest : oldest + win]
-            else:
-                topk_idxs = _get_window_topk_idxs(win, bsz, seqlen, start_pos, lw.device)
+                    topk_idxs = _get_window_topk_idxs(win, bsz, seqlen, start_pos, lw.device)
+                self._step_win_topk_by_dev[lw.device] = topk_idxs
 
+            n_fp4_new: torch.Tensor | None = None
+            n_sf_new: torch.Tensor | None = None
+            n_gs_new: torch.Tensor | None = None
+            win_in_kv_cat = False
+            win_len = win
             if start_pos > 0 and seqlen == 1 and bsz == 1:
                 slot = start_pos % win
                 slot_t = self._m1_slot_buf[lw.device]
@@ -3052,6 +3204,7 @@ class DeepSeekV41FlashEp4Coordinator:
                 win_fp4 = lw.window_kv_nvfp4.fp4[:1]
                 win_sf = lw.window_kv_nvfp4.sf[:1]
                 win_gs = lw.window_kv_nvfp4.gs[:1]
+                win_len = win
                 if lw.tp2_peer is not None and lw.tp2_peer.window_kv_nvfp4 is not None:
                     lw.tp2_peer.window_kv_nvfp4.fp4[:1, slot].copy_(lw.window_kv_nvfp4.fp4[:1, slot], non_blocking=True)
                     lw.tp2_peer.window_kv_nvfp4.sf[:1, slot].copy_(lw.window_kv_nvfp4.sf[:1, slot], non_blocking=True)
@@ -3092,25 +3245,47 @@ class DeepSeekV41FlashEp4Coordinator:
                             dst_kv.gs[:bsz, cutoff:win].copy_(a_gs, non_blocking=nb)
                             dst_kv.gs[:bsz, :cutoff].copy_(b_gs, non_blocking=nb)
                     win_fp4, win_sf, win_gs = n_fp4, n_sf, n_gs
+                    win_len = seqlen
                 else:
-                    win_fp4 = torch.cat([lw.window_kv_nvfp4.fp4[:bsz], n_fp4], dim=1)
-                    win_sf = torch.cat([lw.window_kv_nvfp4.sf[:bsz], n_sf], dim=1)
-                    win_gs = torch.cat([lw.window_kv_nvfp4.gs[:bsz], n_gs], dim=1)
-                    for t in range(seqlen):
-                        slot = (start_pos + t) % win
-                        lw.window_kv_nvfp4.fp4[:bsz, slot].copy_(n_fp4[:, t])
-                        lw.window_kv_nvfp4.sf[:bsz, slot].copy_(n_sf[:, t])
-                        lw.window_kv_nvfp4.gs[:bsz, slot].copy_(n_gs[:, t])
-                        if lw.tp2_peer is not None and lw.tp2_peer.window_kv_nvfp4 is not None:
-                            lw.tp2_peer.window_kv_nvfp4.fp4[:bsz, slot].copy_(n_fp4[:, t], non_blocking=True)
-                            lw.tp2_peer.window_kv_nvfp4.sf[:bsz, slot].copy_(n_sf[:, t], non_blocking=True)
-                            lw.tp2_peer.window_kv_nvfp4.gs[:bsz, slot].copy_(n_gs[:, t], non_blocking=True)
+                    # Decode verify (M > 1): build [old_ring, n_fp4] into pre-allocated kv_cat (0 alloc) + vectorized slice update!
+                    win_len = win + seqlen
+                    n_fp4_new, n_sf_new, n_gs_new = n_fp4, n_sf, n_gs
+                    if db is not None and win_len <= int(db["kv_cat_fp4"].size(1)):
+                        db["kv_cat_fp4"][:1, :win].copy_(lw.window_kv_nvfp4.fp4[:1])
+                        db["kv_cat_fp4"][:1, win:win_len].copy_(n_fp4)
+                        db["kv_cat_sf"][:1, :win].copy_(lw.window_kv_nvfp4.sf[:1])
+                        db["kv_cat_sf"][:1, win:win_len].copy_(n_sf)
+                        db["kv_cat_gs"][:1, :win].copy_(lw.window_kv_nvfp4.gs[:1])
+                        db["kv_cat_gs"][:1, win:win_len].copy_(n_gs)
+                        win_fp4 = db["kv_cat_fp4"][:1, :win_len]
+                        win_sf = db["kv_cat_sf"][:1, :win_len]
+                        win_gs = db["kv_cat_gs"][:1, :win_len]
+                        win_in_kv_cat = True
+                    else:
+                        win_fp4 = torch.cat([lw.window_kv_nvfp4.fp4[:bsz], n_fp4], dim=1)
+                        win_sf = torch.cat([lw.window_kv_nvfp4.sf[:bsz], n_sf], dim=1)
+                        win_gs = torch.cat([lw.window_kv_nvfp4.gs[:bsz], n_gs], dim=1)
+                    s0 = start_pos % win
+                    if s0 + seqlen <= win:
+                        lw.window_kv_nvfp4.fp4[:bsz, s0 : s0 + seqlen].copy_(n_fp4)
+                        lw.window_kv_nvfp4.sf[:bsz, s0 : s0 + seqlen].copy_(n_sf)
+                        lw.window_kv_nvfp4.gs[:bsz, s0 : s0 + seqlen].copy_(n_gs)
+                    else:
+                        n1 = win - s0
+                        n2 = seqlen - n1
+                        lw.window_kv_nvfp4.fp4[:bsz, s0:win].copy_(n_fp4[:, :n1])
+                        lw.window_kv_nvfp4.fp4[:bsz, :n2].copy_(n_fp4[:, n1:])
+                        lw.window_kv_nvfp4.sf[:bsz, s0:win].copy_(n_sf[:, :n1])
+                        lw.window_kv_nvfp4.sf[:bsz, :n2].copy_(n_sf[:, n1:])
+                        lw.window_kv_nvfp4.gs[:bsz, s0:win].copy_(n_gs[:, :n1])
+                        lw.window_kv_nvfp4.gs[:bsz, :n2].copy_(n_gs[:, n1:])
 
             # 2. Optional compressed KV & sparse indexer (100% compiled INT8, ZERO BF16!)
+            compress_len = 0
             if lw.compress_ratio > 0:
                 ratio = lw.compress_ratio
                 compress_len = end_pos // ratio
-                offset = int(win_fp4.size(1))
+                offset = win_len
                 latent_info: tuple[torch.Tensor, torch.Tensor, int, int] | None = None
                 if lw.is_kv_source:
                     latent_info = self._run_compressor_i8(lw, x_i8, x_sc, start_pos)
@@ -3142,21 +3317,38 @@ class DeepSeekV41FlashEp4Coordinator:
                     kv_fp4_cat, kv_sf_cat, kv_gs_cat = win_fp4, win_sf, win_gs
                 else:
                     comp_nv = self._shared_attn.compress_kv_nvfp4_by_dev.get(lw.device)
-                    if comp_nv is not None:
-                        c_fp4_s = comp_nv.fp4[:bsz, :compress_len]
-                        c_sf_s = comp_nv.sf[:bsz, :compress_len]
-                        c_gs_s = comp_nv.gs[:bsz, :compress_len]
-                    else:
+                    if comp_nv is None:
                         assert self._shared_attn.compress_kv_nvfp4 is not None
                         src_nv = self._shared_attn.compress_kv_nvfp4
                         self._sync_dev_to_dev(src_nv.fp4.device, lw.device)
-                        c_fp4_s = src_nv.fp4[:bsz, :compress_len].to(device=lw.device, non_blocking=True)
-                        c_sf_s = src_nv.sf[:bsz, :compress_len].to(device=lw.device, non_blocking=True)
-                        c_gs_s = src_nv.gs[:bsz, :compress_len].to(device=lw.device, non_blocking=True)
-                    kv_fp4_cat = torch.cat([win_fp4, c_fp4_s], dim=1)
-                    kv_sf_cat = torch.cat([win_sf, c_sf_s], dim=1)
-                    kv_gs_cat = torch.cat([win_gs, c_gs_s], dim=1)
-                    topk_idxs = torch.cat([topk_idxs, compress_idxs], dim=-1)
+                        comp_nv = src_nv.to_device(lw.device)
+                        self._shared_attn.compress_kv_nvfp4_by_dev[lw.device] = comp_nv
+                    c_fp4_s = comp_nv.fp4[:bsz, :compress_len]
+                    c_sf_s = comp_nv.sf[:bsz, :compress_len]
+                    c_gs_s = comp_nv.gs[:bsz, :compress_len]
+                    tot_kv = win_len + compress_len
+                    n_wtk = int(topk_idxs.size(-1))
+                    n_ctk = int(compress_idxs.size(-1))
+                    tot_tk = n_wtk + n_ctk
+                    if db is not None and tot_kv <= int(db["kv_cat_fp4"].size(1)) and tot_tk <= int(db["topk_cat"].size(-1)):
+                        if not win_in_kv_cat:
+                            db["kv_cat_fp4"][:1, :win_len].copy_(win_fp4)
+                            db["kv_cat_sf"][:1, :win_len].copy_(win_sf)
+                            db["kv_cat_gs"][:1, :win_len].copy_(win_gs)
+                        db["kv_cat_fp4"][:1, win_len:tot_kv].copy_(c_fp4_s)
+                        db["kv_cat_sf"][:1, win_len:tot_kv].copy_(c_sf_s)
+                        db["kv_cat_gs"][:1, win_len:tot_kv].copy_(c_gs_s)
+                        kv_fp4_cat = db["kv_cat_fp4"][:1, :tot_kv]
+                        kv_sf_cat = db["kv_cat_sf"][:1, :tot_kv]
+                        kv_gs_cat = db["kv_cat_gs"][:1, :tot_kv]
+                        db["topk_cat"][:1, :seqlen, :n_wtk].copy_(topk_idxs)
+                        db["topk_cat"][:1, :seqlen, n_wtk:tot_tk].copy_(compress_idxs)
+                        topk_idxs = db["topk_cat"][:1, :seqlen, :tot_tk]
+                    else:
+                        kv_fp4_cat = torch.cat([win_fp4, c_fp4_s], dim=1)
+                        kv_sf_cat = torch.cat([win_sf, c_sf_s], dim=1)
+                        kv_gs_cat = torch.cat([win_gs, c_gs_s], dim=1)
+                        topk_idxs = torch.cat([topk_idxs, compress_idxs], dim=-1)
             else:
                 kv_fp4_cat, kv_sf_cat, kv_gs_cat = win_fp4, win_sf, win_gs
 
@@ -3185,51 +3377,123 @@ class DeepSeekV41FlashEp4Coordinator:
 
                 half_h = cfg.n_heads // 2
                 half_g = cfg.o_groups // 2
+                pdb = self._dec_bufs[peer_dev] if use_dec else None
+                pp2p = self._m1_peer_p2p[peer_dev]
 
-                # Launch peer GPU half asynchronously (zero stream.synchronize()!)
+                # Launch peer GPU half asynchronously (zero stream.synchronize(), zero full-KV P2P copy!)
                 with torch.cuda.device(peer_dev), torch.cuda.stream(peer_stream):
                     peer_stream.wait_event(ev_in)
-                    if rows == 1:
-                        p_qr_i8 = self._m1_peer_p2p[peer_dev]["qr_i8"]
-                        p_qr_sc = self._m1_peer_p2p[peer_dev]["qr_sc"]
+                    if use_dec:
+                        p_qr_i8 = pp2p["qr_i8"][:rows]
+                        p_qr_sc = pp2p["qr_sc"][:rows]
                         p_qr_i8.copy_(qr_i8, non_blocking=True)
                         p_qr_sc.copy_(qr_sc, non_blocking=True)
                     else:
                         p_qr_i8 = qr_i8.to(device=peer_dev, non_blocking=True)
                         p_qr_sc = qr_sc.to(device=peer_dev, non_blocking=True)
+
                     if lw.compress_ratio == 0 and start_pos > 0 and seqlen == 1 and bsz == 1:
                         if start_pos < win:
                             p_topk = self._win_ring_buf[peer_dev][:, :, : start_pos + 1]
                         else:
                             oldest = (start_pos % win) + 1
                             p_topk = self._win_ring_buf[peer_dev][:, :, oldest : oldest + win]
+                    elif use_dec and int(topk_idxs.size(-1)) <= int(pp2p["topk"].size(-1)):
+                        p_topk = pp2p["topk"][:1, :seqlen, : int(topk_idxs.size(-1))]
+                        p_topk.copy_(topk_idxs, non_blocking=True)
                     else:
                         p_topk = topk_idxs.to(device=peer_dev, non_blocking=True)
 
-                    if start_pos > 0 and seqlen == 1 and bsz == 1:
-                        p_win_fp4 = peer.window_kv_nvfp4.fp4[:1]
-                        p_win_sf = peer.window_kv_nvfp4.sf[:1]
-                        p_win_gs = peer.window_kv_nvfp4.gs[:1]
-                        c_len = (end_pos // lw.compress_ratio) if lw.compress_ratio > 0 else 0
-                        if c_len > 0:
+                    if start_pos > 0 and bsz == 1 and pdb is not None:
+                        if seqlen == 1:
+                            p_win_fp4 = peer.window_kv_nvfp4.fp4[:1]
+                            p_win_sf = peer.window_kv_nvfp4.sf[:1]
+                            p_win_gs = peer.window_kv_nvfp4.gs[:1]
+                            p_wlen = win
+                            p_in_cat = False
+                        else:
+                            # Copy ONLY tiny new n_fp4/n_sf/n_gs (1.5 KB for M=6!) over PCIe, then update peer ring!
+                            assert n_fp4_new is not None and n_sf_new is not None and n_gs_new is not None
+                            pn_fp4 = pp2p["n_fp4"][:1, :seqlen]
+                            pn_sf = pp2p["n_sf"][:1, :seqlen]
+                            pn_gs = pp2p["n_gs"][:1, :seqlen]
+                            pn_fp4.copy_(n_fp4_new, non_blocking=True)
+                            pn_sf.copy_(n_sf_new, non_blocking=True)
+                            pn_gs.copy_(n_gs_new, non_blocking=True)
+                            p_wlen = win + seqlen
+                            pdb["kv_cat_fp4"][:1, :win].copy_(peer.window_kv_nvfp4.fp4[:1])
+                            pdb["kv_cat_fp4"][:1, win:p_wlen].copy_(pn_fp4)
+                            pdb["kv_cat_sf"][:1, :win].copy_(peer.window_kv_nvfp4.sf[:1])
+                            pdb["kv_cat_sf"][:1, win:p_wlen].copy_(pn_sf)
+                            pdb["kv_cat_gs"][:1, :win].copy_(peer.window_kv_nvfp4.gs[:1])
+                            pdb["kv_cat_gs"][:1, win:p_wlen].copy_(pn_gs)
+                            s0 = start_pos % win
+                            if s0 + seqlen <= win:
+                                peer.window_kv_nvfp4.fp4[:1, s0 : s0 + seqlen].copy_(pn_fp4)
+                                peer.window_kv_nvfp4.sf[:1, s0 : s0 + seqlen].copy_(pn_sf)
+                                peer.window_kv_nvfp4.gs[:1, s0 : s0 + seqlen].copy_(pn_gs)
+                            else:
+                                n1 = win - s0
+                                n2 = seqlen - n1
+                                peer.window_kv_nvfp4.fp4[:1, s0:win].copy_(pn_fp4[:, :n1])
+                                peer.window_kv_nvfp4.fp4[:1, :n2].copy_(pn_fp4[:, n1:])
+                                peer.window_kv_nvfp4.sf[:1, s0:win].copy_(pn_sf[:, :n1])
+                                peer.window_kv_nvfp4.sf[:1, :n2].copy_(pn_sf[:, n1:])
+                                peer.window_kv_nvfp4.gs[:1, s0:win].copy_(pn_gs[:, :n1])
+                                peer.window_kv_nvfp4.gs[:1, :n2].copy_(pn_gs[:, n1:])
+                            p_win_fp4 = pdb["kv_cat_fp4"][:1, :p_wlen]
+                            p_win_sf = pdb["kv_cat_sf"][:1, :p_wlen]
+                            p_win_gs = pdb["kv_cat_gs"][:1, :p_wlen]
+                            p_in_cat = True
+                        if compress_len > 0:
                             comp_p = self._shared_attn.compress_kv_nvfp4_by_dev.get(peer_dev)
                             if comp_p is None:
                                 assert self._shared_attn.compress_kv_nvfp4 is not None
                                 comp_p = self._shared_attn.compress_kv_nvfp4.to_device(peer_dev)
                                 self._shared_attn.compress_kv_nvfp4_by_dev[peer_dev] = comp_p
-                            p_kv_fp4 = torch.cat([p_win_fp4, comp_p.fp4[:1, :c_len]], dim=1)
-                            p_kv_sf = torch.cat([p_win_sf, comp_p.sf[:1, :c_len]], dim=1)
-                            p_kv_gs = torch.cat([p_win_gs, comp_p.gs[:1, :c_len]], dim=1)
+                            p_tot = p_wlen + compress_len
+                            if not p_in_cat:
+                                pdb["kv_cat_fp4"][:1, :p_wlen].copy_(p_win_fp4)
+                                pdb["kv_cat_sf"][:1, :p_wlen].copy_(p_win_sf)
+                                pdb["kv_cat_gs"][:1, :p_wlen].copy_(p_win_gs)
+                            pdb["kv_cat_fp4"][:1, p_wlen:p_tot].copy_(comp_p.fp4[:1, :compress_len])
+                            pdb["kv_cat_sf"][:1, p_wlen:p_tot].copy_(comp_p.sf[:1, :compress_len])
+                            pdb["kv_cat_gs"][:1, p_wlen:p_tot].copy_(comp_p.gs[:1, :compress_len])
+                            p_kv_fp4 = pdb["kv_cat_fp4"][:1, :p_tot]
+                            p_kv_sf = pdb["kv_cat_sf"][:1, :p_tot]
+                            p_kv_gs = pdb["kv_cat_gs"][:1, :p_tot]
                         else:
                             p_kv_fp4, p_kv_sf, p_kv_gs = p_win_fp4, p_win_sf, p_win_gs
                     else:
+                        if start_pos > 0 and n_fp4_new is not None and n_sf_new is not None and n_gs_new is not None:
+                            s0 = start_pos % win
+                            if s0 + seqlen <= win:
+                                peer.window_kv_nvfp4.fp4[:bsz, s0 : s0 + seqlen].copy_(n_fp4_new, non_blocking=True)
+                                peer.window_kv_nvfp4.sf[:bsz, s0 : s0 + seqlen].copy_(n_sf_new, non_blocking=True)
+                                peer.window_kv_nvfp4.gs[:bsz, s0 : s0 + seqlen].copy_(n_gs_new, non_blocking=True)
+                            else:
+                                n1 = win - s0
+                                n2 = seqlen - n1
+                                peer.window_kv_nvfp4.fp4[:bsz, s0:win].copy_(n_fp4_new[:, :n1], non_blocking=True)
+                                peer.window_kv_nvfp4.fp4[:bsz, :n2].copy_(n_fp4_new[:, n1:], non_blocking=True)
+                                peer.window_kv_nvfp4.sf[:bsz, s0:win].copy_(n_sf_new[:, :n1], non_blocking=True)
+                                peer.window_kv_nvfp4.sf[:bsz, :n2].copy_(n_sf_new[:, n1:], non_blocking=True)
+                                peer.window_kv_nvfp4.gs[:bsz, s0:win].copy_(n_gs_new[:, :n1], non_blocking=True)
+                                peer.window_kv_nvfp4.gs[:bsz, :n2].copy_(n_gs_new[:, n1:], non_blocking=True)
                         p_kv_fp4 = kv_fp4_cat.to(device=peer_dev, non_blocking=True)
                         p_kv_sf = kv_sf_cat.to(device=peer_dev, non_blocking=True)
                         p_kv_gs = kv_gs_cat.to(device=peer_dev, non_blocking=True)
 
                     p_cos_s = peer.cos_i16[start_pos:end_pos]
                     p_sin_s = peer.sin_i16[start_pos:end_pos]
-                    pq_i8, pq_sc = ks_peer.mxfp8_i8_to_i8(p_qr_i8, p_qr_sc, peer.wq_b_w, peer.wq_b_s)
+                    pq_i8, pq_sc = ks_peer.mxfp8_i8_to_i8(
+                        p_qr_i8,
+                        p_qr_sc,
+                        peer.wq_b_w,
+                        peer.wq_b_s,
+                        out=pdb["q_i8"][:rows] if pdb is not None else None,
+                        out_scale=pdb["q_sc"][:rows] if pdb is not None else None,
+                    )
                     pq_i8, pq_sc = run_sm120_q_rope_i8(
                         pq_i8.view(bsz, seqlen, half_h, cfg.head_dim),
                         pq_sc.view(bsz, seqlen),
@@ -3237,6 +3501,8 @@ class DeepSeekV41FlashEp4Coordinator:
                         p_sin_s,
                         rope_dim=rd,
                         prng_seed=ks_peer._next_seed(),
+                        out_i8=pdb["q_rope_i8"][:1, :seqlen] if pdb is not None else None,
+                        out_sc=pdb["q_rope_sc"][:1, :seqlen] if pdb is not None else None,
                         compiled=ks_peer.q_rope_512,
                     )
                     ptmp_f32, ptmp_amax, ptmp_done = ks_peer.ensure_sa_workspace(rows, half_h * cfg.head_dim)
@@ -3253,19 +3519,41 @@ class DeepSeekV41FlashEp4Coordinator:
                         rope_dim=rd,
                         softmax_scale=cfg.head_dim ** -0.5,
                         prng_seed=ks_peer._next_seed(),
+                        out_i8=pdb["attn_o_i8"][:1, :seqlen] if pdb is not None else None,
+                        out_sc=pdb["attn_o_sc"][:1, :seqlen] if pdb is not None else None,
                         tmp_f32=ptmp_f32,
                         tmp_amax_u32=ptmp_amax,
                         tmp_done=ptmp_done,
                         compiled=ks_peer.nvfp4_sparse_attn_i8,
                     )
                     po_i8, po_sc = ks_peer.mxfp8_wo_a_grouped_i8(
-                        po_attn_i8, po_attn_sc, peer.wo_a_w, peer.wo_a_s, groups=half_g
+                        po_attn_i8,
+                        po_attn_sc,
+                        peer.wo_a_w,
+                        peer.wo_a_s,
+                        groups=half_g,
+                        out=pdb["wo_a_i8"][:rows] if pdb is not None else None,
+                        out_scale=pdb["wo_a_sc"][:rows] if pdb is not None else None,
                     )
-                    py_i8, py_sc = ks_peer.mxfp8_i8_to_i8(po_i8, po_sc, peer.wo_b_w, peer.wo_b_s)
+                    py_i8, py_sc = ks_peer.mxfp8_i8_to_i8(
+                        po_i8,
+                        po_sc,
+                        peer.wo_b_w,
+                        peer.wo_b_s,
+                        out=pdb["wo_b_i8"][:rows] if pdb is not None else None,
+                        out_scale=pdb["wo_b_sc"][:rows] if pdb is not None else None,
+                    )
                     ev_done.record(peer_stream)
 
                 # Owner GPU half runs simultaneously on own_stream!
-                q_i8, q_sc = ks.mxfp8_i8_to_i8(qr_i8, qr_sc, lw.wq_b_w, lw.wq_b_s)
+                q_i8, q_sc = ks.mxfp8_i8_to_i8(
+                    qr_i8,
+                    qr_sc,
+                    lw.wq_b_w,
+                    lw.wq_b_s,
+                    out=db["q_i8"][:rows] if db is not None else None,
+                    out_scale=db["q_sc"][:rows] if db is not None else None,
+                )
                 q_i8, q_sc = run_sm120_q_rope_i8(
                     q_i8.view(bsz, seqlen, half_h, cfg.head_dim),
                     q_sc.view(bsz, seqlen),
@@ -3273,6 +3561,8 @@ class DeepSeekV41FlashEp4Coordinator:
                     sin_s,
                     rope_dim=rd,
                     prng_seed=ks._next_seed(),
+                    out_i8=db["q_rope_i8"][:1, :seqlen] if db is not None else None,
+                    out_sc=db["q_rope_sc"][:1, :seqlen] if db is not None else None,
                     compiled=ks.q_rope_512,
                 )
                 tmp_f32, tmp_amax, tmp_done = ks.ensure_sa_workspace(rows, half_h * cfg.head_dim)
@@ -3289,19 +3579,36 @@ class DeepSeekV41FlashEp4Coordinator:
                     rope_dim=rd,
                     softmax_scale=cfg.head_dim ** -0.5,
                     prng_seed=ks._next_seed(),
+                    out_i8=db["attn_o_i8"][:1, :seqlen] if db is not None else None,
+                    out_sc=db["attn_o_sc"][:1, :seqlen] if db is not None else None,
                     tmp_f32=tmp_f32,
                     tmp_amax_u32=tmp_amax,
                     tmp_done=tmp_done,
                     compiled=ks.nvfp4_sparse_attn_i8,
                 )
-                o_i8, o_sc = ks.mxfp8_wo_a_grouped_i8(attn_o_i8, attn_o_sc, lw.wo_a_w, lw.wo_a_s, groups=half_g)
-                own_y_i8, own_y_sc = ks.mxfp8_i8_to_i8(o_i8, o_sc, lw.wo_b_w, lw.wo_b_s)
+                o_i8, o_sc = ks.mxfp8_wo_a_grouped_i8(
+                    attn_o_i8,
+                    attn_o_sc,
+                    lw.wo_a_w,
+                    lw.wo_a_s,
+                    groups=half_g,
+                    out=db["wo_a_i8"][:rows] if db is not None else None,
+                    out_scale=db["wo_a_sc"][:rows] if db is not None else None,
+                )
+                own_y_i8, own_y_sc = ks.mxfp8_i8_to_i8(
+                    o_i8,
+                    o_sc,
+                    lw.wo_b_w,
+                    lw.wo_b_s,
+                    out=db["wo_b_i8"][:rows] if db is not None else None,
+                    out_scale=db["wo_b_sc"][:rows] if db is not None else None,
+                )
 
                 # Event-sync peer partial + P2P copy + 4xi8 SWAR add (ZERO stream.synchronize()!)
                 own_stream.wait_event(ev_done)
-                if rows == 1:
-                    py_on_own_i8 = self._m1_peer_p2p[lw.device]["y_attn_i8"]
-                    py_on_own_sc = self._m1_peer_p2p[lw.device]["y_attn_sc"]
+                if use_dec:
+                    py_on_own_i8 = self._m1_peer_p2p[lw.device]["y_attn_i8"][:rows]
+                    py_on_own_sc = self._m1_peer_p2p[lw.device]["y_attn_sc"][:rows]
                     py_on_own_i8.copy_(py_i8, non_blocking=True)
                     py_on_own_sc.copy_(py_sc, non_blocking=True)
                 else:
@@ -3310,8 +3617,15 @@ class DeepSeekV41FlashEp4Coordinator:
                 ks.residual_add_i8(own_y_i8, own_y_sc, py_on_own_i8, py_on_own_sc, inplace=True)
                 return own_y_i8, own_y_sc
 
-            # Non-TP2 single-GPU attention path (still 100% zero-BF16 INT8 wire!)
-            q_i8, q_sc = ks.mxfp8_i8_to_i8(qr_i8, qr_sc, lw.wq_b_w, lw.wq_b_s)
+            # Non-TP2 single-GPU attention path (100% zero-BF16 INT8 wire, zero alloc in decode!)
+            q_i8, q_sc = ks.mxfp8_i8_to_i8(
+                qr_i8,
+                qr_sc,
+                lw.wq_b_w,
+                lw.wq_b_s,
+                out=db["q_i8"][:rows] if db is not None else None,
+                out_scale=db["q_sc"][:rows] if db is not None else None,
+            )
             q_i8, q_sc = run_sm120_q_rope_i8(
                 q_i8.view(bsz, seqlen, cfg.n_heads, cfg.head_dim),
                 q_sc.view(bsz, seqlen),
@@ -3319,6 +3633,8 @@ class DeepSeekV41FlashEp4Coordinator:
                 sin_s,
                 rope_dim=rd,
                 prng_seed=ks._next_seed(),
+                out_i8=db["q_rope_i8"][:1, :seqlen] if db is not None else None,
+                out_sc=db["q_rope_sc"][:1, :seqlen] if db is not None else None,
                 compiled=ks.q_rope_512,
             )
             tmp_f32, tmp_amax, tmp_done = ks.ensure_sa_workspace(rows, cfg.n_heads * cfg.head_dim)
@@ -3335,13 +3651,30 @@ class DeepSeekV41FlashEp4Coordinator:
                 rope_dim=rd,
                 softmax_scale=cfg.head_dim ** -0.5,
                 prng_seed=ks._next_seed(),
+                out_i8=db["attn_o_i8"][:1, :seqlen] if db is not None else None,
+                out_sc=db["attn_o_sc"][:1, :seqlen] if db is not None else None,
                 tmp_f32=tmp_f32,
                 tmp_amax_u32=tmp_amax,
                 tmp_done=tmp_done,
                 compiled=ks.nvfp4_sparse_attn_i8,
             )
-            o_i8, o_sc = ks.mxfp8_wo_a_grouped_i8(attn_o_i8, attn_o_sc, lw.wo_a_w, lw.wo_a_s, groups=cfg.o_groups)
-            return ks.mxfp8_i8_to_i8(o_i8, o_sc, lw.wo_b_w, lw.wo_b_s)
+            o_i8, o_sc = ks.mxfp8_wo_a_grouped_i8(
+                attn_o_i8,
+                attn_o_sc,
+                lw.wo_a_w,
+                lw.wo_a_s,
+                groups=cfg.o_groups,
+                out=db["wo_a_i8"][:rows] if db is not None else None,
+                out_scale=db["wo_a_sc"][:rows] if db is not None else None,
+            )
+            return ks.mxfp8_i8_to_i8(
+                o_i8,
+                o_sc,
+                lw.wo_b_w,
+                lw.wo_b_s,
+                out=db["wo_b_i8"][:rows] if db is not None else None,
+                out_scale=db["wo_b_sc"][:rows] if db is not None else None,
+            )
 
     # -----------------------------------------------------------------------
     # Boundary #3 & #4: Overlapped EP=4 Grouped Indirect MoE (ZERO BF16, ZERO SYNC!)
@@ -3457,13 +3790,19 @@ class DeepSeekV41FlashEp4Coordinator:
             return rec.y_i8, rec.y_sc, 0.0
 
         with torch.cuda.device(ex.device), torch.cuda.stream(compute_stream):
+            db_r = self._dec_bufs.get(ex.device) if m_tok <= _DEC_SCRATCH_MAX_M else None
             if with_shared:
+                sh_mid_o = db_r["sh_mid_i8"][:m_tok] if db_r is not None else None
+                sh_mid_s = db_r["sh_mid_sc"][:m_tok] if db_r is not None else None
+                sh_out_o = db_r["sh_out_i8"][:m_tok] if db_r is not None else None
+                sh_out_s = db_r["sh_out_sc"][:m_tok] if db_r is not None else None
                 if shared_from_peer:
                     assert lw.tp2_peer is not None
                     sh_i8, sh_sc = ks.shared_expert_i8(
                         x_i8, x_sc, lw.tp2_peer.shared_w1_w, lw.tp2_peer.shared_w1_s,
                         lw.tp2_peer.shared_w3_w, lw.tp2_peer.shared_w3_s,
                         lw.tp2_peer.shared_w2_w, lw.tp2_peer.shared_w2_s,
+                        mid_i8=sh_mid_o, mid_sc=sh_mid_s, out_i8=sh_out_o, out_sc=sh_out_s,
                         prng_seed=sh_seed,
                     )
                 else:
@@ -3471,6 +3810,7 @@ class DeepSeekV41FlashEp4Coordinator:
                         x_i8, x_sc, lw.shared_w1_w, lw.shared_w1_s,
                         lw.shared_w3_w, lw.shared_w3_s,
                         lw.shared_w2_w, lw.shared_w2_s,
+                        mid_i8=sh_mid_o, mid_sc=sh_mid_s, out_i8=sh_out_o, out_sc=sh_out_s,
                         prng_seed=sh_seed,
                     )
             else:
@@ -3512,11 +3852,13 @@ class DeepSeekV41FlashEp4Coordinator:
         peer_dev = self.dev1 if owner_dev == self.dev0 else self.dev0
         ks_owner = self.kernels[owner_dev]
         assert ks_owner.moe_router_i8 is not None
+        use_dec = rows <= _DEC_SCRATCH_MAX_M
+        db_own = self._dec_bufs[owner_dev] if use_dec else None
 
         with torch.cuda.device(owner_dev):
             cur_stream = torch.cuda.current_stream(owner_dev)
 
-            # 1. Compiled Boundary #4 INT8 MoE Router (0 I2F/F2I/BF16, reuses x_i8 from hc_mix_pre_norm!)
+            # 1. Compiled Boundary #4 INT8 MoE Router (0 I2F/F2I/BF16, zero alloc in decode!)
             ev_rt = self._profiler.start_gpu(owner_dev, cur_stream)
             indices, weights = run_sm120_moe_router_i8(
                 x_flat_i8,
@@ -3528,11 +3870,16 @@ class DeepSeekV41FlashEp4Coordinator:
                 score_func=cfg.score_func,  # type: ignore[arg-type]
                 norm_topk_prob=cfg.norm_topk_prob,
                 route_scale=cfg.route_scale,
+                topk_indices=db_own["router_idx"][:rows] if db_own is not None else None,
+                topk_weights=db_own["router_w"][:rows] if db_own is not None else None,
                 compiled=ks_owner.moe_router_i8,
             )
             self._profiler.stop_gpu("router", ev_rt, owner_dev, cur_stream)
 
-            # 2. IMMEDIATELY dispatch compact INT8 wire (~5 KB/tok) to ws-1 (ranks 2 & 3) BEFORE local compute!
+            # 2. IMMEDIATELY dispatch compact INT8 wire (~5 KB/tok) via C busy-poll pthread BEFORE local compute!
+            # For M=1, C H2D lands ws-1 combine output directly into combine slot 2 (zero extra GPU copy!).
+            rem_dst_i8 = db_own["comb_xq"][:1, 2] if (rows == 1 and db_own is not None) else None
+            rem_dst_sc = db_own["comb_xsc"][:1, 2] if (rows == 1 and db_own is not None) else None
             remote_req = self.ep_transport.dispatch_remote_async(
                 lw.layer_id,
                 x_flat_i8,
@@ -3541,6 +3888,8 @@ class DeepSeekV41FlashEp4Coordinator:
                 weights,
                 compute_stream=cur_stream,
                 target_device=owner_dev,
+                out_i8=rem_dst_i8,
+                out_sc=rem_dst_sc,
             )
 
             # 3. Zero-sync Event handoff to peer GPU on ws-2 (cuda:0 <-> cuda:1)!
@@ -3556,11 +3905,12 @@ class DeepSeekV41FlashEp4Coordinator:
             def _launch_peer() -> tuple[torch.Tensor, torch.Tensor, float]:
                 with allow_compiler_frontend("deepseek_ep4.coord_peer_rank"), torch.cuda.device(peer_dev), torch.cuda.stream(peer_stream):
                     peer_stream.wait_event(ev_ready)
-                    if rows == 1:
-                        px = self._m1_peer_p2p[peer_dev]["x_i8"]
-                        psc = self._m1_peer_p2p[peer_dev]["x_sc"]
-                        pidx = self._m1_peer_p2p[peer_dev]["idx"]
-                        pw = self._m1_peer_p2p[peer_dev]["w"]
+                    if use_dec:
+                        pp = self._m1_peer_p2p[peer_dev]
+                        px = pp["x_i8"][:rows]
+                        psc = pp["x_sc"][:rows]
+                        pidx = pp["idx"][:rows]
+                        pw = pp["w"][:rows]
                         px.copy_(x_flat_i8, non_blocking=True)
                         psc.copy_(x_flat_sc, non_blocking=True)
                         pidx.copy_(indices, non_blocking=True)
@@ -3616,28 +3966,51 @@ class DeepSeekV41FlashEp4Coordinator:
             self._profiler.stop_gpu("moe_local", ev_ml, owner_dev, cur_stream)
             self._profiler.add_host_ms("moe_miss", o_miss_ms + p_miss_ms)
 
-            # 4. Wait for overlapped ws-1 remote combine (hidden behind local MoE compute!).
+            # 4. Wait for overlapped ws-1 remote combine via C busy-poll (hidden behind local MoE compute!).
             t_w0 = time.perf_counter()
             y_rem_i8, y_rem_sc = remote_req.wait(target_device=owner_dev, compute_stream=cur_stream)
             self._profiler.add_host_ms("ep4_wait", (time.perf_counter() - t_w0) * 1000.0)
 
-            # 5. Zero-sync Event wait on peer GPU -> P2P copy -> INT8 SWAR weighted_sum_k (ZERO BF16!)
+            # 5. Zero-sync Event wait on peer GPU -> zero-stack INT8 SWAR weighted_sum_k (ZERO BF16, ZERO alloc!)
             ev_cb = self._profiler.start_gpu(owner_dev, cur_stream)
-            partials: list[tuple[torch.Tensor, torch.Tensor]] = [(y_own_i8, y_own_sc)]
-            if y_peer_i8 is not None and y_peer_sc is not None:
-                cur_stream.wait_event(ev_peer_done)
-                if rows == 1:
-                    py_on_own_i8 = self._m1_peer_p2p[owner_dev]["y_i8"]
-                    py_on_own_sc = self._m1_peer_p2p[owner_dev]["y_sc"]
-                    py_on_own_i8.copy_(y_peer_i8, non_blocking=True)
-                    py_on_own_sc.copy_(y_peer_sc, non_blocking=True)
+            if db_own is not None:
+                cxq = db_own["comb_xq"][:rows]
+                cxsc = db_own["comb_xsc"][:rows]
+                cxq[:, 0].copy_(y_own_i8, non_blocking=True)
+                cxsc[:, 0].copy_(y_own_sc, non_blocking=True)
+                k_act = 1
+                if y_peer_i8 is not None and y_peer_sc is not None:
+                    cur_stream.wait_event(ev_peer_done)
+                    cxq[:, k_act].copy_(y_peer_i8, non_blocking=True)
+                    cxsc[:, k_act].copy_(y_peer_sc, non_blocking=True)
+                    k_act += 1
+                if remote_req.has_output:
+                    if not (rows == 1 and k_act == 2 and y_rem_i8.data_ptr() == cxq[:, 2].data_ptr()):
+                        cxq[:, k_act].copy_(y_rem_i8, non_blocking=True)
+                        cxsc[:, k_act].copy_(y_rem_sc, non_blocking=True)
+                    k_act += 1
+                if k_act == 1:
+                    y_moe_i8, y_moe_sc = y_own_i8, y_own_sc
                 else:
+                    y_moe_i8, y_moe_sc = run_sm120_swar_weighted_sum_k_i8(
+                        cxq[:, :k_act],
+                        cxsc[:, :k_act],
+                        prng_seed=ks_owner._next_seed(),
+                        max_k=8,
+                        out_q=db_own["comb_out_q"][:rows],
+                        out_sc=db_own["comb_out_sc"][:rows],
+                        compiled=ks_owner.swar_weighted_sum_i8,
+                    )
+            else:
+                partials: list[tuple[torch.Tensor, torch.Tensor]] = [(y_own_i8, y_own_sc)]
+                if y_peer_i8 is not None and y_peer_sc is not None:
+                    cur_stream.wait_event(ev_peer_done)
                     py_on_own_i8 = y_peer_i8.to(device=owner_dev, non_blocking=True)
                     py_on_own_sc = y_peer_sc.to(device=owner_dev, non_blocking=True)
-                partials.append((py_on_own_i8, py_on_own_sc))
-            if remote_req.has_output:
-                partials.append((y_rem_i8, y_rem_sc))
-            y_moe_i8, y_moe_sc = ks_owner.weighted_sum_k_i8(partials)
+                    partials.append((py_on_own_i8, py_on_own_sc))
+                if remote_req.has_output:
+                    partials.append((y_rem_i8, y_rem_sc))
+                y_moe_i8, y_moe_sc = ks_owner.weighted_sum_k_i8(partials)
             self._profiler.stop_gpu("moe_combine", ev_cb, owner_dev, cur_stream)
             return y_moe_i8, y_moe_sc
 
@@ -3666,6 +4039,9 @@ class DeepSeekV41FlashEp4Coordinator:
             if pre_mix.device != lw.device:
                 self._sync_dev_to_dev(pre_mix.device, lw.device)
                 pre_mix = pre_mix.to(device=lw.device, non_blocking=True)
+
+            bsz, seqlen = int(h_q.size(0)), int(h_q.size(1))
+            db = self._dec_bufs[lw.device] if (bsz == 1 and seqlen <= _DEC_SCRATCH_MAX_M) else None
 
             with torch.cuda.device(lw.device):
                 cur_stream = torch.cuda.current_stream(lw.device)
@@ -3696,6 +4072,11 @@ class DeepSeekV41FlashEp4Coordinator:
                     norm_eps=self.cfg.norm_eps,
                     hc_eps=self.cfg.hc_eps,
                     prng_seed=ks._next_seed(),
+                    x_i8=db["hc_x_i8"][:1, :seqlen] if db is not None else None,
+                    x_sc=db["hc_x_sc"][:1, :seqlen] if db is not None else None,
+                    pre_out=db["hc_pre_a"][:1, :seqlen] if db is not None else None,
+                    post_out=db["hc_post"][:1, :seqlen] if db is not None else None,
+                    comb_out=db["hc_comb"][:1, :seqlen] if db is not None else None,
                     compiled=ks.hc_mix_pre_norm,
                 )
                 self._profiler.stop_gpu("hc_norm", ev_hc1, lw.device, cur_stream)
@@ -3731,6 +4112,11 @@ class DeepSeekV41FlashEp4Coordinator:
                     norm_eps=self.cfg.norm_eps,
                     hc_eps=self.cfg.hc_eps,
                     prng_seed=ks._next_seed(),
+                    x_i8=db["hc_x_i8"][:1, :seqlen] if db is not None else None,
+                    x_sc=db["hc_x_sc"][:1, :seqlen] if db is not None else None,
+                    pre_out=db["hc_pre_b"][:1, :seqlen] if db is not None else None,
+                    post_out=db["hc_post"][:1, :seqlen] if db is not None else None,
+                    comb_out=db["hc_comb"][:1, :seqlen] if db is not None else None,
                     compiled=ks.hc_mix_pre_norm,
                 )
                 self._profiler.stop_gpu("hc_norm", ev_hc2, lw.device, cur_stream)
@@ -3877,6 +4263,7 @@ class DeepSeekV41FlashEp4Coordinator:
         assert self.embed_q is not None and self.embed_s is not None
         if input_ids.ndim == 1:
             input_ids = input_ids.unsqueeze(0)
+        self._step_win_topk_by_dev.clear()
         with allow_compiler_frontend("deepseek_ep4.step"):
             engram_handle = (
                 self.engram_prefetcher.prefetch_step(input_ids, start_pos=start_pos)
@@ -4143,6 +4530,8 @@ class DeepSeekV41FlashEp4Coordinator:
             "cuda_graphs_captured": len(self._moe_graphs),
             "cuda_graphs_replays": self._cuda_graphs_replays,
             "phase3_codec": phase3_name,
+            "sub4_copacked": any(ks.sub4_copacked for ks in self.kernels.values()),
+            "c_transport_enabled": bool(self.ep_transport.stats().c_transport_enabled),
             "use_fwht64": self.use_fwht64 if self.weight_mode == "sm120_sub4" else False,
             "layer0_mode": self.layer0_mode if self.weight_mode == "sm120_sub4" else "mxfp4_native",
             "dspark_enabled": use_dspark,
@@ -4417,12 +4806,17 @@ def _run_standalone_transport_test(args: argparse.Namespace) -> int:
         ) as transport:
             results: list[dict[str, Any]] = []
             with allow_compiler_frontend("deepseek_ep4.transport_test"):
-                for m_tok in (1, 16, 64):
+                # Warm up NIC/PCIe path with 3 pings before timing.
+                warm_i8 = torch.randint(-127, 128, (1, 5120), dtype=torch.int8, device=dev0)
+                warm_sc = torch.linspace(0.01, 0.25, 1, dtype=torch.float32, device=dev0)
+                for _ in range(3):
+                    transport.ping_int8_wire(warm_i8, warm_sc)
+                for m_tok in (1, 6, 16, 64):
                     x_i8 = torch.randint(-127, 128, (m_tok, 5120), dtype=torch.int8, device=dev0)
                     x_sc = torch.linspace(0.01, 0.25, m_tok, dtype=torch.float32, device=dev0)
                     rtts: list[float] = []
                     bit_exact = True
-                    for _ in range(10):
+                    for _ in range(20):
                         y_i8, y_sc, rtt_ms = transport.ping_int8_wire(x_i8, x_sc)
                         if not (torch.equal(x_i8, y_i8) and torch.equal(x_sc, y_sc)):
                             bit_exact = False
@@ -4438,7 +4832,13 @@ def _run_standalone_transport_test(args: argparse.Namespace) -> int:
                         }
                     )
             transport.send_shutdown()
-            out = {"test": "SM120Ep4NodeTransport_int8_wire_loopback", "dual_rail": bool(args.dual_rail), "results": results}
+            out = {
+                "test": "SM120Ep4NodeTransport_int8_wire_loopback",
+                "c_transport_enabled": True,
+                "c_transport_so": str(transport.c_transport_so_path),
+                "dual_rail": bool(args.dual_rail),
+                "results": results,
+            }
             print(json.dumps(out, indent=2))
             if not all(r["bit_exact"] for r in results):
                 return 1
