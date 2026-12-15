@@ -1,5 +1,8 @@
 # mesh
 
+> [!WARNING]
+> This repository is an unstable, experimental research prototype under active development. It is **not** intended for end users or production use—interfaces, security/provisioning postures, and behavior may change or break without notice.
+
 The [collective goal](GOAL.md): the lowest attainable overhead collective operations for
 arbitrary programs on any number of Macs in any cabling ([rdma/NCCL.md](rdma/NCCL.md)). The operator, 2026-10-03:
 "i cannot and will not precommit to a specific ordering or routing!"
