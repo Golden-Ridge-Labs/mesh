@@ -22,8 +22,8 @@ from typing import Any, Literal
 import torch
 
 from .codec_types import Direction, StreamRole
+from .eager_guard import allow_compiler_frontend
 from .sm120_nvrtc_runtime import CUDA_SUCCESS, CudaDriverBinding
-from .solved_graph_executor import allow_frontend
 
 MoEMode = Literal["explicit_active", "grouped_indirect"]
 
@@ -141,7 +141,7 @@ def _normalize_grouped_proj(proj: str) -> str:
 def _as_raw_u8_cpu(tensor: torch.Tensor, *, label: str) -> torch.Tensor:
     if not isinstance(tensor, torch.Tensor):
         raise TypeError(f"{label} must be a torch.Tensor, got {type(tensor).__name__}")
-    with allow_frontend("sm120_moe_offload.raw_u8"):
+    with allow_compiler_frontend("sm120_moe_offload.raw_u8"):
         t = tensor.detach()
         if t.device.type != "cpu":
             t = t.cpu()
@@ -152,9 +152,9 @@ def _alloc_pinned_u8(nbytes: int) -> torch.Tensor:
     n = int(nbytes)
     if n < 0:
         raise ValueError(f"Pinned host allocation size must be >= 0, got {n}")
-    if n == 0:
-        return torch.empty((0,), dtype=torch.uint8)
-    with allow_frontend("sm120_moe_offload.pin_alloc"):
+    with allow_compiler_frontend("sm120_moe_offload.pin_alloc"):
+        if n == 0:
+            return torch.empty((0,), dtype=torch.uint8)
         buf = torch.empty((n,), dtype=torch.uint8, pin_memory=True)
     if not buf.is_pinned():
         raise RuntimeError(
@@ -287,7 +287,7 @@ def remap_tile_tasks(
                 mapping[ei] = next_slot
                 next_slot += 1
 
-    with allow_frontend("sm120_moe_offload.remap_tile_tasks"):
+    with allow_compiler_frontend("sm120_moe_offload.remap_tile_tasks"):
         tasks_cpu = tile_tasks.detach().cpu().contiguous().reshape(num_tasks, 4).clone()
         rows = tasks_cpu.tolist()
         for idx, row in enumerate(rows):
@@ -450,7 +450,7 @@ class HostPinnedExpertStore:
                 )
 
         slab = _alloc_pinned_u8(slab_bytes)
-        with allow_frontend("sm120_moe_offload.copy_pinned"):
+        with allow_compiler_frontend("sm120_moe_offload.copy_pinned"):
             slab.zero_()
             for p in _EXPLICIT_PROJS:
                 o = layout.proj_offsets[p]
@@ -478,7 +478,8 @@ class HostPinnedExpertStore:
         slab = self.get_expert_slab(li, ei)
         layout = self._explicit_layouts[li]
         off, nb = layout.proj_offsets[np_k], layout.proj_nbytes[np_k]
-        return slab[off : off + nb]
+        with allow_compiler_frontend("sm120_moe_offload.get_expert_proj"):
+            return slab[off : off + nb]
 
     def explicit_proj_layout(self, layer: int) -> dict[str, tuple[int, int]]:
         self._require_mode("explicit_active")
@@ -529,7 +530,7 @@ class HostPinnedExpertStore:
         if total_nb <= 0:
             raise ValueError(f"Empty packed tensor for grouped layer {layer} {proj!r}")
         pinned = _alloc_pinned_u8(total_nb)
-        with allow_frontend("sm120_moe_offload.copy_pinned_grouped"):
+        with allow_compiler_frontend("sm120_moe_offload.copy_pinned_grouped"):
             pinned.copy_(raw)
 
         role_by_name = _stream_roles_from_codec(codec)
@@ -672,13 +673,13 @@ class HostPinnedExpertStore:
             if any(int(r.numel()) != nb0 for r in raw_list):
                 raise ValueError(f"Layer {li} {proj}: all experts must have identical packed byte length")
             if not per_exp_so:
-                with allow_frontend("sm120_moe_offload.cat_grouped"):
+                with allow_compiler_frontend("sm120_moe_offload.cat_grouped"):
                     return torch.cat(raw_list, dim=0), ()
             role_by_name = _stream_roles_from_codec(codec)
             cursor = 0
             out_so: list[tuple[str, int, int]] = []
             chunks: list[tuple[int, torch.Tensor]] = []
-            with allow_frontend("sm120_moe_offload.cat_grouped_streams"):
+            with allow_compiler_frontend("sm120_moe_offload.cat_grouped_streams"):
                 for sn, soff, slen in per_exp_so:
                     is_sh = _is_shared_stream_name(str(sn), role_by_name)
                     if is_sh:
@@ -985,11 +986,11 @@ class VramExpertCache:
                 f"vram_budget_bytes={self.vram_budget_bytes} insufficient for {num_slots} slots x {stride} B/slot"
             )
         self._explicit_slot_stride = stride
-        with allow_frontend("sm120_moe_offload.vram_arena_explicit"):
+        with allow_compiler_frontend("sm120_moe_offload.vram_arena_explicit"):
             self._arena: torch.Tensor = torch.empty((num_slots * stride,), dtype=torch.uint8, device=self.device)
-        self._explicit_slot_views = [
-            self._arena[s * stride : (s + 1) * stride] for s in range(num_slots)
-        ]
+            self._explicit_slot_views = [
+                self._arena[s * stride : (s + 1) * stride] for s in range(num_slots)
+            ]
         self._slots = [_CacheSlotState(slot_id=s, scope_layer=None, local_slot=s) for s in range(num_slots)]
 
     def _grouped_proj_bytes_for_slots(self, layer: int, proj: str, num_slots: int) -> int:
@@ -1033,7 +1034,7 @@ class VramExpertCache:
             if not progressed:
                 break
 
-        with allow_frontend("sm120_moe_offload.vram_arena_grouped"):
+        with allow_compiler_frontend("sm120_moe_offload.vram_arena_grouped"):
             self._arena = torch.empty((cur_total,), dtype=torch.uint8, device=self.device)
             cursor = 0
             global_sid = 0
@@ -1177,7 +1178,8 @@ class VramExpertCache:
     def explicit_proj_view(self, global_slot: int, layer: int, proj: str) -> torch.Tensor:
         view = self.explicit_slot_view(global_slot)
         off, nb = self.store.explicit_proj_layout(layer)[_normalize_explicit_proj(proj)]
-        return view[off : off + nb]
+        with allow_compiler_frontend("sm120_moe_offload.explicit_proj_view"):
+            return view[off : off + nb]
 
     def grouped_proj_layout(self, layer: int, proj: str) -> _GroupedVramProjLayout:
         if self.mode != "grouped_indirect":
