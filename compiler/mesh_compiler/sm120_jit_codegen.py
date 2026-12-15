@@ -753,9 +753,18 @@ def _emit_indirect_grouped_moe_kernel(
     activation = ActivationKind.NONE if is_bwd else (resolve_canonical_epilogue(prog).act or ActivationKind.NONE)
     is_gated = activation in (ActivationKind.SWIGLU, ActivationKind.GEGLU)
 
-    x_bf16 = _atom_is_bf16(c_node.lhs.primary_atom if c_node is not None else (prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16))
-    w_bf16 = _atom_is_bf16(c_node.rhs.primary_atom if c_node is not None else (prog.inputs[1].primary_atom if len(prog.inputs) > 1 else TensorAtom.BF16))
-    o_bf16 = _atom_is_bf16(prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else (TensorAtom.FP32 if is_bwd else TensorAtom.BF16))
+    x_atom = c_node.lhs.primary_atom if c_node is not None else (prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16)
+    w_atom = c_node.rhs.primary_atom if c_node is not None else (prog.inputs[1].primary_atom if len(prog.inputs) > 1 else TensorAtom.BF16)
+    o_atom = prog.epilogue.out_type.primary_atom if prog.epilogue.out_type is not None else (TensorAtom.FP32 if is_bwd else TensorAtom.BF16)
+    if x_atom not in (TensorAtom.BF16, TensorAtom.FP32):
+        raise NotImplementedError(f"TODO: SM 120 grouped_moe unsupported activation atom {x_atom!r} (expected BF16/FP32)")
+    if o_atom not in (TensorAtom.BF16, TensorAtom.FP32):
+        raise NotImplementedError(f"TODO: SM 120 grouped_moe unsupported output atom {o_atom!r} (expected BF16/FP32)")
+    if weight_micro is None and w_atom not in (TensorAtom.BF16, TensorAtom.FP32):
+        raise NotImplementedError(f"TODO: SM 120 grouped_moe dense weight unsupported atom {w_atom!r} (expected BF16/FP32)")
+    x_bf16 = _atom_is_bf16(x_atom)
+    w_bf16 = _atom_is_bf16(w_atom)
+    o_bf16 = _atom_is_bf16(o_atom)
     fp_contract = c_node.fp_contract if c_node is not None else FpContract.FMA_FUSED
     ep_stmts, ep_params, ep_feats = _emit_scalar_epilogue_stmts("val", ep_ops, col_expr="col", out_idx_expr="out_idx", res_is_bf16=o_bf16, indent="        ")
     x_ty, w_ty, o_ty = _c_elem_type(x_bf16), _c_elem_type(w_bf16), _c_elem_type(o_bf16)

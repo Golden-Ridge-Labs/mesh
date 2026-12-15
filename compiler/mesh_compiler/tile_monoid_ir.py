@@ -2497,7 +2497,10 @@ def _gen_sm120_simt_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecT
             if sp == 1 or (L_ext // sp) >= 32:
                 add(32, min(64, max(1, prog.n)), 64, 1, 4, False, sp, ExecutionMode.VECTOR, LoweringISA.SM120_SIMT)
     elif prog.indirect_domain is not None and prog.indirect_domain.mode is IndirectMode.GROUPED_MOE:
-        cd_gm = exec_codomain if exec_codomain is not None else ExecCodomain.BF16
+        x_atom = prog.inputs[0].primary_atom if prog.inputs else TensorAtom.BF16
+        if exec_codomain not in (None, ExecCodomain.BF16, ExecCodomain.F32) or x_atom not in (TensorAtom.BF16, TensorAtom.FP32):
+            return
+        cd_gm = exec_codomain if exec_codomain is not None else (ExecCodomain.F32 if x_atom == TensorAtom.FP32 else ExecCodomain.BF16)
         for nsg in (4, 8):
             add(4, nsg, 64, 1, nsg, False, 1, ExecutionMode.VECTOR, LoweringISA.SM120_SIMT, False, cd=cd_gm)
     elif not prog.has_contraction:
