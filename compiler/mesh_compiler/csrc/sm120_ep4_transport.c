@@ -440,10 +440,10 @@ static void *rail1_thread_main(void *arg) {
 
     for (;;) {
         uint32_t st = __atomic_load_n(&ctx->rail1_state, __ATOMIC_ACQUIRE);
-        if (st == SLOT_IDLE) {
+        if (st != SLOT_PENDING && st != SLOT_STOP) {
             uint64_t t0 = 0;
             uint32_t iters = 0;
-            while ((st = __atomic_load_n(&ctx->rail1_state, __ATOMIC_ACQUIRE)) == SLOT_IDLE) {
+            while ((st = __atomic_load_n(&ctx->rail1_state, __ATOMIC_ACQUIRE)) != SLOT_PENDING && st != SLOT_STOP) {
                 if (spin_budget_ns > 0) {
                     cpu_relax();
                     iters++;
@@ -451,13 +451,13 @@ static void *rail1_thread_main(void *arg) {
                         uint64_t now = now_monotonic_ns();
                         if (t0 == 0) t0 = now;
                         else if (now - t0 >= spin_budget_ns) {
-                            futex_wait_u32(&ctx->rail1_state, SLOT_IDLE);
+                            futex_wait_u32(&ctx->rail1_state, st);
                             t0 = 0;
                             iters = 0;
                         }
                     }
                 } else {
-                    futex_wait_u32(&ctx->rail1_state, SLOT_IDLE);
+                    futex_wait_u32(&ctx->rail1_state, st);
                 }
             }
         }
@@ -541,6 +541,7 @@ static int run_dual_rail_send(
     int rc1 = ctx->rail1_task.status;
     int err1 = ctx->rail1_task.err_code;
     __atomic_store_n(&ctx->rail1_state, SLOT_IDLE, __ATOMIC_RELEASE);
+    futex_wake_one(&ctx->rail1_state);
 
     *out_r0 = split;
     *out_r1 = (uint64_t)part1_len + sizeof(Ep4Rail2Hdr);
@@ -592,6 +593,7 @@ static int run_dual_rail_recv(
     int rc1 = ctx->rail1_task.status;
     int err1 = ctx->rail1_task.err_code;
     __atomic_store_n(&ctx->rail1_state, SLOT_IDLE, __ATOMIC_RELEASE);
+    futex_wake_one(&ctx->rail1_state);
 
     *out_r0 = split;
     *out_r1 = (uint64_t)part1_len + sizeof(Ep4Rail2Hdr);
@@ -1070,6 +1072,7 @@ int ep4_c_wait_combine_async(Ep4CContext *ctx, Ep4CombineResult *out_res) {
     }
     int rc = ctx->coord_res.status;
     __atomic_store_n(&ctx->coord_state, SLOT_IDLE, __ATOMIC_RELEASE);
+    futex_wake_one(&ctx->coord_state);
     return rc;
 }
 
