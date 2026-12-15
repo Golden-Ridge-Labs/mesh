@@ -18,6 +18,7 @@ import ctypes
 import errno
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -31,7 +32,17 @@ from typing import Any, Literal
 import torch
 
 from .abi_schema import STREAM_I8_LEVELS, ScaleFmt
-from .codec_algebra import CodecExpr, StreamLutCode
+from .basis_gauge_types import IDENTITY_BASIS, OrthoKind, RAD_FWHT64_BASIS
+from .codec_algebra import (
+    ATOM_INT2,
+    ATOM_INT8,
+    CodecAtom,
+    CodecExpr,
+    MixedRadixPack,
+    OrthoWrap,
+    SparseOutlierSplit,
+    StreamLutCode,
+)
 from .codec_types import Direction, ExecCodomain, StreamRole
 from .eager_guard import allow_compiler_frontend
 from .sm120_nvrtc_runtime import CUDA_SUCCESS, CudaDriverBinding
@@ -40,6 +51,29 @@ MoEMode = Literal["explicit_active", "grouped_indirect"]
 MoEWeightMode = Literal["mxfp4_native", "sm120_sub4"]
 MoEIoBackendKind = Literal["io_uring", "pread"]
 Mxfp4WeightDtypeKind = Literal["uint8", "int8", "float4_e2m1fn_x2"]
+Sub4CodecKind = Literal[
+    "lut3b",
+    "lut2b",
+    "trit5_mr2x2",
+    "swar_tans_mr2x2",
+    "trit5_sparse_outlier",
+    "lut2b_sparse_outlier",
+]
+Layer0ProtectMode = Literal["mxfp4_native", "lut3b", "same"]
+
+_VALID_SUB4_CODECS: tuple[str, ...] = (
+    "lut3b",
+    "lut2b",
+    "trit5_mr2x2",
+    "swar_tans_mr2x2",
+    "trit5_sparse_outlier",
+    "lut2b_sparse_outlier",
+)
+_VALID_LAYER0_MODES: tuple[str, ...] = ("mxfp4_native", "lut3b", "same")
+_TRIT5_SPARSE_SCALE_MUL: int = 16
+_LUT2B_SPARSE_LEVELS: tuple[int, ...] = (-24, -8, 8, 24)
+_SWAR_TANS_FREQS: tuple[int, int, int] = (8, 16, 8)
+_SWAR_TANS_STATE_BITS: int = 5
 
 _ALIGN_BYTES = 256
 _EXPLICIT_PROJS: tuple[str, ...] = ("gate_proj", "up_proj", "down_proj")
@@ -1856,6 +1890,713 @@ def decode_mxfp4_tensor(
         return decoded.to(dtype=out_dtype).contiguous()
 
 
+_MASK64 = (1 << 64) - 1
+_FWHT64_MAT_CACHE: dict[tuple[int, int, bool], torch.Tensor] = {}
+_SWAR_TANS_TABLE_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_POW3_5_CACHE: dict[int, torch.Tensor] = {}
+_LUT2B_SPARSE_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _dev_cache_key(device: torch.device) -> int:
+    return int(0 if device.index is None else device.index) if device.type == "cuda" else -1
+
+
+def _get_fwht64_matrix(device: torch.device, rad_sign_mask: int, *, inverse: bool = False) -> torch.Tensor:
+    m64 = int(rad_sign_mask) & _MASK64
+    key = (_dev_cache_key(device), m64, bool(inverse))
+    cached = _FWHT64_MAT_CACHE.get(key)
+    if cached is not None and cached.device == device:
+        return cached
+    with allow_compiler_frontend("sm120_moe_offload.fwht64_mat"):
+        idx = torch.arange(64, dtype=torch.int64)
+        bits = idx.unsqueeze(1) & idx.unsqueeze(0)
+        pop = torch.zeros_like(bits)
+        for b in range(6):
+            pop = pop + ((bits >> b) & 1)
+        h64 = torch.where((pop & 1) == 0, 0.125, -0.125).to(torch.float32)
+        if m64:
+            signs = torch.tensor(
+                [-1.0 if ((m64 >> j) & 1) else 1.0 for j in range(64)],
+                dtype=torch.float32,
+            )
+            mat = (h64 * signs.unsqueeze(0)) if inverse else (signs.unsqueeze(1) * h64)
+        else:
+            mat = h64
+        mat_dev = mat.to(device=device, dtype=torch.float32).contiguous()
+    _FWHT64_MAT_CACHE[key] = mat_dev
+    return mat_dev
+
+
+def fwht64_rademacher_gpu(
+    x: torch.Tensor,
+    *,
+    rad_sign_mask: int = int(RAD_FWHT64_BASIS.rad_sign_mask),
+    inverse: bool = False,
+    mat: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fast vectorized GPU orthonormal 64-element Rademacher Walsh-Hadamard transform along dim -1."""
+    if x.ndim < 1:
+        raise ValueError(f"fwht64_rademacher_gpu requires ndim >= 1, got shape {tuple(x.shape)}")
+    k = int(x.shape[-1])
+    if k <= 0 or (k % 64) != 0:
+        raise ValueError(f"fwht64_rademacher_gpu requires last dim divisible by 64, got {k}")
+    with allow_compiler_frontend("sm120_moe_offload.fwht64"):
+        m = (
+            mat
+            if (mat is not None and mat.device == x.device and mat.dtype == torch.float32 and tuple(mat.shape) == (64, 64))
+            else _get_fwht64_matrix(x.device, rad_sign_mask, inverse=inverse)
+        )
+        y = torch.matmul(x.to(torch.float32).reshape(-1, 64), m)
+        return y.reshape(x.shape).contiguous()
+
+
+def _get_pow3_5_gpu(device: torch.device) -> torch.Tensor:
+    key = _dev_cache_key(device)
+    cached = _POW3_5_CACHE.get(key)
+    if cached is not None and cached.device == device:
+        return cached
+    with allow_compiler_frontend("sm120_moe_offload.pow3"):
+        t = torch.tensor([1, 3, 9, 27, 81], dtype=torch.int32, device=device)
+    _POW3_5_CACHE[key] = t
+    return t
+
+
+def _get_swar_tans_gpu_tables(
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = _dev_cache_key(device)
+    cached = _SWAR_TANS_TABLE_CACHE.get(key)
+    if cached is not None and cached[0].device == device:
+        return cached
+    from .codec_micro_ir import build_swar_tans_table
+
+    lut_vals, slots_by_sym = build_swar_tans_table(_SWAR_TANS_FREQS, _SWAR_TANS_STATE_BITS)
+    L = 1 << _SWAR_TANS_STATE_BITS
+    nb_list: list[int] = []
+    mask_list: list[int] = []
+    next_x_rows: list[list[int]] = []
+    for s, f_s in enumerate(_SWAR_TANS_FREQS):
+        nb_s = 0
+        while (L >> nb_s) >= 2 * f_s:
+            nb_s += 1
+        nb_list.append(nb_s)
+        mask_list.append((1 << nb_s) - 1)
+        row: list[int] = []
+        for x_off in range(L):
+            x_val = L + x_off
+            z = x_val >> nb_s
+            if not (f_s <= z < 2 * f_s):
+                raise AssertionError(f"SWAR-tANS table build invariant failed: s={s}, x={x_val}, z={z}, f={f_s}")
+            row.append(L + int(slots_by_sym[s][z - f_s]))
+        next_x_rows.append(row)
+    with allow_compiler_frontend("sm120_moe_offload.swar_tans_tbl"):
+        nb_t = torch.tensor(nb_list, dtype=torch.int64, device=device)
+        mask_t = torch.tensor(mask_list, dtype=torch.int64, device=device)
+        next_x_t = torch.tensor(next_x_rows, dtype=torch.int64, device=device)
+        lut_i32 = torch.tensor(lut_vals, dtype=torch.int64, device=device).to(torch.int32).contiguous()
+    res = (nb_t, mask_t, next_x_t, lut_i32)
+    _SWAR_TANS_TABLE_CACHE[key] = res
+    return res
+
+
+def _get_lut2b_sparse_gpu(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = _dev_cache_key(device)
+    cached = _LUT2B_SPARSE_CACHE.get(key)
+    if cached is not None and cached[0].device == device:
+        return cached
+    with allow_compiler_frontend("sm120_moe_offload.lut2b_sp"):
+        lut_i8 = torch.tensor(_LUT2B_SPARSE_LEVELS, dtype=torch.int8, device=device)
+        lut_f32 = lut_i8.to(torch.float32)
+        mids_f32 = (0.5 * (lut_f32[1:] + lut_f32[:-1])).contiguous()
+    res = (lut_i8, lut_f32, mids_f32)
+    _LUT2B_SPARSE_CACHE[key] = res
+    return res
+
+
+def normalize_sub4_codec_name(
+    sub4_codec: str | None,
+    *,
+    sub4_bits: int = 2,
+) -> Sub4CodecKind:
+    """Resolve optional ``sub4_codec`` string (falling back to ``sub4_bits`` 2/3 for backwards compatibility)."""
+    if sub4_codec is None:
+        b_i = int(sub4_bits)
+        if b_i == 3:
+            return "lut3b"
+        if b_i == 2:
+            return "lut2b"
+        raise ValueError(f"sub4_bits must be 2 or 3 when sub4_codec is None, got {sub4_bits!r}")
+    key = str(sub4_codec).strip().lower()
+    if key not in _VALID_SUB4_CODECS:
+        raise ValueError(f"Unsupported sub4_codec={sub4_codec!r}; expected one of {_VALID_SUB4_CODECS}")
+    return key  # type: ignore[return-value]
+
+
+def _resolve_layer0_mode(
+    layer0_mode: Layer0ProtectMode | None,
+    layer0_protect_bits: int | None,
+) -> Layer0ProtectMode:
+    if layer0_mode is not None:
+        m = str(layer0_mode).strip().lower()
+        if m not in _VALID_LAYER0_MODES:
+            raise ValueError(f"Unsupported layer0_mode={layer0_mode!r}; expected one of {_VALID_LAYER0_MODES}")
+        return m  # type: ignore[return-value]
+    if layer0_protect_bits is not None:
+        bi = int(layer0_protect_bits)
+        if bi == 4:
+            return "mxfp4_native"
+        if bi == 3:
+            return "lut3b"
+        if bi == 2:
+            return "same"
+        raise ValueError(f"Unsupported layer0_protect_bits={layer0_protect_bits!r}; expected 4, 3, or 2")
+    return "mxfp4_native"
+
+
+def resolve_phase3_sub4_codec_expr(
+    sub4_codec: Sub4CodecKind | None = None,
+    *,
+    sub4_bits: int = 2,
+    use_fwht64: bool = True,
+    sparse_k: int = 2,
+) -> CodecExpr:
+    """Build the canonical SM 120 Phase-3 ``CodecExpr`` matching ``emit_sm120_sub4_i8_gemm_cuda``."""
+    name = normalize_sub4_codec_name(sub4_codec, sub4_bits=sub4_bits)
+    k_sp = int(sparse_k)
+    if name in ("trit5_sparse_outlier", "lut2b_sparse_outlier") and not (1 <= k_sp <= 8):
+        raise ValueError(f"sparse_k must be in [1, 8] for {name!r}, got {sparse_k}")
+
+    if name == "lut3b":
+        core: CodecExpr = StreamLutCode(
+            bits_per_index=3,
+            group_dim=1,
+            stages=1,
+            codebook_codomain=ExecCodomain.I8,
+            scale_fmt=ScaleFmt.BLK64_FP16,
+        )
+    elif name == "lut2b":
+        core = StreamLutCode(
+            bits_per_index=2,
+            group_dim=1,
+            stages=1,
+            codebook_codomain=ExecCodomain.I8,
+            scale_fmt=ScaleFmt.BLK64_FP16,
+        )
+    elif name == "trit5_mr2x2":
+        core = MixedRadixPack(
+            ATOM_INT2,
+            row_pack=1,
+            col_pack=2,
+            base_a=1,
+            base_w=16,
+            k_window=64,
+            q_a_max=1,
+            q_w_max=1,
+            carry_free_mma=True,
+            scale_fmt=ScaleFmt.BLK64_FP16,
+            storage_packing="trit5",
+        )
+    elif name == "swar_tans_mr2x2":
+        core = MixedRadixPack(
+            ATOM_INT2,
+            row_pack=1,
+            col_pack=2,
+            base_a=1,
+            base_w=16,
+            k_window=64,
+            q_a_max=1,
+            q_w_max=1,
+            carry_free_mma=True,
+            scale_fmt=ScaleFmt.BLK64_FP16,
+            storage_packing="swar_tans",
+        )
+    elif name == "trit5_sparse_outlier":
+        bulk_t5 = MixedRadixPack(
+            ATOM_INT2,
+            row_pack=1,
+            col_pack=2,
+            base_a=1,
+            base_w=16,
+            k_window=64,
+            q_a_max=1,
+            q_w_max=1,
+            carry_free_mma=True,
+            scale_fmt=ScaleFmt.BLK64_FP16,
+            storage_packing="trit5",
+        )
+        core = SparseOutlierSplit(k_outliers=k_sp, block_size=64, outlier=ATOM_INT8, bulk=bulk_t5)
+    elif name == "lut2b_sparse_outlier":
+        bulk_l2 = StreamLutCode(
+            bits_per_index=2,
+            group_dim=1,
+            stages=1,
+            codebook_codomain=ExecCodomain.I8,
+            scale_fmt=ScaleFmt.BLK64_FP16,
+        )
+        core = SparseOutlierSplit(k_outliers=k_sp, block_size=64, outlier=ATOM_INT8, bulk=bulk_l2)
+    else:
+        raise ValueError(f"Unsupported sub4_codec={name!r}")
+
+    if use_fwht64:
+        return OrthoWrap(RAD_FWHT64_BASIS, core)
+    return core
+
+
+def _unwrap_ortho_chain(expr: CodecExpr) -> tuple[CodecExpr, tuple[tuple[int, bool], ...]]:
+    steps: list[tuple[int, bool]] = []
+    cur: CodecExpr = expr
+    while isinstance(cur, OrthoWrap):
+        b = cur.basis
+        if b != IDENTITY_BASIS and b.kind != OrthoKind.NONE:
+            if b.kind == OrthoKind.RADEMACHER_FWHT:
+                steps.append((int(b.rad_sign_mask) & _MASK64, bool(cur.is_transposed)))
+            elif b.kind == OrthoKind.PLAIN_FWHT:
+                steps.append((0, bool(cur.is_transposed)))
+            else:
+                raise NotImplementedError(f"TODO: Phase-3 GPU packer unsupported OrthoKind={b.kind!r}")
+        cur = cur.inner
+    return cur, tuple(steps)
+
+
+def _infer_sub4_codec_name(expr: CodecExpr) -> str:
+    core, _ = _unwrap_ortho_chain(expr)
+    if isinstance(core, StreamLutCode):
+        if int(core.bits_per_index) == 3:
+            return "lut3b"
+        if int(core.bits_per_index) == 2:
+            return "lut2b"
+        return f"lut{int(core.bits_per_index)}b"
+    if isinstance(core, MixedRadixPack):
+        if core.storage_packing == "trit5":
+            return "trit5_mr2x2"
+        if core.storage_packing == "swar_tans":
+            return "swar_tans_mr2x2"
+        return core.label()
+    if isinstance(core, SparseOutlierSplit):
+        if isinstance(core.bulk, MixedRadixPack) and core.bulk.storage_packing == "trit5":
+            return "trit5_sparse_outlier"
+        if isinstance(core.bulk, StreamLutCode) and int(core.bulk.bits_per_index) == 2:
+            return "lut2b_sparse_outlier"
+        return core.label()
+    return core.label()
+
+
+def _fit_ternary_blk64(
+    wb: torch.Tensor,
+    *,
+    valid_mask: torch.Tensor | None = None,
+    min_scale: torch.Tensor | None = None,
+    n_iters: int = 3,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """MSE-optimal per-64-block ternary ``{-1, 0, +1}`` quantization returning ``(trits_i32, scale_f32)``."""
+    absw = wb.abs()
+    if valid_mask is not None:
+        absw_v = torch.where(valid_mask, absw, torch.zeros_like(absw))
+        cnt_v = valid_mask.sum(dim=-1).clamp_min(1).to(torch.float32)
+        rms = (absw_v.pow(2).sum(dim=-1) / cnt_v).sqrt()
+    else:
+        absw_v = absw
+        rms = wb.pow(2).mean(dim=-1).sqrt()
+    sc = (rms * 1.2240).clamp_min(1e-7)
+    for _ in range(max(1, int(n_iters))):
+        active = absw_v >= (0.5 * sc.unsqueeze(-1))
+        cnt = active.sum(dim=-1)
+        num = torch.where(active, absw_v, torch.zeros_like(absw_v)).sum(dim=-1)
+        sc = torch.where(cnt > 0, num / cnt.clamp_min(1).to(torch.float32), sc).clamp_min(1e-7)
+    if min_scale is not None:
+        sc = torch.maximum(sc, min_scale)
+    nonzero = absw.amax(dim=-1) > 0.0
+    if min_scale is not None:
+        nonzero = nonzero | (min_scale > 0.0)
+    sc = torch.where(nonzero, sc, torch.zeros_like(sc))
+    return wb, sc
+
+
+def _pack_trit5_gpu(trits: torch.Tensor) -> torch.Tensor:
+    """Vectorized GPU 5-trits-per-byte packer (``[N, nb, 64]`` in ``{-1,0,+1}`` -> ``[N, nb, 13]`` uint8)."""
+    n, nb, k_b = int(trits.shape[0]), int(trits.shape[1]), int(trits.shape[2])
+    if k_b != 64:
+        raise ValueError(f"_pack_trit5_gpu expects block size 64, got {k_b}")
+    u = (trits.to(torch.int32) + 1).clamp(0, 2)
+    u_pad = torch.nn.functional.pad(u, (0, 1), value=1)
+    p3 = _get_pow3_5_gpu(trits.device)
+    packed = (u_pad.reshape(n, nb, 13, 5) * p3).sum(dim=-1)
+    return packed.to(torch.uint8).contiguous()
+
+
+def _unpack_trit5_gpu(data_u8: torch.Tensor, n: int, nb: int) -> torch.Tensor:
+    """Bit-exact inverse of ``_pack_trit5_gpu`` returning ``[N, nb, 64]`` int8 in ``{-1, 0, +1}``."""
+    v = data_u8.reshape(n, nb, 13).to(torch.int32)
+    t0 = (v % 3) - 1; v = torch.div(v, 3, rounding_mode="floor")
+    t1 = (v % 3) - 1; v = torch.div(v, 3, rounding_mode="floor")
+    t2 = (v % 3) - 1; v = torch.div(v, 3, rounding_mode="floor")
+    t3 = (v % 3) - 1; v = torch.div(v, 3, rounding_mode="floor")
+    t4 = (v % 3) - 1
+    return torch.stack((t0, t1, t2, t3, t4), dim=-1).reshape(n, nb, 65)[..., :64].to(torch.int8).contiguous()
+
+
+def _pack_swar_tans_gpu(trits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Vectorized GPU 4-way SWAR-tANS encoder matching ``codec_micro_ir.pack_swar_tans_block`` bit-for-bit."""
+    n, nb, k_b = int(trits.shape[0]), int(trits.shape[1]), int(trits.shape[2])
+    if k_b != 64:
+        raise ValueError(f"_pack_swar_tans_gpu expects block size 64, got {k_b}")
+    dev = trits.device
+    nb_tbl, mask_tbl, next_x_tbl, lut_i32 = _get_swar_tans_gpu_tables(dev)
+    L = 1 << _SWAR_TANS_STATE_BITS
+    syms = (trits.to(torch.int64) + 1).clamp(0, 2).reshape(n, nb, 16, 4)
+    x = torch.full((n, nb, 4), L, dtype=torch.int64, device=dev)
+    emitted_bits = torch.empty((n, nb, 16, 4), dtype=torch.int64, device=dev)
+    emitted_nb = torch.empty((n, nb, 16, 4), dtype=torch.int64, device=dev)
+    for step in range(15, -1, -1):
+        s = syms[:, :, step, :]
+        emitted_bits[:, :, step, :] = x & mask_tbl[s]
+        emitted_nb[:, :, step, :] = nb_tbl[s]
+        x = next_x_tbl[s, x - L]
+    state4_i64 = x[..., 0] | (x[..., 1] << 8) | (x[..., 2] << 16) | (x[..., 3] << 24)
+    states_i32 = (state4_i64 & 0xFFFFFFFF).to(torch.int32).contiguous()
+    bitpos = torch.cumsum(emitted_nb, dim=2) - emitted_nb
+    words_i64 = (emitted_bits << bitpos).sum(dim=2)
+    words_i32 = (words_i64 & 0xFFFFFFFF).to(torch.int32).contiguous()
+    return words_i32, states_i32, lut_i32
+
+
+def _unpack_swar_tans_gpu(
+    data_u32: torch.Tensor,
+    states_u32: torch.Tensor,
+    tans_lut: torch.Tensor,
+    n: int,
+    nb: int,
+) -> torch.Tensor:
+    """Bit-exact inverse of ``_pack_swar_tans_gpu`` returning ``[N, nb, 64]`` int8 in ``{-1, 0, +1}``."""
+    dev = data_u32.device
+    words = data_u32.contiguous().view(torch.uint8).view(torch.int32).reshape(n, nb, 4).to(torch.int64) & 0xFFFFFFFF
+    st_raw = states_u32.contiguous().view(torch.uint8).view(torch.int32).reshape(n, nb).to(torch.int64) & 0xFFFFFFFF
+    lut64 = tans_lut.contiguous().view(torch.uint8).view(torch.int32).reshape(32).to(torch.int64) & 0xFFFFFFFF
+    mask = (1 << _SWAR_TANS_STATE_BITS) - 1
+    sts = torch.stack([(st_raw >> (8 * j)) & 0xFF for j in range(4)], dim=-1)
+    bpos = torch.zeros_like(sts)
+    out = torch.empty((n, nb, 16, 4), dtype=torch.int8, device=dev)
+    for step in range(16):
+        e = lut64[sts & mask]
+        sym = e & 0xFF
+        nb_b = (e >> 8) & 0xFF
+        base = (e >> 16) & 0xFF
+        refill = (words >> bpos) & ((1 << nb_b) - 1)
+        sts = base + refill
+        bpos = bpos + nb_b
+        out[:, :, step, :] = (sym - 1).to(torch.int8)
+    return out.reshape(n, nb, 64).contiguous()
+
+
+def _pack_2b_indices_gpu(idxs: torch.Tensor) -> torch.Tensor:
+    c = (idxs.to(torch.uint8) & 0x3)
+    return (c[..., 0::4] | (c[..., 1::4] << 2) | (c[..., 2::4] << 4) | (c[..., 3::4] << 6)).contiguous()
+
+
+def _unpack_2b_indices_gpu(data_u8: torch.Tensor, n: int, nb: int) -> torch.Tensor:
+    b = data_u8.reshape(n, nb, 16).to(torch.int64)
+    return torch.stack((b & 3, (b >> 2) & 3, (b >> 4) & 3, (b >> 6) & 3), dim=-1).reshape(n, nb, 64)
+
+
+def _unpack_3b_indices_gpu(data_u8: torch.Tensor, n: int, nb: int) -> torch.Tensor:
+    b = data_u8.reshape(n, nb, 8, 3).to(torch.int64)
+    w24 = b[..., 0] | (b[..., 1] << 8) | (b[..., 2] << 16)
+    return torch.stack([(w24 >> (3 * j)) & 7 for j in range(8)], dim=-1).reshape(n, nb, 64)
+
+
+def _assemble_aligned_streams_u8(
+    streams: Mapping[str, torch.Tensor],
+    ordered_names: Sequence[str],
+    *,
+    align_bytes: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, tuple[tuple[str, int, int], ...]]:
+    cursor = 0
+    offsets: list[tuple[str, int, int]] = []
+    chunks: list[tuple[int, torch.Tensor]] = []
+    for nm in ordered_names:
+        raw_u8 = streams[nm].contiguous().view(torch.uint8).reshape(-1)
+        off = _align_up(cursor, align_bytes)
+        sz = int(raw_u8.numel())
+        offsets.append((nm, off, sz))
+        chunks.append((off, raw_u8))
+        cursor = off + max(align_bytes, _align_up(sz, align_bytes))
+    buf = torch.zeros((cursor,), dtype=torch.uint8, device=device)
+    for off, raw_u8 in chunks:
+        if raw_u8.numel() > 0:
+            buf[off : off + int(raw_u8.numel())].copy_(raw_u8)
+    return buf, tuple(offsets)
+
+
+def pack_phase3_sub4_streams(
+    w_f32: torch.Tensor,
+    codec_expr: CodecExpr,
+    *,
+    fwht64_mat: torch.Tensor | None = None,
+) -> tuple[dict[str, torch.Tensor], tuple[str, ...]]:
+    """Fast GPU packer for all SM 120 Phase-3 sub-4-bit codecs returning ``(stream_dict, ordered_names)``.
+
+    Stream layouts match ``emit_sm120_sub4_i8_gemm_cuda`` bit-for-bit:
+      - ``lut3b`` / ``lut2b``: ``data [N, nb, 24|16] u8``, ``lut [8|4] i8``, ``scale [N, nb] f16``.
+      - ``trit5_mr2x2``: ``data [N, nb, 13] u8``, ``scale [N, nb] f16``.
+      - ``swar_tans_mr2x2``: ``data [N, nb, 4] u32``, ``tans_states [N, nb] u32``, ``tans_lut [32] u32``, ``scale [N, nb] f16``.
+      - ``trit5_sparse_outlier``: ``bulk_data [N, nb, 13] u8`` (``{-16,0,+16}`` i8), ``bulk_scale [N, nb] f16``,
+        ``sp_idx [N, nb, k] u8``, ``sp_val [N, nb, k] i8`` (overwrite).
+      - ``lut2b_sparse_outlier``: ``bulk_data [N, nb, 16] u8``, ``bulk_lut [4] i8`` (``[-24,-8,8,24]``),
+        ``bulk_scale [N, nb] f16``, ``sp_idx [N, nb, k] u8``, ``sp_val [N, nb, k] i8`` (overwrite).
+    """
+    if w_f32.ndim != 2:
+        raise ValueError(f"pack_phase3_sub4_streams expects 2D weight [N, K], got {tuple(w_f32.shape)}")
+    n, k = int(w_f32.shape[0]), int(w_f32.shape[1])
+    if k <= 0 or (k % 64) != 0:
+        raise ValueError(f"Phase-3 sub4 packing requires K divisible by 64, got {(n, k)}")
+    nb = k // 64
+    core, ortho_steps = _unwrap_ortho_chain(codec_expr)
+
+    with allow_compiler_frontend("sm120_moe_offload.pack_phase3_sub4"):
+        w_work = w_f32.detach().to(torch.float32).contiguous()
+        for idx_o, (rad_mask, tr_inv) in enumerate(ortho_steps):
+            use_mat = fwht64_mat if (idx_o == 0 and not tr_inv and rad_mask == (int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64)) else None
+            w_work = fwht64_rademacher_gpu(w_work, rad_sign_mask=rad_mask, inverse=tr_inv, mat=use_mat)
+
+        f16_max = float(torch.finfo(torch.float16).max)
+        wb = w_work.reshape(n, nb, 64)
+
+        if isinstance(core, MixedRadixPack) and core.storage_packing in ("trit5", "swar_tans"):
+            if core.scale_fmt != ScaleFmt.BLK64_FP16:
+                raise NotImplementedError(
+                    f"TODO: Phase-3 GPU packer requires ScaleFmt.BLK64_FP16 for {core.storage_packing!r}, got {core.scale_fmt!r}"
+                )
+            _, sc_f32 = _fit_ternary_blk64(wb)
+            nonzero = wb.abs().amax(dim=-1) > 0.0
+            scale_f16 = torch.where(nonzero, sc_f32.clamp(1e-7, f16_max), torch.zeros_like(sc_f32)).to(torch.float16).contiguous()
+            sc_eff = scale_f16.to(torch.float32).unsqueeze(-1)
+            trits = torch.where(
+                sc_eff > 0.0,
+                torch.where(wb >= 0.5 * sc_eff, 1, torch.where(wb <= -0.5 * sc_eff, -1, 0)),
+                torch.zeros_like(wb, dtype=torch.int32),
+            )
+            if core.storage_packing == "trit5":
+                return (
+                    {"data": _pack_trit5_gpu(trits), "scale": scale_f16},
+                    ("data", "scale"),
+                )
+            words_u32, states_u32, lut_u32 = _pack_swar_tans_gpu(trits)
+            return (
+                {"data": words_u32, "tans_states": states_u32, "tans_lut": lut_u32, "scale": scale_f16},
+                ("data", "tans_states", "tans_lut", "scale"),
+            )
+
+        if (
+            isinstance(core, SparseOutlierSplit)
+            and int(core.k_outliers) > 0
+            and int(core.block_size) == 64
+            and isinstance(core.outlier, CodecAtom)
+            and core.outlier.kind == ATOM_INT8.kind
+        ):
+            k_out = int(core.k_outliers)
+            top_idx = torch.topk(wb.abs(), k=k_out, dim=-1, largest=True, sorted=True).indices
+            top_val = torch.gather(wb, dim=-1, index=top_idx)
+            is_bulk = torch.ones((n, nb, 64), dtype=torch.bool, device=wb.device)
+            is_bulk.scatter_(dim=-1, index=top_idx, value=False)
+            block_nonzero = wb.abs().amax(dim=-1) > 0.0
+            top_amax = top_val.abs().amax(dim=-1)
+
+            if isinstance(core.bulk, MixedRadixPack) and core.bulk.storage_packing == "trit5":
+                if core.bulk.scale_fmt != ScaleFmt.BLK64_FP16:
+                    raise NotImplementedError(
+                        f"TODO: Phase-3 trit5_sparse_outlier requires ScaleFmt.BLK64_FP16, got {core.bulk.scale_fmt!r}"
+                    )
+                bulk_w = wb.clone().scatter_(dim=-1, index=top_idx, value=0.0)
+                _, sc_bulk_f32 = _fit_ternary_blk64(bulk_w, valid_mask=is_bulk)
+                unit_sc = torch.maximum(sc_bulk_f32 / float(_TRIT5_SPARSE_SCALE_MUL), top_amax / 127.0)
+                bulk_scale_f16 = torch.where(
+                    block_nonzero, unit_sc.clamp(1e-7, f16_max), torch.zeros_like(unit_sc)
+                ).to(torch.float16).contiguous()
+                bs_eff = bulk_scale_f16.to(torch.float32).unsqueeze(-1)
+                sc_tern = bs_eff * float(_TRIT5_SPARSE_SCALE_MUL)
+                trits = torch.where(
+                    (sc_tern > 0.0) & is_bulk,
+                    torch.where(bulk_w >= 0.5 * sc_tern, 1, torch.where(bulk_w <= -0.5 * sc_tern, -1, 0)),
+                    torch.zeros_like(wb, dtype=torch.int32),
+                )
+                sp_idx = top_idx.to(torch.uint8).contiguous()
+                sp_val = torch.where(
+                    bs_eff > 0.0,
+                    torch.round(top_val / torch.where(bs_eff > 0.0, bs_eff, torch.ones_like(bs_eff))).clamp(-127.0, 127.0),
+                    torch.zeros_like(top_val),
+                ).to(torch.int8).contiguous()
+                return (
+                    {
+                        "bulk_data": _pack_trit5_gpu(trits),
+                        "bulk_scale": bulk_scale_f16,
+                        "sp_idx": sp_idx,
+                        "sp_val": sp_val,
+                    },
+                    ("bulk_data", "bulk_scale", "sp_idx", "sp_val"),
+                )
+
+            if isinstance(core.bulk, StreamLutCode) and int(core.bulk.bits_per_index) == 2 and core.bulk.scale_fmt == ScaleFmt.BLK64_FP16:
+                lut_i8, lut_f32, mids_f32 = _get_lut2b_sparse_gpu(wb.device)
+                bulk_cnt = float(max(1, 64 - k_out))
+                bulk_rms = (torch.where(is_bulk, wb.pow(2), torch.zeros_like(wb)).sum(dim=-1) / bulk_cnt).sqrt()
+                max_lvl = float(lut_f32.abs().amax().item())
+                sc_unit = (bulk_rms * (1.5104 / max_lvl)).clamp_min(1e-7)
+                for _ in range(3):
+                    q_all = lut_f32[torch.bucketize(wb / sc_unit.unsqueeze(-1), mids_f32)]
+                    q_b = torch.where(is_bulk, q_all, torch.zeros_like(q_all))
+                    w_b = torch.where(is_bulk, wb, torch.zeros_like(wb))
+                    den = q_b.pow(2).sum(dim=-1)
+                    num = (w_b * q_b).sum(dim=-1)
+                    sc_unit = torch.where((den > 0.0) & (num > 0.0), num / den.clamp_min(1e-18), sc_unit).clamp_min(1e-7)
+                sc_unit = torch.maximum(sc_unit, top_amax / 127.0)
+                bulk_scale_f16 = torch.where(
+                    block_nonzero, sc_unit.clamp(1e-7, f16_max), torch.zeros_like(sc_unit)
+                ).to(torch.float16).contiguous()
+                bs_eff = bulk_scale_f16.to(torch.float32).unsqueeze(-1)
+                safe_bs = torch.where(bs_eff > 0.0, bs_eff, torch.ones_like(bs_eff))
+                idxs = torch.bucketize(wb / safe_bs, mids_f32)
+                sp_idx = top_idx.to(torch.uint8).contiguous()
+                sp_val = torch.where(
+                    bs_eff > 0.0,
+                    torch.round(top_val / safe_bs).clamp(-127.0, 127.0),
+                    torch.zeros_like(top_val),
+                ).to(torch.int8).contiguous()
+                return (
+                    {
+                        "bulk_data": _pack_2b_indices_gpu(idxs),
+                        "bulk_lut": lut_i8.contiguous(),
+                        "bulk_scale": bulk_scale_f16,
+                        "sp_idx": sp_idx,
+                        "sp_val": sp_val,
+                    },
+                    ("bulk_data", "bulk_lut", "bulk_scale", "sp_idx", "sp_val"),
+                )
+
+        from .codec_optimizer import _pack_streams_recursive
+
+        streams: dict[str, torch.Tensor] = {}
+        _pack_streams_recursive(w_work, core, "", streams, absorb_fwht64=False)
+        from .codec_micro_ir import lower_codec_expr
+
+        ordered = [
+            sp.name
+            for sp in lower_codec_expr(core, direction=Direction.DECODE, skip_fwht=True).inputs
+            if not sp.is_scalar and sp.name in streams
+        ]
+        ordered.extend(k_nm for k_nm in streams if k_nm not in ordered)
+        return streams, tuple(ordered)
+
+
+def pack_phase3_sub4_tensor(
+    w_f32: torch.Tensor,
+    codec_expr: CodecExpr,
+    *,
+    align_bytes: int = _ALIGN_BYTES,
+    fwht64_mat: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, tuple[tuple[str, int, int], ...]]:
+    """Pack a 2D weight matrix into a 256B-aligned SM 120 Phase-3 sub-4-bit blob + stream offsets."""
+    with allow_compiler_frontend("sm120_moe_offload.pack_phase3_tensor"):
+        streams, ordered = pack_phase3_sub4_streams(w_f32, codec_expr, fwht64_mat=fwht64_mat)
+        return _assemble_aligned_streams_u8(streams, ordered, align_bytes=align_bytes, device=w_f32.device)
+
+
+def dequant_phase3_sub4_streams(
+    streams: Mapping[str, torch.Tensor],
+    codec_expr: CodecExpr,
+    shape: tuple[int, int],
+    *,
+    fwht64_mat: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Bit-exact GPU dequantizer matching ``pack_phase3_sub4_streams`` and ``emit_sm120_sub4_i8_gemm_cuda``."""
+    n, k = int(shape[0]), int(shape[1])
+    if k <= 0 or (k % 64) != 0:
+        raise ValueError(f"dequant_phase3_sub4_streams requires K divisible by 64, got {shape}")
+    nb = k // 64
+    core, ortho_steps = _unwrap_ortho_chain(codec_expr)
+
+    with allow_compiler_frontend("sm120_moe_offload.dequant_phase3"):
+        if isinstance(core, MixedRadixPack) and core.storage_packing in ("trit5", "swar_tans"):
+            sc = streams["scale"].contiguous().view(torch.uint8).view(torch.float16).reshape(n, nb).to(torch.float32)
+            if core.storage_packing == "trit5":
+                q_i8 = _unpack_trit5_gpu(streams["data"].contiguous().view(torch.uint8), n, nb)
+            else:
+                q_i8 = _unpack_swar_tans_gpu(streams["data"], streams["tans_states"], streams["tans_lut"], n, nb)
+            w_rot = (q_i8.to(torch.float32) * sc.unsqueeze(-1)).reshape(n, k)
+        elif (
+            isinstance(core, SparseOutlierSplit)
+            and int(core.k_outliers) > 0
+            and int(core.block_size) == 64
+            and isinstance(core.outlier, CodecAtom)
+            and core.outlier.kind == ATOM_INT8.kind
+        ):
+            k_out = int(core.k_outliers)
+            sc = streams["bulk_scale"].contiguous().view(torch.uint8).view(torch.float16).reshape(n, nb).to(torch.float32)
+            sp_idx = streams["sp_idx"].contiguous().view(torch.uint8).reshape(n, nb, k_out).to(torch.long)
+            sp_val = streams["sp_val"].contiguous().view(torch.uint8).view(torch.int8).reshape(n, nb, k_out)
+            if isinstance(core.bulk, MixedRadixPack) and core.bulk.storage_packing == "trit5":
+                trits = _unpack_trit5_gpu(streams["bulk_data"].contiguous().view(torch.uint8), n, nb)
+                q_i8 = (trits.to(torch.int32) * _TRIT5_SPARSE_SCALE_MUL).to(torch.int8)
+            elif isinstance(core.bulk, StreamLutCode) and int(core.bulk.bits_per_index) == 2:
+                idxs = _unpack_2b_indices_gpu(streams["bulk_data"].contiguous().view(torch.uint8), n, nb)
+                lut_i8 = streams["bulk_lut"].contiguous().view(torch.uint8).view(torch.int8).reshape(-1)
+                q_i8 = lut_i8[idxs].to(torch.int8)
+            else:
+                raise NotImplementedError(f"TODO: dequant_phase3_sub4_streams unsupported sparse bulk {core.bulk!r}")
+            q_i8 = q_i8.clone().scatter_(dim=-1, index=sp_idx, src=sp_val)
+            w_rot = (q_i8.to(torch.float32) * sc.unsqueeze(-1)).reshape(n, k)
+        elif isinstance(core, StreamLutCode) and int(core.bits_per_index) in (2, 3) and core.scale_fmt == ScaleFmt.BLK64_FP16:
+            data_u8 = streams["data"].contiguous().view(torch.uint8)
+            idxs = _unpack_2b_indices_gpu(data_u8, n, nb) if int(core.bits_per_index) == 2 else _unpack_3b_indices_gpu(data_u8, n, nb)
+            lut_i8 = streams["lut"].contiguous().view(torch.uint8).view(torch.int8).reshape(-1)
+            sc = streams["scale"].contiguous().view(torch.uint8).view(torch.float16).reshape(n, nb).to(torch.float32)
+            w_rot = (lut_i8[idxs].to(torch.float32) * sc.unsqueeze(-1)).reshape(n, k)
+        else:
+            raise NotImplementedError(f"TODO: dequant_phase3_sub4_streams unsupported codec {codec_expr!r}")
+
+        w_hat = w_rot
+        for rad_mask, tr_inv in reversed(ortho_steps):
+            inv_flag = not tr_inv
+            use_mat = fwht64_mat if (inv_flag and rad_mask == (int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64)) else None
+            w_hat = fwht64_rademacher_gpu(w_hat, rad_sign_mask=rad_mask, inverse=inv_flag, mat=use_mat)
+        return w_hat.contiguous()
+
+
+def measure_phase3_sub4_snr(
+    w_f32: torch.Tensor,
+    codec_expr: CodecExpr,
+    *,
+    align_bytes: int = _ALIGN_BYTES,
+) -> dict[str, float]:
+    """Pack and bit-exact-dequantize ``w_f32`` with ``codec_expr``, returning realized_bpe, snr_db, rel_rmse, and pack_ms."""
+    with allow_compiler_frontend("sm120_moe_offload.measure_phase3_snr"):
+        wf = w_f32.detach().to(torch.float32).contiguous()
+        n, k = int(wf.shape[0]), int(wf.shape[1])
+        if wf.device.type == "cuda":
+            torch.cuda.synchronize(wf.device)
+        t0 = time.perf_counter()
+        blob, s_offs = pack_phase3_sub4_tensor(wf, codec_expr, align_bytes=align_bytes)
+        if wf.device.type == "cuda":
+            torch.cuda.synchronize(wf.device)
+        pack_ms = (time.perf_counter() - t0) * 1000.0
+        smap = {sn: blob[so : so + sl] for sn, so, sl in s_offs}
+        w_hat = dequant_phase3_sub4_streams(smap, codec_expr, (n, k))
+        err2 = float((wf - w_hat).pow(2).sum().item())
+        sig2 = float(wf.pow(2).sum().item())
+        rel_rmse = math.sqrt(err2 / max(sig2, 1e-18)) if sig2 > 0.0 else 0.0
+        snr_db = 99.0 if err2 <= 1e-18 else 10.0 * math.log10(max(sig2, 1e-18) / err2)
+        payload_bytes = sum(int(sl) for _, _, sl in s_offs)
+        realized_bpe = (8.0 * float(payload_bytes)) / float(max(1, n * k))
+        return {
+            "realized_bpe": realized_bpe,
+            "snr_db": snr_db,
+            "rel_rmse": rel_rmse,
+            "payload_bytes": float(payload_bytes),
+            "aligned_blob_bytes": float(int(blob.numel())),
+            "pack_ms": pack_ms,
+        }
+
+
 class _MoEIoUringBackend:
     """Explicit raw Linux io_uring batch reader reusing ``engram_io_uring.c`` (zero silent downgrade)."""
 
@@ -2034,12 +2775,16 @@ class _Mxfp4SlotLayout:
 @dataclass(frozen=True)
 class _Sub4SlotLayout:
     codec_expr: CodecExpr
+    sub4_codec_name: str
+    uses_fwht64: bool
     proj_offsets: dict[str, int]
     proj_nbytes: dict[str, int]
     proj_stream_offsets: dict[str, tuple[tuple[str, int, int], ...]]
     w1_shape: tuple[int, int]
     w3_shape: tuple[int, int]
     w2_shape: tuple[int, int]
+    payload_bytes_unaligned: int
+    realized_bpe: float
     slot_bytes: int
     codec_digest: bytes
     codec_digest_hex: str
@@ -2449,6 +3194,9 @@ class ExpertSub4Views:
     w3_shape: tuple[int, int]
     w2_shape: tuple[int, int]
     codec_expr: CodecExpr
+    sub4_codec_name: str = ""
+    uses_fwht64: bool = False
+    is_protected: bool = False
 
     def proj_blob(self, proj: str) -> torch.Tensor:
         if proj == "w1":
@@ -2515,6 +3263,11 @@ class Safetensors1214MoECacheStats:
     prefetch_ssd_misses: int = 0
     weight_mode: str = "mxfp4_native"
     io_backend: str = "io_uring"
+    sub4_codec_name: str | None = None
+    uses_fwht64: bool = False
+    layer0_mode: str = "same"
+    protected_layers: tuple[int, ...] = ()
+    realized_bpe: float = 0.0
 
     @property
     def total_requests(self) -> int:
@@ -2568,6 +3321,11 @@ class Safetensors1214MoECacheStats:
             "ssd_miss_rate": self.ssd_miss_rate,
             "weight_mode": self.weight_mode,
             "io_backend": self.io_backend,
+            "sub4_codec_name": self.sub4_codec_name,
+            "uses_fwht64": self.uses_fwht64,
+            "layer0_mode": self.layer0_mode,
+            "protected_layers": list(self.protected_layers),
+            "realized_bpe": self.realized_bpe,
         }
 
 
@@ -2614,7 +3372,13 @@ class Safetensors1214MoECache:
         ram_budget_bytes: int,
         weight_mode: MoEWeightMode = "mxfp4_native",
         sub4_bits: int = 2,
+        sub4_codec: Sub4CodecKind | None = None,
         sub4_codec_expr: CodecExpr | None = None,
+        use_fwht64: bool = True,
+        layer0_mode: Layer0ProtectMode | None = None,
+        layer0_protect_bits: int | None = None,
+        protected_layers: Sequence[int] = (0,),
+        sub4_sparse_k: int = 2,
         io_backend: MoEIoBackendKind = "io_uring",
         aot_cache_dir: str | Path | None = None,
         min_vram_slots: int = 1,
@@ -2623,6 +3387,7 @@ class Safetensors1214MoECache:
         io_uring_compiler: str | None = None,
         io_uring_cache_dir: str | Path | None = None,
         mxfp4_weight_dtype: Mxfp4WeightDtypeKind = "uint8",
+        _is_protected_child: bool = False,
     ) -> None:
         self.device: torch.device = require_sm120_cuda(device)
         if weight_mode not in ("mxfp4_native", "sm120_sub4"):
@@ -2632,6 +3397,12 @@ class Safetensors1214MoECache:
         if int(min_vram_slots) < 1:
             raise ValueError(f"min_vram_slots must be >= 1, got {min_vram_slots}")
 
+        eff_layer0_mode: Layer0ProtectMode = (
+            "same" if (_is_protected_child or weight_mode != "sm120_sub4")
+            else _resolve_layer0_mode(layer0_mode, layer0_protect_bits)
+        )
+        self._is_protected_child: bool = bool(_is_protected_child)
+        self._layer0_mode: Layer0ProtectMode = eff_layer0_mode
         self._mxfp4_weight_torch_dtype = _resolve_mxfp4_weight_torch_dtype(mxfp4_weight_dtype)
         self._mxfp4_scale_torch_dtype = _E8M0_DTYPE if _E8M0_DTYPE is not None else torch.uint8
         self.weight_mode: MoEWeightMode = weight_mode
@@ -2645,126 +3416,258 @@ class Safetensors1214MoECache:
             layers=layers,
         )
         self._io: _MoEIoUringBackend | _MoEPreadBackend | None = None
+        self._protected_cache: Safetensors1214MoECache | None = None
         try:
-            if io_backend == "io_uring":
-                self._io = _MoEIoUringBackend(
-                    queue_depth=int(io_queue_depth),
-                    compiler_bin=io_uring_compiler,
-                    cache_dir=io_uring_cache_dir,
-                )
-            else:
-                self._io = _MoEPreadBackend(num_threads=int(io_threads))
-
             self._mxfp4_layout: _Mxfp4SlotLayout = self._index.mxfp4_layout
             self._sub4_layout: _Sub4SlotLayout | None = None
+            self._sub4_codec_name: str | None = None
+            self._uses_fwht64: bool = False
             self._fp4_lut_gpu: torch.Tensor | None = None
+            self._fwht64_mat_gpu: torch.Tensor | None = None
             self._mxfp4_host_stage: torch.Tensor | None = None
+            self._mxfp4_gpu_stage: torch.Tensor | None = None
+            self._stage_h2d_event: torch.cuda.Event | None = None
+            self._stage_h2d_pending: bool = False
+            self._protected_layers: tuple[int, ...] = ()
+            self._protected_layer_set: frozenset[int] = frozenset()
+            self._protected_codec_expr: CodecExpr | None = None
 
             if self.weight_mode == "sm120_sub4":
                 if sub4_codec_expr is not None:
                     expr = sub4_codec_expr
-                else:
-                    b_i = int(sub4_bits)
-                    if b_i not in (2, 3):
-                        raise ValueError(f"sub4_bits must be 2 or 3 when sub4_codec_expr is None, got {sub4_bits!r}")
-                    expr = StreamLutCode(
-                        bits_per_index=b_i,
-                        group_dim=1,
-                        stages=1,
-                        codebook_codomain=ExecCodomain.I8,
-                        scale_fmt=ScaleFmt.BLK64_FP16,
+                    codec_name = (
+                        normalize_sub4_codec_name(sub4_codec, sub4_bits=sub4_bits)
+                        if sub4_codec is not None
+                        else _infer_sub4_codec_name(expr)
                     )
-                self._sub4_layout = self._probe_sub4_layout(expr)
+                    eff_fwht64 = bool(expr.has_hadamard_basis)
+                else:
+                    codec_name = normalize_sub4_codec_name(sub4_codec, sub4_bits=sub4_bits)
+                    expr = resolve_phase3_sub4_codec_expr(
+                        codec_name,
+                        sub4_bits=sub4_bits,
+                        use_fwht64=bool(use_fwht64),
+                        sparse_k=int(sub4_sparse_k),
+                    )
+                    eff_fwht64 = bool(use_fwht64)
+                self._sub4_codec_name = codec_name
+                self._uses_fwht64 = eff_fwht64
+                if eff_fwht64:
+                    self._fwht64_mat_gpu = _get_fwht64_matrix(
+                        self.device, int(RAD_FWHT64_BASIS.rad_sign_mask), inverse=False
+                    )
+                self._sub4_layout = self._probe_sub4_layout(expr, codec_name=codec_name, uses_fwht64=eff_fwht64)
                 self._slot_bytes: int = self._sub4_layout.slot_bytes
                 with torch.cuda.device(self.device), allow_compiler_frontend("sm120_moe_offload.fp4_lut"):
                     self._fp4_lut_gpu = torch.tensor(_FP4_E2M1_LUT_VALS, dtype=torch.float32, device=self.device)
+
+                if eff_layer0_mode != "same":
+                    req_prot = {int(l) for l in protected_layers}
+                    active_prot = tuple(l for l in self._index.layers if l in req_prot)
+                    self._protected_layers = active_prot
+                    self._protected_layer_set = frozenset(active_prot)
+                    if eff_layer0_mode == "lut3b":
+                        self._protected_codec_expr = resolve_phase3_sub4_codec_expr(
+                            "lut3b", sub4_bits=3, use_fwht64=eff_fwht64, sparse_k=int(sub4_sparse_k)
+                        )
             else:
                 self._slot_bytes = self._mxfp4_layout.slot_bytes
 
             min_slots_i = int(min_vram_slots)
-            if self.vram_budget_bytes < min_slots_i * self._slot_bytes:
-                raise ValueError(
-                    f"vram_budget_bytes={self.vram_budget_bytes} cannot hold min_vram_slots={min_slots_i} "
-                    f"experts in {self.weight_mode!r} mode (slot_bytes={self._slot_bytes}, "
-                    f"requires >= {min_slots_i * self._slot_bytes} bytes)."
-                )
-            if self.ram_budget_bytes < self._slot_bytes:
-                raise ValueError(
-                    f"ram_budget_bytes={self.ram_budget_bytes} cannot hold even 1 expert slot "
-                    f"in {self.weight_mode!r} mode (slot_bytes={self._slot_bytes})."
+            need_prot_child = bool(self._protected_layers) and (
+                self._layer0_mode == "mxfp4_native"
+                or (self._layer0_mode == "lut3b" and self._sub4_codec_name != "lut3b")
+            )
+            active_bulk_layers = tuple(
+                l for l in self._index.layers if (not need_prot_child or l not in self._protected_layer_set)
+            )
+
+            bulk_vram_budget = self.vram_budget_bytes
+            bulk_ram_budget = self.ram_budget_bytes
+            if need_prot_child:
+                if self._layer0_mode == "mxfp4_native":
+                    prot_slot_bytes = self._mxfp4_layout.slot_bytes
+                    child_wm: MoEWeightMode = "mxfp4_native"
+                    child_sub4_codec: Sub4CodecKind | None = None
+                    child_sub4_expr: CodecExpr | None = None
+                else:
+                    assert self._protected_codec_expr is not None
+                    prot_lay = self._probe_sub4_layout(
+                        self._protected_codec_expr, codec_name="lut3b", uses_fwht64=self._uses_fwht64
+                    )
+                    prot_slot_bytes = prot_lay.slot_bytes
+                    child_wm = "sm120_sub4"
+                    child_sub4_codec = "lut3b"
+                    child_sub4_expr = self._protected_codec_expr
+
+                prot_exps = len(self._protected_layers) * self._index.num_experts
+                bulk_exps = len(active_bulk_layers) * self._index.num_experts
+                if not active_bulk_layers:
+                    prot_vram_budget = self.vram_budget_bytes
+                    prot_ram_budget = self.ram_budget_bytes
+                    bulk_vram_budget = 0
+                    bulk_ram_budget = 0
+                else:
+                    min_p_v = min(min_slots_i, prot_exps)
+                    min_b_v = min(min_slots_i, bulk_exps)
+                    min_v_need = min_p_v * prot_slot_bytes + min_b_v * self._slot_bytes
+                    if self.vram_budget_bytes < min_v_need:
+                        raise ValueError(
+                            f"vram_budget_bytes={self.vram_budget_bytes} cannot hold protected layers "
+                            f"{self._protected_layers} ({min_p_v}x{prot_slot_bytes}B) + bulk layers "
+                            f"({min_b_v}x{self._slot_bytes}B); requires >= {min_v_need} bytes."
+                        )
+                    min_r_need = prot_slot_bytes + self._slot_bytes
+                    if self.ram_budget_bytes < min_r_need:
+                        raise ValueError(
+                            f"ram_budget_bytes={self.ram_budget_bytes} cannot hold 1 protected slot "
+                            f"({prot_slot_bytes}B) + 1 bulk slot ({self._slot_bytes}B); requires >= {min_r_need} bytes."
+                        )
+                    prot_w = float(prot_exps * prot_slot_bytes)
+                    bulk_w = float(bulk_exps * self._slot_bytes)
+                    prot_frac = prot_w / max(1.0, prot_w + bulk_w)
+                    max_p_v = (self.vram_budget_bytes - min_b_v * self._slot_bytes) // prot_slot_bytes
+                    target_p_v = int((float(self.vram_budget_bytes) * prot_frac) // float(prot_slot_bytes))
+                    p_v_slots = min(prot_exps, max_p_v, max(min_p_v, target_p_v))
+                    prot_vram_budget = p_v_slots * prot_slot_bytes
+                    bulk_vram_budget = self.vram_budget_bytes - prot_vram_budget
+
+                    max_p_r = (self.ram_budget_bytes - self._slot_bytes) // prot_slot_bytes
+                    target_p_r = int((float(self.ram_budget_bytes) * prot_frac) // float(prot_slot_bytes))
+                    p_r_slots = min(prot_exps, max_p_r, max(1, target_p_r))
+                    prot_ram_budget = p_r_slots * prot_slot_bytes
+                    bulk_ram_budget = self.ram_budget_bytes - prot_ram_budget
+
+                self._protected_cache = Safetensors1214MoECache(
+                    checkpoint_dir,
+                    layers=self._protected_layers,
+                    device=self.device,
+                    vram_budget_bytes=prot_vram_budget,
+                    ram_budget_bytes=prot_ram_budget,
+                    weight_mode=child_wm,
+                    sub4_bits=3,
+                    sub4_codec=child_sub4_codec,
+                    sub4_codec_expr=child_sub4_expr,
+                    use_fwht64=self._uses_fwht64,
+                    layer0_mode="same",
+                    protected_layers=(),
+                    sub4_sparse_k=int(sub4_sparse_k),
+                    io_backend=io_backend,
+                    aot_cache_dir=aot_cache_dir,
+                    min_vram_slots=min(min_slots_i, prot_exps),
+                    io_queue_depth=io_queue_depth,
+                    io_threads=io_threads,
+                    io_uring_compiler=io_uring_compiler,
+                    io_uring_cache_dir=io_uring_cache_dir,
+                    mxfp4_weight_dtype=mxfp4_weight_dtype,
+                    _is_protected_child=True,
                 )
 
-            max_vram_slots = self.vram_budget_bytes // self._slot_bytes
-            max_ram_slots = self.ram_budget_bytes // self._slot_bytes
-            total_exp = self._index.total_experts
-            self._num_vram_slots: int = max(min(max_vram_slots, total_exp), min(min_slots_i, total_exp))
-            if self._num_vram_slots * self._slot_bytes > self.vram_budget_bytes:
-                raise ValueError(
-                    f"vram_budget_bytes={self.vram_budget_bytes} insufficient for {self._num_vram_slots} slots "
-                    f"x {self._slot_bytes} B/slot"
-                )
-            self._num_ram_slots: int = max(1, min(max_ram_slots, total_exp))
-            if self._num_ram_slots * self._slot_bytes > self.ram_budget_bytes:
-                raise ValueError(
-                    f"ram_budget_bytes={self.ram_budget_bytes} insufficient for {self._num_ram_slots} slots "
-                    f"x {self._slot_bytes} B/slot"
-                )
+            if active_bulk_layers:
+                if io_backend == "io_uring":
+                    self._io = _MoEIoUringBackend(
+                        queue_depth=int(io_queue_depth),
+                        compiler_bin=io_uring_compiler,
+                        cache_dir=io_uring_cache_dir,
+                    )
+                else:
+                    self._io = _MoEPreadBackend(num_threads=int(io_threads))
+
+                total_exp = len(active_bulk_layers) * self._index.num_experts
+                if bulk_vram_budget < min(min_slots_i, total_exp) * self._slot_bytes:
+                    raise ValueError(
+                        f"vram_budget_bytes={bulk_vram_budget} cannot hold min_vram_slots={min_slots_i} "
+                        f"experts in {self.weight_mode!r} mode (slot_bytes={self._slot_bytes}, "
+                        f"requires >= {min(min_slots_i, total_exp) * self._slot_bytes} bytes)."
+                    )
+                if bulk_ram_budget < self._slot_bytes:
+                    raise ValueError(
+                        f"ram_budget_bytes={bulk_ram_budget} cannot hold even 1 expert slot "
+                        f"in {self.weight_mode!r} mode (slot_bytes={self._slot_bytes})."
+                    )
+
+                max_vram_slots = bulk_vram_budget // self._slot_bytes
+                max_ram_slots = bulk_ram_budget // self._slot_bytes
+                self._num_vram_slots: int = max(min(max_vram_slots, total_exp), min(min_slots_i, total_exp))
+                if self._num_vram_slots * self._slot_bytes > bulk_vram_budget:
+                    raise ValueError(
+                        f"vram_budget_bytes={bulk_vram_budget} insufficient for {self._num_vram_slots} slots "
+                        f"x {self._slot_bytes} B/slot"
+                    )
+                self._num_ram_slots: int = max(1, min(max_ram_slots, total_exp))
+                if self._num_ram_slots * self._slot_bytes > bulk_ram_budget:
+                    raise ValueError(
+                        f"ram_budget_bytes={bulk_ram_budget} insufficient for {self._num_ram_slots} slots "
+                        f"x {self._slot_bytes} B/slot"
+                    )
+            else:
+                self._num_vram_slots = 0
+                self._num_ram_slots = 0
 
             self._aot_dir: Path | None = None
-            if aot_cache_dir is not None and self.weight_mode == "sm120_sub4":
+            if aot_cache_dir is not None and self.weight_mode == "sm120_sub4" and active_bulk_layers:
                 assert self._sub4_layout is not None
-                self._aot_dir = Path(aot_cache_dir).expanduser().resolve() / f"sub4_{self._sub4_layout.codec_digest_hex[:16]}"
+                codec_tag = re.sub(r"[^a-zA-Z0-9_.-]+", "_", self._sub4_layout.sub4_codec_name or "custom")
+                fwht_tag = "fwht64" if self._sub4_layout.uses_fwht64 else "nofwht"
+                self._aot_dir = (
+                    Path(aot_cache_dir).expanduser().resolve()
+                    / f"sub4_{codec_tag}_{fwht_tag}_{self._sub4_layout.codec_digest_hex[:16]}"
+                )
                 self._aot_dir.mkdir(parents=True, exist_ok=True)
 
             # Pre-allocate single contiguous VRAM arena and single page-locked pinned DDR5 slab.
-            with torch.cuda.device(self.device), allow_compiler_frontend("sm120_moe_offload.alloc_arenas"):
-                self._vram_arena: torch.Tensor = torch.empty(
-                    (self._num_vram_slots, self._slot_bytes),
-                    dtype=torch.uint8,
-                    device=self.device,
-                )
-            self._ram_arena_flat: torch.Tensor = _alloc_pinned_u8(self._num_ram_slots * self._slot_bytes)
-            with allow_compiler_frontend("sm120_moe_offload.ram_view"):
-                self._ram_arena: torch.Tensor = self._ram_arena_flat.view(self._num_ram_slots, self._slot_bytes)
-
-            self._vram_base_ptr: int = int(self._vram_arena.data_ptr())
-            self._ram_base_ptr: int = int(self._ram_arena_flat.data_ptr())
-
-            # Pre-slice per-slot zero-copy GPU tensor views (zero allocation on VRAM hits).
             self._vram_mxfp4_slices: list[tuple[torch.Tensor, ...]] = []
             self._vram_sub4_slices: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor]]] = []
-            with torch.cuda.device(self.device), allow_compiler_frontend("sm120_moe_offload.preslice_views"):
-                if self.weight_mode == "mxfp4_native":
-                    lay = self._mxfp4_layout
-                    for s in range(self._num_vram_slots):
-                        row = self._vram_arena[s]
-                        ts: list[torch.Tensor] = []
-                        for idx_t in range(6):
-                            off = lay.tensor_offsets[idx_t]
-                            nb = lay.tensor_nbytes[idx_t]
-                            sh = lay.tensor_shapes[idx_t]
-                            dt = self._mxfp4_scale_torch_dtype if (idx_t % 2 == 1) else self._mxfp4_weight_torch_dtype
-                            ts.append(row[off : off + nb].view(dt).view(sh))
-                        self._vram_mxfp4_slices.append(tuple(ts))
-                else:
-                    assert self._sub4_layout is not None
-                    slay = self._sub4_layout
-                    for s in range(self._num_vram_slots):
-                        row = self._vram_arena[s]
-                        blobs: dict[str, torch.Tensor] = {}
-                        smaps: dict[str, dict[str, torch.Tensor]] = {}
-                        for p in _EXPERT_1214_PROJS:
-                            poff = slay.proj_offsets[p]
-                            pnb = slay.proj_nbytes[p]
-                            blob = row[poff : poff + pnb]
-                            blobs[p] = blob
-                            smaps[p] = {
-                                sn: blob[so : so + sl]
-                                for sn, so, sl in slay.proj_stream_offsets[p]
-                            }
-                        self._vram_sub4_slices.append(
-                            (blobs["w1"], blobs["w3"], blobs["w2"], smaps["w1"], smaps["w3"], smaps["w2"])
-                        )
+            if self._num_vram_slots > 0:
+                with torch.cuda.device(self.device), allow_compiler_frontend("sm120_moe_offload.alloc_arenas"):
+                    self._vram_arena: torch.Tensor = torch.empty(
+                        (self._num_vram_slots, self._slot_bytes),
+                        dtype=torch.uint8,
+                        device=self.device,
+                    )
+                self._ram_arena_flat: torch.Tensor = _alloc_pinned_u8(self._num_ram_slots * self._slot_bytes)
+                with allow_compiler_frontend("sm120_moe_offload.ram_view"):
+                    self._ram_arena: torch.Tensor = self._ram_arena_flat.view(self._num_ram_slots, self._slot_bytes)
+
+                self._vram_base_ptr: int = int(self._vram_arena.data_ptr())
+                self._ram_base_ptr: int = int(self._ram_arena_flat.data_ptr())
+
+                # Pre-slice per-slot zero-copy GPU tensor views (zero allocation on VRAM hits).
+                with torch.cuda.device(self.device), allow_compiler_frontend("sm120_moe_offload.preslice_views"):
+                    if self.weight_mode == "mxfp4_native":
+                        lay = self._mxfp4_layout
+                        for s in range(self._num_vram_slots):
+                            row = self._vram_arena[s]
+                            ts: list[torch.Tensor] = []
+                            for idx_t in range(6):
+                                off = lay.tensor_offsets[idx_t]
+                                nb = lay.tensor_nbytes[idx_t]
+                                sh = lay.tensor_shapes[idx_t]
+                                dt = self._mxfp4_scale_torch_dtype if (idx_t % 2 == 1) else self._mxfp4_weight_torch_dtype
+                                ts.append(row[off : off + nb].view(dt).view(sh))
+                            self._vram_mxfp4_slices.append(tuple(ts))
+                    else:
+                        assert self._sub4_layout is not None
+                        slay = self._sub4_layout
+                        for s in range(self._num_vram_slots):
+                            row = self._vram_arena[s]
+                            blobs: dict[str, torch.Tensor] = {}
+                            smaps: dict[str, dict[str, torch.Tensor]] = {}
+                            for p in _EXPERT_1214_PROJS:
+                                poff = slay.proj_offsets[p]
+                                pnb = slay.proj_nbytes[p]
+                                blob = row[poff : poff + pnb]
+                                blobs[p] = blob
+                                smaps[p] = {
+                                    sn: blob[so : so + sl]
+                                    for sn, so, sl in slay.proj_stream_offsets[p]
+                                }
+                            self._vram_sub4_slices.append(
+                                (blobs["w1"], blobs["w3"], blobs["w2"], smaps["w1"], smaps["w3"], smaps["w2"])
+                            )
+            else:
+                self._vram_base_ptr = 0
+                self._ram_base_ptr = 0
 
             with torch.cuda.device(self.device):
                 self.h2d_stream: torch.cuda.Stream = torch.cuda.Stream(device=self.device)
@@ -2826,6 +3729,9 @@ class Safetensors1214MoECache:
             self._prefetch_ram_hits: int = 0
             self._prefetch_ssd_misses: int = 0
         except Exception:
+            if self._protected_cache is not None:
+                self._protected_cache.close()
+                self._protected_cache = None
             if self._io is not None:
                 self._io.close()
             self._index.close()
@@ -2842,7 +3748,13 @@ class Safetensors1214MoECache:
         ram_budget_bytes: int,
         weight_mode: MoEWeightMode = "mxfp4_native",
         sub4_bits: int = 2,
+        sub4_codec: Sub4CodecKind | None = None,
         sub4_codec_expr: CodecExpr | None = None,
+        use_fwht64: bool = True,
+        layer0_mode: Layer0ProtectMode | None = None,
+        layer0_protect_bits: int | None = None,
+        protected_layers: Sequence[int] = (0,),
+        sub4_sparse_k: int = 2,
         io_backend: MoEIoBackendKind = "io_uring",
         aot_cache_dir: str | Path | None = None,
         min_vram_slots: int = 1,
@@ -2860,7 +3772,13 @@ class Safetensors1214MoECache:
             ram_budget_bytes=ram_budget_bytes,
             weight_mode=weight_mode,
             sub4_bits=sub4_bits,
+            sub4_codec=sub4_codec,
             sub4_codec_expr=sub4_codec_expr,
+            use_fwht64=use_fwht64,
+            layer0_mode=layer0_mode,
+            layer0_protect_bits=layer0_protect_bits,
+            protected_layers=protected_layers,
+            sub4_sparse_k=sub4_sparse_k,
             io_backend=io_backend,
             aot_cache_dir=aot_cache_dir,
             min_vram_slots=min_vram_slots,
@@ -2871,15 +3789,19 @@ class Safetensors1214MoECache:
             mxfp4_weight_dtype=mxfp4_weight_dtype,
         )
 
-    def _probe_sub4_layout(self, expr: CodecExpr) -> _Sub4SlotLayout:
-        from .codec_optimizer import pack_codec_streams_for_micro_ir
-
+    def _probe_sub4_layout(
+        self,
+        expr: CodecExpr,
+        *,
+        codec_name: str,
+        uses_fwht64: bool,
+    ) -> _Sub4SlotLayout:
         w1_sh = self._mxfp4_layout.w1_shape
         w3_sh = self._mxfp4_layout.w3_shape
         w2_sh = self._mxfp4_layout.w2_shape
         with torch.cuda.device(self.device), allow_compiler_frontend("sm120_moe_offload.probe_sub4"):
             d1 = torch.full(w1_sh, 0.01, dtype=torch.float32, device=self.device)
-            b1, so1 = pack_codec_streams_for_micro_ir(d1, expr, align_bytes=_ALIGN_BYTES)
+            b1, so1 = pack_phase3_sub4_tensor(d1, expr, align_bytes=_ALIGN_BYTES, fwht64_mat=self._fwht64_mat_gpu)
             nb1 = int(b1.numel())
             del d1, b1
 
@@ -2887,12 +3809,12 @@ class Safetensors1214MoECache:
                 nb3, so3 = nb1, so1
             else:
                 d3 = torch.full(w3_sh, 0.01, dtype=torch.float32, device=self.device)
-                b3, so3 = pack_codec_streams_for_micro_ir(d3, expr, align_bytes=_ALIGN_BYTES)
+                b3, so3 = pack_phase3_sub4_tensor(d3, expr, align_bytes=_ALIGN_BYTES, fwht64_mat=self._fwht64_mat_gpu)
                 nb3 = int(b3.numel())
                 del d3, b3
 
             d2 = torch.full(w2_sh, 0.01, dtype=torch.float32, device=self.device)
-            b2, so2 = pack_codec_streams_for_micro_ir(d2, expr, align_bytes=_ALIGN_BYTES)
+            b2, so2 = pack_phase3_sub4_tensor(d2, expr, align_bytes=_ALIGN_BYTES, fwht64_mat=self._fwht64_mat_gpu)
             nb2 = int(b2.numel())
             del d2, b2
 
@@ -2900,11 +3822,25 @@ class Safetensors1214MoECache:
         off_w3 = _align_up(off_w1 + nb1)
         off_w2 = _align_up(off_w3 + nb3)
         slot_bytes = _align_up(off_w2 + nb2)
+        payload_unaligned = (
+            sum(int(sl) for _, _, sl in so1)
+            + sum(int(sl) for _, _, sl in so3)
+            + sum(int(sl) for _, _, sl in so2)
+        )
+        total_elems = (w1_sh[0] * w1_sh[1]) + (w3_sh[0] * w3_sh[1]) + (w2_sh[0] * w2_sh[1])
+        realized_bpe = (8.0 * float(payload_unaligned)) / float(max(1, total_elems))
 
+        _, ortho_steps = _unwrap_ortho_chain(expr)
         fp_payload = json.dumps(
             {
-                "fmt": "sub4_v1",
+                "fmt": "sub4_v2",
+                "sub4_codec_name": codec_name,
+                "uses_fwht64": bool(uses_fwht64),
+                "ortho_steps": [[int(m), bool(inv)] for m, inv in ortho_steps],
                 "codec": repr(expr),
+                "trit5_sparse_scale_mul": _TRIT5_SPARSE_SCALE_MUL,
+                "lut2b_sparse_levels": list(_LUT2B_SPARSE_LEVELS),
+                "swar_tans_freqs": list(_SWAR_TANS_FREQS),
                 "stream_i8_levels": {str(k): list(v) for k, v in sorted(STREAM_I8_LEVELS.items())},
                 "shapes": [list(w1_sh), list(w3_sh), list(w2_sh)],
                 "offsets": {
@@ -2919,12 +3855,16 @@ class Safetensors1214MoECache:
         digest_full = hashlib.sha256(fp_payload).digest()
         return _Sub4SlotLayout(
             codec_expr=expr,
+            sub4_codec_name=codec_name,
+            uses_fwht64=bool(uses_fwht64),
             proj_offsets={"w1": off_w1, "w3": off_w3, "w2": off_w2},
             proj_nbytes={"w1": nb1, "w3": nb3, "w2": nb2},
             proj_stream_offsets={"w1": tuple(so1), "w3": tuple(so3), "w2": tuple(so2)},
             w1_shape=w1_sh,
             w3_shape=w3_sh,
             w2_shape=w2_sh,
+            payload_bytes_unaligned=payload_unaligned,
+            realized_bpe=realized_bpe,
             slot_bytes=slot_bytes,
             codec_digest=digest_full[:16],
             codec_digest_hex=digest_full.hex(),
@@ -2948,19 +3888,27 @@ class Safetensors1214MoECache:
 
     @property
     def num_vram_slots(self) -> int:
-        return self._num_vram_slots
+        prot_n = self._protected_cache.num_vram_slots if self._protected_cache is not None else 0
+        return self._num_vram_slots + prot_n
 
     @property
     def num_ram_slots(self) -> int:
-        return self._num_ram_slots
+        prot_n = self._protected_cache.num_ram_slots if self._protected_cache is not None else 0
+        return self._num_ram_slots + prot_n
 
     @property
     def vram_bytes(self) -> int:
-        return 0 if self._closed else (self._num_vram_slots * self._slot_bytes)
+        if self._closed:
+            return 0
+        prot_b = self._protected_cache.vram_bytes if self._protected_cache is not None else 0
+        return (self._num_vram_slots * self._slot_bytes) + prot_b
 
     @property
     def ram_bytes(self) -> int:
-        return 0 if self._closed else (self._num_ram_slots * self._slot_bytes)
+        if self._closed:
+            return 0
+        prot_b = self._protected_cache.ram_bytes if self._protected_cache is not None else 0
+        return (self._num_ram_slots * self._slot_bytes) + prot_b
 
     @property
     def w1_shape(self) -> tuple[int, int]:
@@ -2975,8 +3923,39 @@ class Safetensors1214MoECache:
         return self._mxfp4_layout.w2_shape
 
     @property
+    def sub4_codec_name(self) -> str | None:
+        return self._sub4_codec_name
+
+    @property
+    def uses_fwht64(self) -> bool:
+        return self._uses_fwht64
+
+    @property
+    def layer0_mode(self) -> Layer0ProtectMode:
+        return self._layer0_mode
+
+    @property
+    def protected_layers(self) -> tuple[int, ...]:
+        return self._protected_layers
+
+    def is_layer_protected(self, layer: int) -> bool:
+        return int(layer) in self._protected_layer_set
+
+    @property
     def sub4_codec_expr(self) -> CodecExpr | None:
         return self._sub4_layout.codec_expr if self._sub4_layout is not None else None
+
+    @property
+    def protected_codec_expr(self) -> CodecExpr | None:
+        return self._protected_codec_expr
+
+    @property
+    def realized_bpe(self) -> float:
+        if self._sub4_layout is not None:
+            return self._sub4_layout.realized_bpe
+        mlay = self._mxfp4_layout
+        tot_el = (mlay.w1_shape[0] * mlay.w1_shape[1]) + (mlay.w3_shape[0] * mlay.w3_shape[1]) + (mlay.w2_shape[0] * mlay.w2_shape[1])
+        return (8.0 * float(mlay.payload_bytes)) / float(max(1, tot_el))
 
     @property
     def sub4_proj_stream_offsets(self) -> dict[str, tuple[tuple[str, int, int], ...]] | None:
@@ -3265,8 +4244,6 @@ class Safetensors1214MoECache:
         *,
         pin_vram: bool,
     ) -> None:
-        from .codec_optimizer import pack_codec_streams_for_micro_ir
-
         assert self._io is not None and self._sub4_layout is not None
         slay = self._sub4_layout
         mlay = self._mxfp4_layout
@@ -3337,12 +4314,20 @@ class Safetensors1214MoECache:
         if not aot_misses:
             return
         if self._mxfp4_host_stage is None:
-            with allow_compiler_frontend("sm120_moe_offload.sub4_stage"):
-                self._mxfp4_host_stage = torch.empty((mlay.slot_bytes,), dtype=torch.uint8, device="cpu")
+            self._mxfp4_host_stage = _alloc_pinned_u8(mlay.slot_bytes)
+            with torch.cuda.device(self.device), allow_compiler_frontend("sm120_moe_offload.sub4_stage"):
+                self._mxfp4_gpu_stage = torch.empty((mlay.slot_bytes,), dtype=torch.uint8, device=self.device)
+                self._stage_h2d_event = torch.cuda.Event(enable_timing=False)
+                self._stage_h2d_pending = False
+        assert self._mxfp4_gpu_stage is not None and self._stage_h2d_event is not None
         stage_ptr = int(self._mxfp4_host_stage.data_ptr())
+        gpu_stage_ptr = int(self._mxfp4_gpu_stage.data_ptr())
         proj_pairs: tuple[tuple[str, int, int], ...] = (("w1", 0, 1), ("w3", 2, 3), ("w2", 4, 5))
 
         for ei, v_slot in aot_misses:
+            if self._stage_h2d_pending:
+                self._stage_h2d_event.synchronize()
+                self._stage_h2d_pending = False
             key = (layer, ei)
             recs = self._index.entries[key]
             io_reqs = [
@@ -3370,16 +4355,23 @@ class Safetensors1214MoECache:
                     self._vram_compute_pending[v_slot] = False
 
                 tq0 = time.perf_counter()
+                self._memcpy_htod_async(gpu_stage_ptr, stage_ptr, mlay.slot_bytes, record_timing=False)
+                self._stage_h2d_event.record(self.h2d_stream)
+                self._stage_h2d_pending = True
                 with torch.cuda.stream(self.h2d_stream), allow_compiler_frontend("sm120_moe_offload.quant_sub4"):
                     dst_row = self._vram_arena[v_slot]
                     for proj_nm, w_idx, s_idx in proj_pairs:
                         w_off, w_nb, w_sh = mlay.tensor_offsets[w_idx], mlay.tensor_nbytes[w_idx], mlay.tensor_shapes[w_idx]
                         s_off, s_nb, s_sh = mlay.tensor_offsets[s_idx], mlay.tensor_nbytes[s_idx], mlay.tensor_shapes[s_idx]
-                        w_gpu = self._mxfp4_host_stage[w_off : w_off + w_nb].view(w_sh).to(device=self.device, non_blocking=False)
-                        s_gpu = self._mxfp4_host_stage[s_off : s_off + s_nb].view(s_sh).to(device=self.device, non_blocking=False)
+                        w_gpu = self._mxfp4_gpu_stage[w_off : w_off + w_nb].view(w_sh)
+                        s_gpu = self._mxfp4_gpu_stage[s_off : s_off + s_nb].view(s_sh)
                         w_f32 = decode_mxfp4_tensor(w_gpu, s_gpu, out_dtype=torch.float32, lut_f32=self._fp4_lut_gpu)
-                        del w_gpu, s_gpu
-                        blob, s_offs = pack_codec_streams_for_micro_ir(w_f32, slay.codec_expr, align_bytes=_ALIGN_BYTES)
+                        blob, s_offs = pack_phase3_sub4_tensor(
+                            w_f32,
+                            slay.codec_expr,
+                            align_bytes=_ALIGN_BYTES,
+                            fwht64_mat=self._fwht64_mat_gpu,
+                        )
                         del w_f32
                         exp_nb = slay.proj_nbytes[proj_nm]
                         if int(blob.numel()) != exp_nb or tuple(s_offs) != slay.proj_stream_offsets[proj_nm]:
@@ -3459,6 +4451,9 @@ class Safetensors1214MoECache:
             w3_shape=slay.w3_shape,
             w2_shape=slay.w2_shape,
             codec_expr=slay.codec_expr,
+            sub4_codec_name=slay.sub4_codec_name,
+            uses_fwht64=slay.uses_fwht64,
+            is_protected=bool(self._is_protected_child or (layer in self._protected_layer_set)),
         )
 
     def _validate_request(self, layer: int, expert_ids: Sequence[int]) -> tuple[int, list[int], list[int]]:
@@ -3477,6 +4472,8 @@ class Safetensors1214MoECache:
     def mark_compute_submitted(self, compute_stream: torch.cuda.Stream | None = None) -> None:
         """Record GPU-side completion events on ``compute_stream`` to prevent WAR clobbering on future evictions."""
         self._check_open()
+        if self._protected_cache is not None:
+            self._protected_cache.mark_compute_submitted(compute_stream)
         if not self._active_vram_slots:
             self._active_compute_marked = True
             return
@@ -3498,6 +4495,8 @@ class Safetensors1214MoECache:
     ) -> list[ExpertMxfp4Views] | list[ExpertSub4Views]:
         """Return zero-copy GPU views for all ``expert_ids`` in ``layer``, staging misses via DDR5/SSD."""
         li, req_ids, unique_ids = self._validate_request(layer, expert_ids)
+        if self._protected_cache is not None and li in self._protected_layer_set:
+            return self._protected_cache.get_experts(li, req_ids, compute_stream=compute_stream)
         if len(unique_ids) > self._num_vram_slots:
             raise RuntimeError(
                 f"Layer {li} requested {len(unique_ids)} unique active experts, exceeding VRAM cache "
@@ -3604,6 +4603,9 @@ class Safetensors1214MoECache:
         li, _req_ids, unique_ids = self._validate_request(layer, expert_ids)
         if not unique_ids:
             return
+        if self._protected_cache is not None and li in self._protected_layer_set:
+            self._protected_cache.prefetch_experts(li, unique_ids)
+            return
         with torch.cuda.device(self.device):
             protected_v: set[int] = {st.slot_id for st in self._vram_slots if st.pinned}
             for ei in unique_ids:
@@ -3654,40 +4656,48 @@ class Safetensors1214MoECache:
     def stats(self) -> Safetensors1214MoECacheStats:
         if not self._closed:
             self._drain_h2d_timings(force_sync=True)
+        ps = self._protected_cache.stats() if self._protected_cache is not None else None
         return Safetensors1214MoECacheStats(
-            vram_hits=self._vram_hits,
-            ram_hits=self._ram_hits,
-            ssd_misses=self._ssd_misses,
-            evictions=self._evictions,
-            ssd_read_bytes=self._ssd_read_bytes,
-            pcie_h2d_bytes=self._pcie_h2d_bytes,
-            ssd_read_ms=self._ssd_read_ms,
-            h2d_ms=self._h2d_ms,
+            vram_hits=self._vram_hits + (ps.vram_hits if ps is not None else 0),
+            ram_hits=self._ram_hits + (ps.ram_hits if ps is not None else 0),
+            ssd_misses=self._ssd_misses + (ps.ssd_misses if ps is not None else 0),
+            evictions=self._evictions + (ps.evictions if ps is not None else 0),
+            ssd_read_bytes=self._ssd_read_bytes + (ps.ssd_read_bytes if ps is not None else 0),
+            pcie_h2d_bytes=self._pcie_h2d_bytes + (ps.pcie_h2d_bytes if ps is not None else 0),
+            ssd_read_ms=self._ssd_read_ms + (ps.ssd_read_ms if ps is not None else 0.0),
+            h2d_ms=self._h2d_ms + (ps.h2d_ms if ps is not None else 0.0),
             vram_bytes=self.vram_bytes,
             ram_bytes=self.ram_bytes,
             vram_budget_bytes=self.vram_budget_bytes,
             ram_budget_bytes=self.ram_budget_bytes,
             slot_bytes=self._slot_bytes,
-            num_vram_slots=self._num_vram_slots,
-            num_ram_slots=self._num_ram_slots,
-            vram_resident_experts=len(self._vram_key_to_slot),
-            ram_resident_experts=len(self._ram_key_to_slot),
-            ram_evictions=self._ram_evictions,
-            vram_to_ram_demotions=self._vram_to_ram_demotions,
-            pcie_d2h_bytes=self._pcie_d2h_bytes,
-            aot_cache_hits=self._aot_cache_hits,
-            aot_cache_writes=self._aot_cache_writes,
-            sub4_quant_ms=self._sub4_quant_ms,
-            prefetch_vram_hits=self._prefetch_vram_hits,
-            prefetch_ram_hits=self._prefetch_ram_hits,
-            prefetch_ssd_misses=self._prefetch_ssd_misses,
+            num_vram_slots=self.num_vram_slots,
+            num_ram_slots=self.num_ram_slots,
+            vram_resident_experts=len(self._vram_key_to_slot) + (ps.vram_resident_experts if ps is not None else 0),
+            ram_resident_experts=len(self._ram_key_to_slot) + (ps.ram_resident_experts if ps is not None else 0),
+            ram_evictions=self._ram_evictions + (ps.ram_evictions if ps is not None else 0),
+            vram_to_ram_demotions=self._vram_to_ram_demotions + (ps.vram_to_ram_demotions if ps is not None else 0),
+            pcie_d2h_bytes=self._pcie_d2h_bytes + (ps.pcie_d2h_bytes if ps is not None else 0),
+            aot_cache_hits=self._aot_cache_hits + (ps.aot_cache_hits if ps is not None else 0),
+            aot_cache_writes=self._aot_cache_writes + (ps.aot_cache_writes if ps is not None else 0),
+            sub4_quant_ms=self._sub4_quant_ms + (ps.sub4_quant_ms if ps is not None else 0.0),
+            prefetch_vram_hits=self._prefetch_vram_hits + (ps.prefetch_vram_hits if ps is not None else 0),
+            prefetch_ram_hits=self._prefetch_ram_hits + (ps.prefetch_ram_hits if ps is not None else 0),
+            prefetch_ssd_misses=self._prefetch_ssd_misses + (ps.prefetch_ssd_misses if ps is not None else 0),
             weight_mode=self.weight_mode,
             io_backend=self.io_backend,
+            sub4_codec_name=self._sub4_codec_name,
+            uses_fwht64=self._uses_fwht64,
+            layer0_mode=self._layer0_mode,
+            protected_layers=self._protected_layers,
+            realized_bpe=self.realized_bpe,
         )
 
     def reset_stats(self) -> None:
         if not self._closed:
             self._drain_h2d_timings(force_sync=True)
+        if self._protected_cache is not None:
+            self._protected_cache.reset_stats()
         self._vram_hits = 0
         self._ram_hits = 0
         self._ssd_misses = 0
@@ -3715,6 +4725,9 @@ class Safetensors1214MoECache:
                 self.h2d_stream.synchronize()
         finally:
             self._closed = True
+            if self._protected_cache is not None:
+                self._protected_cache.close()
+                self._protected_cache = None
             if self._io is not None:
                 self._io.close()
                 self._io = None
@@ -3737,7 +4750,11 @@ class Safetensors1214MoECache:
             self._ram_key_to_slot.clear()
             self._active_vram_slots = ()
             self._mxfp4_host_stage = None
+            self._mxfp4_gpu_stage = None
+            self._stage_h2d_event = None
+            self._stage_h2d_pending = False
             self._fp4_lut_gpu = None
+            self._fwht64_mat_gpu = None
             if hasattr(self, "_vram_arena"):
                 del self._vram_arena
             if hasattr(self, "_ram_arena"):
@@ -3764,6 +4781,7 @@ __all__ = [
     "ExpertSub4Views",
     "GroupedProjStreamSpec",
     "HostPinnedExpertStore",
+    "Layer0ProtectMode",
     "MoEIoBackendKind",
     "MoEMode",
     "MoEOffloadStats",
@@ -3772,9 +4790,17 @@ __all__ = [
     "SM120MoEOffloader",
     "Safetensors1214MoECache",
     "Safetensors1214MoECacheStats",
+    "Sub4CodecKind",
     "VramExpertCache",
     "decode_mxfp4_tensor",
+    "dequant_phase3_sub4_streams",
+    "fwht64_rademacher_gpu",
+    "measure_phase3_sub4_snr",
+    "normalize_sub4_codec_name",
+    "pack_phase3_sub4_streams",
+    "pack_phase3_sub4_tensor",
     "parse_moe_param_name",
     "remap_tile_tasks",
     "require_sm120_cuda",
+    "resolve_phase3_sub4_codec_expr",
 ]
