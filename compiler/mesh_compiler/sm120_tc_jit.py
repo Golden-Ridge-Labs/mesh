@@ -16,7 +16,7 @@ from dataclasses import dataclass
 import inspect
 import math
 import re
-from typing import Any
+from typing import Any, Literal
 
 from .abi_schema import emit_tail_scale_offset_c_expr
 from .basis_gauge_types import OrthoKind, RAD_FWHT64_BASIS, type_check_program
@@ -5333,8 +5333,8 @@ def _emit_wire_mxfp_gemm_cuda(
 
 
 def emit_sm120_mxfp8_gemm_cuda(
-    act_mode: str = "i8",
-    out_mode: str = "i8",
+    act_mode: Literal["i8", "blk64_i8", "mxfp8_raw", "bf16"] = "i8",
+    out_mode: Literal["i8", "blk64_i8", "bf16", "f32"] = "i8",
     *,
     groups: int = 1,
     w_scale_row_block: int = 32,
@@ -5376,8 +5376,8 @@ def emit_sm120_mxfp8_gemm_cuda(
 
 
 def emit_sm120_mxfp4_gemm_cuda(
-    act_mode: str = "i8",
-    out_mode: str = "i8",
+    act_mode: Literal["i8", "blk64_i8", "mxfp8_raw", "bf16"] = "i8",
+    out_mode: Literal["i8", "blk64_i8", "bf16", "f32"] = "i8",
     *,
     groups: int = 1,
     w_scale_row_block: int = 1,
@@ -7074,8 +7074,8 @@ def _emit_sub4_mr_scale_spec(
 def emit_sm120_sub4_i8_gemm_cuda(
     weight_codec: CodecExpr,
     *,
-    act_mode: str = "i8",
-    out_mode: str = "i8",
+    act_mode: Literal["i8", "blk64_i8"] = "i8",
+    out_mode: Literal["i8", "blk64_i8", "bf16", "f32"] = "i8",
     fwht64_act: bool = False,
     fwht64_rad_mask: int | None = None,
     bm: int = 32,
@@ -9198,8 +9198,8 @@ def emit_sm120_moe_fused_w13_swiglu_cuda(
     *,
     weight_codec: CodecExpr | None = None,
     swiglu_limit: float = 10.0,
-    act_mode: str = "i8",
-    out_mode: str = "i8",
+    act_mode: Literal["i8", "blk64_i8"] = "i8",
+    out_mode: Literal["i8", "blk64_i8"] = "i8",
     fwht64_act: bool = False,
     fwht64_rad_mask: int | None = None,
     w_scale_row_block: int = 1,
@@ -10502,8 +10502,8 @@ def emit_sm120_moe_grouped_w13_swiglu_cuda(
     *,
     weight_codec: CodecExpr | None = None,
     swiglu_limit: float = 10.0,
-    act_mode: str = "i8",
-    out_mode: str = "i8",
+    act_mode: Literal["i8", "blk64_i8"] = "i8",
+    out_mode: Literal["i8", "blk64_i8"] = "i8",
     fwht64_act: bool = False,
     fwht64_rad_mask: int | None = None,
     w_scale_row_block: int = 1,
@@ -11500,9 +11500,9 @@ def emit_sm120_moe_grouped_w2_reduce_cuda(
     weight_kind: str = "mxfp4",
     *,
     weight_codec: CodecExpr | None = None,
-    act_mode: str = "i8",
-    out_mode: str = "i8",
-    shared_mode: str = "i8",
+    act_mode: Literal["i8", "blk64_i8"] = "i8",
+    out_mode: Literal["i8", "blk64_i8", "f32", "bf16"] = "i8",
+    shared_mode: Literal["i8", "blk64_i8"] = "i8",
     epilogue: str = "none",
     hc_mult: int = 4,
     fwht64_act: bool = False,

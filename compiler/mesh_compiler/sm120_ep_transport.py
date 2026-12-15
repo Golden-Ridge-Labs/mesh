@@ -2315,6 +2315,8 @@ Sub4CodecKind = Literal[
     "swar_tans_mr2x2",
     "trit5_sparse_outlier",
     "lut2b_sparse_outlier",
+    "bitplane_ternary_sparse_outlier",
+    "bitplane_ternary",
 ]
 Layer0ModeKind = Literal["mxfp4_native", "lut3b", "same"]
 
