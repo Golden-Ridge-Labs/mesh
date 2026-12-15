@@ -623,7 +623,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             gpu_bundle = replace(bundle, packed_tensors=gpu_params)
             compiled = CompiledSM120MeshGraph(solved, node=node, packed_weights=gpu_bundle)
             try:
-                out = compiled(*[gpu_inputs[nm] for nm in spec.input_names])
+                with allow_compiler_frontend("deepseek_v41_flash.sm120_inputs"):
+                    for port in spec.persistent_ports:
+                        if port.in_edge in gpu_inputs:
+                            src_t = gpu_inputs[port.in_edge]
+                            dst_v = compiled.persistent_state_view(port.port_id, shape=src_t.shape, dtype=src_t.dtype)
+                            dst_v.copy_(src_t)
+                out = compiled(*[gpu_inputs[nm] for nm in compiled.user_ph_names])
                 logits = out[0] if isinstance(out, (tuple, list)) else out
                 torch.cuda.synchronize(dev)
                 report["sm120_live_executed"] = True

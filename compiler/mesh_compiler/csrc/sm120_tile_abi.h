@@ -293,9 +293,11 @@ struct Sm120CuFuncLaunchDesc {
     uint32_t block_y;
     uint32_t block_z;
     uint32_t smem_bytes;
-    uint32_t _pad;
+    uint32_t num_slot_bindings;
+    uint64_t slot_bind_slots;
+    uint64_t slot_bind_params;
 };
-static_assert(sizeof(Sm120CuFuncLaunchDesc) == 48, "Sm120CuFuncLaunchDesc ABI sizeof mismatch");
+static_assert(sizeof(Sm120CuFuncLaunchDesc) == 64, "Sm120CuFuncLaunchDesc ABI sizeof mismatch");
 static_assert(offsetof(Sm120CuFuncLaunchDesc, cu_func) == 0, "Sm120CuFuncLaunchDesc.cu_func ABI offsetof mismatch");
 static_assert(offsetof(Sm120CuFuncLaunchDesc, kernel_params) == 8, "Sm120CuFuncLaunchDesc.kernel_params ABI offsetof mismatch");
 static_assert(offsetof(Sm120CuFuncLaunchDesc, grid_x) == 16, "Sm120CuFuncLaunchDesc.grid_x ABI offsetof mismatch");
@@ -305,4 +307,6 @@ static_assert(offsetof(Sm120CuFuncLaunchDesc, block_x) == 28, "Sm120CuFuncLaunch
 static_assert(offsetof(Sm120CuFuncLaunchDesc, block_y) == 32, "Sm120CuFuncLaunchDesc.block_y ABI offsetof mismatch");
 static_assert(offsetof(Sm120CuFuncLaunchDesc, block_z) == 36, "Sm120CuFuncLaunchDesc.block_z ABI offsetof mismatch");
 static_assert(offsetof(Sm120CuFuncLaunchDesc, smem_bytes) == 40, "Sm120CuFuncLaunchDesc.smem_bytes ABI offsetof mismatch");
-static_assert(offsetof(Sm120CuFuncLaunchDesc, _pad) == 44, "Sm120CuFuncLaunchDesc._pad ABI offsetof mismatch");
+static_assert(offsetof(Sm120CuFuncLaunchDesc, num_slot_bindings) == 44, "Sm120CuFuncLaunchDesc.num_slot_bindings ABI offsetof mismatch");
+static_assert(offsetof(Sm120CuFuncLaunchDesc, slot_bind_slots) == 48, "Sm120CuFuncLaunchDesc.slot_bind_slots ABI offsetof mismatch");
+static_assert(offsetof(Sm120CuFuncLaunchDesc, slot_bind_params) == 56, "Sm120CuFuncLaunchDesc.slot_bind_params ABI offsetof mismatch");

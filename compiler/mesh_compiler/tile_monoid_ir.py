@@ -2438,6 +2438,8 @@ def _gen_sm120_tc_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecTra
         return
     if not prog.has_contraction or prog.is_interval_scan or tspec is None:
         return
+    if prog.indirect_domain is not None and prog.indirect_domain.mode is IndirectMode.GROUPED_MOE:
+        return
     from .scheduled_tile_ir import sm120_radix
     mr_p_sm = sm120_radix(tspec)
     cand_cds = _isa_contract_codomains(prog, node, tspec, exec_codomain)
@@ -2494,6 +2496,10 @@ def _gen_sm120_simt_cands(prog: TileMonoidProgram, node: NodeArch, tspec: CodecT
         for sp in (1, 2, 4, 8, 16, 32):
             if sp == 1 or (L_ext // sp) >= 32:
                 add(32, min(64, max(1, prog.n)), 64, 1, 4, False, sp, ExecutionMode.VECTOR, LoweringISA.SM120_SIMT)
+    elif prog.indirect_domain is not None and prog.indirect_domain.mode is IndirectMode.GROUPED_MOE:
+        cd_gm = exec_codomain if exec_codomain is not None else ExecCodomain.BF16
+        for nsg in (4, 8):
+            add(4, nsg, 64, 1, nsg, False, 1, ExecutionMode.VECTOR, LoweringISA.SM120_SIMT, False, cd=cd_gm)
     elif not prog.has_contraction:
         is_elem = prog.is_elementwise_map
         for bm in ((1, 4, 16) if not is_elem else (16, 32, 64)):

@@ -174,6 +174,7 @@ class _Sm120CuFuncEntry:
     grid: tuple[int, int, int]; block: tuple[int, int, int]; smem_bytes: int
     indirect_grid: IndirectGridSpec | None = None; launch_contract: Any = None
     kernel_source: Any = None; compiled_kernel: Any = None; owned_cubin_module: int = 0; driver: Any = None
+    slot_bind_slots_buf: Any = None; slot_bind_params_buf: Any = None
 
 def _make_vc_seq_bump_kernel_source() -> Any:
     """Tiny 1-thread CUDA kernel that advances ``dev_seq[vc_id]`` after a sender-only TILE_PUBLISH."""
@@ -317,6 +318,13 @@ def _make_strided_2d_unpack_kernel_source() -> Any:
 
 
 def _make_op_desc(op_kind: int, *, flags: int = 0, in_slots: Sequence[int] = (), out_slots: Sequence[int] = (), u: Sequence[int] = (), f: Sequence[float] = ()) -> Any:
+    if int(op_kind) != int(SM120_GRAPH_OP_CU_FUNCTION):
+        if len(in_slots) > 8:
+            raise ValueError(f"Sm120OpDesc op_kind={op_kind} has {len(in_slots)} in_slots > 8")
+        if len(out_slots) > 4:
+            raise ValueError(f"Sm120OpDesc op_kind={op_kind} has {len(out_slots)} out_slots > 4")
+    if len(u) > 8 or len(f) > 4:
+        raise ValueError(f"Sm120OpDesc op_kind={op_kind} exceeds u/f capacity (u={len(u)}/8, f={len(f)}/4)")
     desc = Sm120OpDesc()
     desc.op_kind, desc.flags, desc.num_in, desc.num_out = int(op_kind), int(flags), len(in_slots), len(out_slots)
     for k in range(8): desc.in_slots[k] = int(in_slots[k]) if k < len(in_slots) else -1
@@ -1682,10 +1690,32 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         if (n_p := len(packed)) > SM120_CU_FUNC_MAX_PARAMS:
             raise ValueError(f"Kernel {kname!r} has {n_p} params > {SM120_CU_FUNC_MAX_PARAMS}")
         pptrs = (ctypes.c_void_p * n_p)(*(ctypes.cast(ctypes.byref(a), ctypes.c_void_p) for a in packed)) if n_p > 0 else None
-        ld = Sm120CuFuncLaunchDesc(cu_func=cu_func, kernel_params=ctypes.addressof(pptrs) if pptrs else 0, grid_x=gx, grid_y=gy, grid_z=gz, block_x=bx, block_y=by, block_z=bz, smem_bytes=smem, _pad=0)
-        self._cu_func_entries.append(_Sm120CuFuncEntry(kname, ld, packed, pptrs, (gx, gy, gz), (bx, by, bz), smem, indirect_grid, eff_contract, ksrc, ckern))
-        flags = SM120_CU_FUNC_FLAG_BIND_SLOTS if (in_slot_params or out_slot_params) else 0
-        u_fields = [ctypes.addressof(ld), _pack_cu_func_slot_map([p for _, p in in_slot_params], 8) if flags else 0, _pack_cu_func_slot_map([p for _, p in out_slot_params], 4) if flags else 0, n_p]
+        all_binds = [(int(s), int(p)) for s, p in (*in_slot_params, *out_slot_params)]
+        n_b = len(all_binds)
+        if n_b > SM120_CU_FUNC_MAX_PARAMS:
+            raise ValueError(f"Kernel {kname!r} has {n_b} slot bindings > SM120_CU_FUNC_MAX_PARAMS={SM120_CU_FUNC_MAX_PARAMS}")
+        for s_idx, p_idx in all_binds:
+            if p_idx < 0 or p_idx >= n_p:
+                raise ValueError(f"Kernel {kname!r} slot binding param index {p_idx} out of range [0, {n_p})")
+            if s_idx < 0:
+                raise ValueError(f"Kernel {kname!r} slot binding has invalid negative slot index {s_idx}")
+        b_slots_buf = (ctypes.c_int32 * n_b)(*(s for s, _ in all_binds)) if n_b > 0 else None
+        b_params_buf = (ctypes.c_uint32 * n_b)(*(p for _, p in all_binds)) if n_b > 0 else None
+        ld = Sm120CuFuncLaunchDesc(
+            cu_func=cu_func, kernel_params=ctypes.addressof(pptrs) if pptrs else 0,
+            grid_x=gx, grid_y=gy, grid_z=gz, block_x=bx, block_y=by, block_z=bz, smem_bytes=smem,
+            num_slot_bindings=n_b,
+            slot_bind_slots=ctypes.addressof(b_slots_buf) if b_slots_buf else 0,
+            slot_bind_params=ctypes.addressof(b_params_buf) if b_params_buf else 0,
+        )
+        self._cu_func_entries.append(_Sm120CuFuncEntry(kname, ld, packed, pptrs, (gx, gy, gz), (bx, by, bz), smem, indirect_grid, eff_contract, ksrc, ckern, slot_bind_slots_buf=b_slots_buf, slot_bind_params_buf=b_params_buf))
+        flags = SM120_CU_FUNC_FLAG_BIND_SLOTS if n_b > 0 else 0
+        u_fields = [
+            ctypes.addressof(ld),
+            _pack_cu_func_slot_map([p for _, p in in_slot_params], 8) if (flags and len(in_slot_params) <= 8) else 0,
+            _pack_cu_func_slot_map([p for _, p in out_slot_params], 4) if (flags and len(out_slot_params) <= 4) else 0,
+            n_p,
+        ]
         if indirect_grid is not None:
             flags |= SM120_CU_FUNC_FLAG_INDIRECT_GRID
             u_fields.extend([

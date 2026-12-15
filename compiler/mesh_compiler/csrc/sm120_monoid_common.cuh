@@ -786,11 +786,14 @@ __device__ __forceinline__ float sm120_u32_to_f32_no_i2f(uint32_t m) {
     return __uint_as_float((exp << 23U) | (mant_r & 0x7FFFFFU));
 }
 
+__device__ __forceinline__ float sm120_i22_to_f32_no_i2f(int32_t v) {
+    return __uint_as_float(0x4B400000U + static_cast<uint32_t>(v)) - 12582912.0f;
+}
+
 __device__ __forceinline__ float sm120_i32_to_f32_no_i2f(int32_t v) {
-    if (v == 0) return 0.0f;
-    const uint32_t sign = (v < 0) ? 0x80000000U : 0U;
-    const uint32_t mag = (v < 0) ? static_cast<uint32_t>(-static_cast<int64_t>(v)) : static_cast<uint32_t>(v);
-    return __uint_as_float(sign | __float_as_uint(sm120_u32_to_f32_no_i2f(mag)));
+    const float hi_f = __uint_as_float(0x53000000U | static_cast<uint32_t>((v >> 16) + 32768)) - 551903297536.0f;
+    const float lo_f = __uint_as_float(0x4B000000U | (static_cast<uint32_t>(v) & 0xFFFFU)) - 8388608.0f;
+    return hi_f + lo_f;
 }
 
 __device__ __forceinline__ float sm120_dyadic_inv_scale_f32(int32_t dyadic_m, int32_t dyadic_shift) {
