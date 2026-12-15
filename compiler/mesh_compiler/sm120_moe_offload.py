@@ -2695,17 +2695,17 @@ def uncopack_phase3_streams_64x64(
     if "copack" not in streams:
         raise KeyError(f"Expected 'copack' stream for {COPACKED_64X64_LAYOUT_ID}, got {sorted(streams.keys())}")
     spec = describe_copacked_64x64_layout(codec_expr, shape[0], shape[1])
-    copack_u8 = streams["copack"].contiguous().view(torch.uint8).reshape(-1)
-    if int(copack_u8.numel()) != spec.total_bytes:
-        raise ValueError(
-            f"{COPACKED_64X64_LAYOUT_ID} byte size mismatch for shape {shape}: "
-            f"got {int(copack_u8.numel())} B, expected {spec.total_bytes} B"
-        )
     bulk_key = "bulk_data" if spec.sparse_k > 0 else "data"
     scale_key = "bulk_scale" if spec.sparse_k > 0 else "scale"
     n_tiles, nb = spec.num_n_tiles, spec.num_k_blks
 
     with allow_compiler_frontend("sm120_moe_offload.uncopack_64x64"):
+        copack_u8 = streams["copack"].contiguous().view(torch.uint8).reshape(-1)
+        if int(copack_u8.numel()) != spec.total_bytes:
+            raise ValueError(
+                f"{COPACKED_64X64_LAYOUT_ID} byte size mismatch for shape {shape}: "
+                f"got {int(copack_u8.numel())} B, expected {spec.total_bytes} B"
+            )
         tiles = copack_u8.reshape(n_tiles, nb, spec.tile_bytes)
         bulk_u8 = (
             tiles[:, :, spec.bulk_off : spec.bulk_off + spec.bulk_nbytes]
