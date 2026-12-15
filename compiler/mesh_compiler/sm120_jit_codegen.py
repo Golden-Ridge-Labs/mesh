@@ -9139,9 +9139,10 @@ def emit_sm120_engram_qk_gate_blk64_i8_cuda(
     hc_mult: int = 4,
     eps: float = 1e-20,
     qk_weight_mode: Literal["f32", "bf16"] = "f32",
+    kv_mode: Literal["i8", "blk64_i8"] = "i8",
     kernel_name: str | None = None,
 ) -> Sm120JitKernelSource:
-    """Emit SM 120 Engram QK-gate kernel: INT8-wire wkv + block-64 INT8 h -> updated block-64 INT8 h (in-place safe, 0 I2F/F2I/BF16)."""
+    """Emit SM 120 Engram QK-gate kernel: INT8/blk64-INT8 wkv + block-64 INT8 h -> updated block-64 INT8 h (in-place safe, 0 I2F/F2I/BF16)."""
     d_val = int(dim)
     hc = int(hc_mult)
     if d_val <= 0 or (d_val % 64) != 0:
@@ -9152,16 +9153,24 @@ def emit_sm120_engram_qk_gate_blk64_i8_cuda(
         raise ValueError(f"eps must be >= 0, got {eps}")
     if qk_weight_mode not in ("f32", "bf16"):
         raise ValueError(f"Unsupported qk_weight_mode={qk_weight_mode!r}; expected 'f32' or 'bf16'")
+    if kv_mode not in ("i8", "blk64_i8"):
+        raise ValueError(f"Unsupported kv_mode={kv_mode!r}; expected 'i8' or 'blk64_i8'")
 
     threads = 128
     n_blk64 = d_val // 64
-    kname = _sanitize_ident(kernel_name or f"sm120_engram_qk_gate_blk64_i8_d{d_val}_hc{hc}_{qk_weight_mode}")
+    kv_tag = "_kvblk64" if kv_mode == "blk64_i8" else ""
+    kname = _sanitize_ident(kernel_name or f"sm120_engram_qk_gate_blk64_i8_d{d_val}_hc{hc}_{qk_weight_mode}{kv_tag}")
     w_cty = "float" if qk_weight_mode == "f32" else "uint16_t"
     w_load = (lambda expr: expr) if qk_weight_mode == "f32" else (lambda expr: f"bf16_to_f32({expr})")
+    kv_sc_param = (
+        ("const uint8_t* __restrict__ kv_sc", "kv_sc", "ptr")
+        if kv_mode == "blk64_i8"
+        else ("const float* __restrict__ kv_sc", "kv_sc", "ptr")
+    )
 
     params = [
         ("const int8_t* __restrict__ kv_i8", "kv_i8", "ptr"),
-        ("const float* __restrict__ kv_sc", "kv_sc", "ptr"),
+        kv_sc_param,
         ("const int8_t* __restrict__ h_q_in", "h_q_in", "ptr"),
         ("const uint8_t* __restrict__ h_s_in", "h_s_in", "ptr"),
         (f"const {w_cty}* __restrict__ qk_weight", "qk_weight", "ptr"),
@@ -9170,6 +9179,23 @@ def emit_sm120_engram_qk_gate_blk64_i8_cuda(
         ("int32_t rows", "rows", "i32"),
         ("uint32_t prng_seed", "prng_seed", "u32"),
     ]
+    if kv_mode == "blk64_i8":
+        kv_sc_setup = [
+            "    const int64_t kv_sc_row_off = static_cast<int64_t>(row) * ((HC + 1) * N_BLK64);",
+            "    const int64_t key_sc_off = kv_sc_row_off + static_cast<int64_t>(j) * N_BLK64;",
+            "    const int64_t val_sc_off = kv_sc_row_off + static_cast<int64_t>(HC) * N_BLK64;",
+        ]
+        k_sc_decl = ["        const float s_k = sm120_swar_ue8m0_to_f32(kv_sc[key_sc_off + blk]);"]
+        k_sc_sym = "s_k"
+        gate_v_pre: list[str] = []
+        gate_v_loop = ["        const float gate_v_sc = gate * sm120_swar_ue8m0_to_f32(kv_sc[val_sc_off + blk]);"]
+    else:
+        kv_sc_setup = ["    const float s_kv = kv_sc[row];"]
+        k_sc_decl = []
+        k_sc_sym = "s_kv"
+        gate_v_pre = ["    const float gate_v_sc = gate * s_kv;"]
+        gate_v_loop = []
+
     body = [
         f"    constexpr int32_t DIM = {d_val}, HC = {hc}, N_BLK64 = {n_blk64};",
         f"    constexpr float INV_D = {_fmt_f32(1.0 / float(d_val))}, INV_SQRT_D = {_fmt_f32(float(d_val) ** -0.5)}, EPS = {_fmt_f32(float(eps))};",
@@ -9183,15 +9209,16 @@ def emit_sm120_engram_qk_gate_blk64_i8_cuda(
         "    const int64_t hq_off = (static_cast<int64_t>(row) * HC + j) * DIM;",
         "    const int64_t hs_off = (static_cast<int64_t>(row) * HC + j) * N_BLK64;",
         "    const int64_t w_off = static_cast<int64_t>(j) * DIM;",
-        "    const float s_kv = kv_sc[row];",
+        *kv_sc_setup,
         "    float loc_h_ss = 0.0f, loc_k_ss = 0.0f, loc_dot = 0.0f;",
         "    for (int32_t blk = warp; blk < N_BLK64; blk += 4) {",
         "        const float s_h = sm120_swar_ue8m0_to_f32(h_s_in[hs_off + blk]);",
+        *k_sc_decl,
         "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
         "        const float hf0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(h_q_in[hq_off + c0])) * s_h;",
         "        const float hf1 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(h_q_in[hq_off + c1])) * s_h;",
-        "        const float kf0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(kv_i8[key_off + c0])) * s_kv;",
-        "        const float kf1 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(kv_i8[key_off + c1])) * s_kv;",
+        f"        const float kf0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(kv_i8[key_off + c0])) * {k_sc_sym};",
+        f"        const float kf1 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(kv_i8[key_off + c1])) * {k_sc_sym};",
         f"        const float w0 = {w_load('qk_weight[w_off + c0]')};",
         f"        const float w1 = {w_load('qk_weight[w_off + c1]')};",
         "        loc_h_ss = fmaf(hf0, hf0, fmaf(hf1, hf1, loc_h_ss));",
@@ -9206,10 +9233,11 @@ def emit_sm120_engram_qk_gate_blk64_i8_cuda(
         "    const float abs_dot = fmaxf(fabsf(dot_v), 1.0e-6f);",
         "    const float sgn_sqrt = (dot_v < 0.0f) ? -sm120_swar_sqrtf_no_cvt(abs_dot) : sm120_swar_sqrtf_no_cvt(abs_dot);",
         "    const float gate = sm120_swar_sigmoid_no_cvt(sgn_sqrt);",
-        "    const float gate_v_sc = gate * s_kv;",
+        *gate_v_pre,
         "    const uint32_t rj_seed = sm120_swar_hash32(prng_seed ^ (static_cast<uint32_t>(row * HC + j) * 0x9E3779B9u));",
         "    for (int32_t blk = warp; blk < N_BLK64; blk += 4) {",
         "        const float s_h = sm120_swar_ue8m0_to_f32(h_s_in[hs_off + blk]);",
+        *gate_v_loop,
         "        const int32_t c0 = (blk << 6) + (lane << 1), c1 = c0 + 1;",
         "        const float hf0 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(h_q_in[hq_off + c0])) * s_h;",
         "        const float hf1 = sm120_i22_to_f32_no_i2f(static_cast<int32_t>(h_q_in[hq_off + c1])) * s_h;",
@@ -9230,10 +9258,10 @@ def emit_sm120_engram_qk_gate_blk64_i8_cuda(
     return _emit_kernel(
         kernel_name=kname, params=params, body_stmts=body, program_kind="sm120_engram_qk_gate_blk64_i8",
         monoid_kind=MonoidKind.RMS_SQ_SUM, epilogue_ops=(), default_block=(threads, 1, 1), smem_bytes=0,
-        features=("sm120_engram_qk_gate_blk64_i8", f"dim={d_val}", f"hc_mult={hc}", "blk64_ue8m0", "inplace_safe", "zero_i2f", "zero_f2i"),
+        features=("sm120_engram_qk_gate_blk64_i8", f"dim={d_val}", f"hc_mult={hc}", f"kv_mode={kv_mode}", "blk64_ue8m0", "inplace_safe", "zero_i2f", "zero_f2i"),
         stage_role=StageRole.POINTWISE, output_param_names=("h_q_out", "h_s_out"), weight_param_names=("qk_weight",),
         extra_helpers=(_SM120_SWAR_I8_HELPERS,), bf16=False,
-        tile_config=(("dim", d_val), ("hc_mult", hc), ("threads", threads)),
+        tile_config=(("dim", d_val), ("hc_mult", hc), ("kv_mode", kv_mode), ("threads", threads)),
         ptr_bindings=(("kv_i8", "in_edge", "0"), ("kv_sc", "in_edge", "1"), ("h_q_in", "in_edge", "2"), ("h_s_in", "in_edge", "3"), ("qk_weight", "in_edge", "4"), ("h_q_out", "out_edge", "0"), ("h_s_out", "out_edge", "1")),
     )
 
@@ -10797,6 +10825,7 @@ def run_sm120_engram_qk_gate_blk64_i8(
     qk_weight: Any,
     *,
     eps: float = 1e-20,
+    kv_mode: Literal["i8", "blk64_i8"] | None = None,
     inplace: bool = False,
     prng_seed: int = 0,
     h_q_out: Any | None = None,
@@ -10807,16 +10836,57 @@ def run_sm120_engram_qk_gate_blk64_i8(
     """Launch SM 120 Engram QK-gate directly updating block-64 INT8 residual stream ``(h_q, h_s)``."""
     import torch
 
+    kv_i8_c = kv_i8.contiguous()
+    kv_sc_c = kv_sc.contiguous()
     hq_c = h_q.contiguous()
     hs_c = h_s.contiguous()
     lead = hq_c.shape[:-2]
     hc = int(hq_c.shape[-2])
     dim = int(hq_c.shape[-1])
     rows = int(math.prod(lead))
+    if dim <= 0 or (dim % 64) != 0:
+        raise ValueError(f"dim must be a positive multiple of 64, got {dim}")
+    if kv_mode is None:
+        eff_kv_mode: Literal["i8", "blk64_i8"] = "blk64_i8" if kv_sc_c.dtype == torch.uint8 else "i8"
+    elif kv_mode in ("i8", "blk64_i8"):
+        eff_kv_mode = kv_mode
+    else:
+        raise ValueError(f"Unsupported kv_mode={kv_mode!r}; expected 'i8' or 'blk64_i8'")
+    expected_kv_cols = (hc + 1) * dim
+    if kv_i8_c.dtype != torch.int8:
+        raise ValueError(f"Expected int8 kv_i8, got {kv_i8_c.dtype}")
+    if tuple(kv_i8_c.shape) not in ((rows, expected_kv_cols), (*lead, expected_kv_cols)):
+        raise ValueError(
+            f"Expected kv_i8 shape {(rows, expected_kv_cols)} or {(*lead, expected_kv_cols)}, got {tuple(kv_i8_c.shape)}"
+        )
+    if eff_kv_mode == "blk64_i8":
+        expected_kv_blks = (hc + 1) * (dim // 64)
+        if kv_sc_c.dtype != torch.uint8:
+            raise ValueError(f"kv_mode='blk64_i8' requires uint8 kv_sc, got {kv_sc_c.dtype}")
+        if tuple(kv_sc_c.shape) not in ((rows, expected_kv_blks), (*lead, expected_kv_blks)):
+            raise ValueError(
+                f"kv_mode='blk64_i8' expects kv_sc shape {(rows, expected_kv_blks)} or {(*lead, expected_kv_blks)}, "
+                f"got {tuple(kv_sc_c.shape)}"
+            )
+    else:
+        if kv_sc_c.dtype != torch.float32:
+            raise ValueError(f"kv_mode='i8' requires float32 kv_sc, got {kv_sc_c.dtype}")
+        if tuple(kv_sc_c.shape) not in ((rows,), tuple(lead)):
+            raise ValueError(
+                f"kv_mode='i8' expects kv_sc shape {(rows,)} or {tuple(lead)}, got {tuple(kv_sc_c.shape)}"
+            )
+    if compiled is not None:
+        compiled_kv_mode = dict(compiled.source.tile_config).get("kv_mode")
+        if compiled_kv_mode is not None and compiled_kv_mode != eff_kv_mode:
+            raise ValueError(
+                f"Compiled kernel kv_mode={compiled_kv_mode!r} does not match resolved kv_mode={eff_kv_mode!r}"
+            )
     dev_idx, st = _resolve_sm120_stream_and_dev(hq_c, stream)
     w_mode: Literal["f32", "bf16"] = "bf16" if qk_weight.dtype == torch.bfloat16 else "f32"
     ker = compiled or get_default_sm120_jit_cache().get_or_compile(
-        emit_sm120_engram_qk_gate_blk64_i8_cuda(dim=dim, hc_mult=hc, eps=eps, qk_weight_mode=w_mode),
+        emit_sm120_engram_qk_gate_blk64_i8_cuda(
+            dim=dim, hc_mult=hc, eps=eps, qk_weight_mode=w_mode, kv_mode=eff_kv_mode
+        ),
         device=dev_idx,
     )
     if h_q_out is None:
@@ -10827,7 +10897,7 @@ def run_sm120_engram_qk_gate_blk64_i8(
         ker.launch(
             (hc, rows, 1),
             [
-                kv_i8.contiguous().data_ptr(), kv_sc.contiguous().data_ptr(),
+                kv_i8_c.data_ptr(), kv_sc_c.data_ptr(),
                 hq_c.data_ptr(), hs_c.data_ptr(), qk_weight.contiguous().data_ptr(),
                 h_q_out.data_ptr(), h_s_out.data_ptr(), rows, int(prng_seed) & 0xFFFFFFFF,
             ],
