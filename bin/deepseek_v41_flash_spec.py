@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Thin declarative DeepSeek-V4.1-Flash graph specification lowered via fx_lower -> SolvedTileGraph.
+"""Thin declarative DeepSeek-V4.1-Flash-1214 graph specification lowered via fx_lower -> SolvedTileGraph.
 
 Per SPEC-05, this module is a pure declarative graph specification (NOT an imperative model runner
 inside ``mesh_compiler``). It targets CUDA SM 120 exclusively and never inserts silent fallbacks.
@@ -7,8 +7,10 @@ inside ``mesh_compiler``). It targets CUDA SM 120 exclusively and never inserts 
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -20,7 +22,6 @@ from mesh_compiler.codec_algebra import (
     ATOM_FP4_E2M1,
     ATOM_WIRE_BF16,
     CodecExpr,
-    DataDomain,
     KVCacheCodec,
     TensorMoments,
 )
@@ -76,153 +77,418 @@ class _TensorMeta:
     device: torch.device
 
 
+_DEFAULT_1214_COMPRESS_RATIOS: tuple[int, ...] = (0, 0) + (2,) * 18 + (1,) * 20 + (0, 0, 0)
+
+
 @dataclass(frozen=True)
 class DeepSeekV41FlashConfig:
-    """Architectural specification for DeepSeek-V4.1-Flash-1017 (748B total, 40L Enc-Dec)."""
+    """Architectural specification for DeepSeek-V4.1-Flash-1214 (40L all-MoE + 196.6B Engram + DSpark)."""
 
+    model_name: str = "DeepSeek-V4.1-Flash-1214"
     vocab_size: int = 129_280
     hidden_size: int = 5_120
-    num_encoder_layers: int = 20
-    num_decoder_layers: int = 20
-    num_q_heads: int = 32
-    num_kv_heads: int = 1
-    d_k: int = 192
-    d_v: int = 128
+    num_hidden_layers: int = 40
+    # Attention: low-rank Q/KV + grouped LoRA O + shared compressed KV + hierarchical indexer
+    num_attention_heads: int = 64
+    num_key_value_heads: int = 1
+    head_dim: int = 512
+    qk_rope_head_dim: int = 64
+    q_lora_rank: int = 1_280
+    o_lora_rank: int = 1_024
+    o_groups: int = 8
+    sliding_window: int = 128
     page_size: int = 16
-    kv_pool_producer_layers: tuple[int, ...] = (4, 9, 14, 19)
-    csa2_index_heads: int = 32
-    csa2_index_dim: int = 128
-    csa2_topk: int = 64
-    dense_ffn_dim: int = 16_384
-    num_routed_experts: int = 512
-    expert_ffn_dim: int = 1_792
-    shared_ffn_dim: int = 1_792
-    top_k: int = 10
-    engram_layers: tuple[int, ...] = (2, 15, 22, 35)
-    engram_num_heads: int = 8
-    engram_dim: int = 1_280
-    engram_vocab_slots_per_head: int = 4_785_156
-    mhc_streams: int = 4
-    mhc_dim: int = 256
-    dspark_block_size: int = 8
+    compress_ratios: tuple[int, ...] = _DEFAULT_1214_COMPRESS_RATIOS
+    kv_source_layer_ids: tuple[int, ...] = (2, 8, 14, 20)
+    index_source_layer_ids: tuple[int, ...] = (2, 8, 14, 20, 24, 28, 32, 36)
+    index_n_heads: int = 32
+    index_head_dim: int = 128
+    index_topk: int = 512
+    candidate_source_layer_id: int = 20
+    candidate_topk_blocks: int = 2_048
+    candidate_block_size: int = 8
+    # MoE: ALL 40 backbone layers (0..39) are MoE (no dense layer 0)
+    moe_intermediate_size: int = 2_304
+    n_routed_experts: int = 384
+    n_shared_experts: int = 1
+    num_experts_per_tok: int = 6
+    scoring_func: str = "sqrtsoftplus"
+    route_scale: float = 1.5
+    swiglu_limit: float = 10.0
+    # mHC (Hyper-Connections): hc_mult parallel residual streams, mix_hc = (2 + hc_mult) * hc_mult = 24
+    hc_mult: int = 4
+    hc_sinkhorn_iters: int = 20
+    hc_eps: float = 1e-6
+    # Engram conditional memory (202.8 GB MXFP8 in-place on SSD shards 47-48)
+    engram_layer_ids: tuple[int, ...] = (1, 14)
+    engram_num_embeddings: tuple[int, ...] = (384_006_168, 384_016_682)
+    engram_max_ngram_size: int = 4
+    engram_vocab_size: int = 16_000_000
+    engram_n_heads: int = 8
+    engram_head_dim: int = 256
+    engram_pad_token_id: int = 2
+    engram_compressed_vocab_size: int = 99_092
+    # DSpark MTP speculative draft head
+    num_nextn_predict_layers: int = 3
+    dspark_block_size: int = 5
     dspark_sub_block_size: int = 2
     dspark_topology: str = "block_recurrent"
-    rmsnorm_eps: float = 1e-6
+    dspark_target_layer_ids: tuple[int, ...] = (37, 38, 39)
+    dspark_markov_rank: int = 256
+    dspark_n_routed_experts: int = 128
+    dspark_num_experts_per_tok: int = 3
+    # Numerics & metadata
+    rmsnorm_eps: float = 1e-20
+    bos_token_id: int = 0
     is_synthetic_profile: bool = False
 
     def __post_init__(self) -> None:
-        if self.num_encoder_layers < 1 or self.num_decoder_layers < 1:
-            raise ValueError("Causal Encoder-Decoder requires >= 1 encoder and >= 1 decoder layer")
+        if self.num_hidden_layers < 1:
+            raise ValueError(f"num_hidden_layers must be >= 1, got {self.num_hidden_layers}")
         if self.hidden_size <= 0 or (self.hidden_size % 64) != 0:
             raise ValueError(f"hidden_size must be a positive multiple of 64, got {self.hidden_size}")
-        if (self.d_k % 16) != 0 or (self.d_v % 16) != 0:
-            raise ValueError(f"NVFP4 paged KV requires d_k and d_v divisible by 16, got ({self.d_k}, {self.d_v})")
+        if self.head_dim <= 0 or (self.head_dim % 16) != 0:
+            raise ValueError(f"NVFP4 paged KV requires head_dim divisible by 16, got {self.head_dim}")
+        if self.q_lora_rank <= 0 or (self.q_lora_rank % 64) != 0:
+            raise ValueError(f"q_lora_rank must be a positive multiple of 64, got {self.q_lora_rank}")
+        if self.o_groups < 1 or ((self.num_attention_heads * self.head_dim) % self.o_groups) != 0:
+            raise ValueError(
+                f"num_attention_heads * head_dim ({self.num_attention_heads * self.head_dim}) "
+                f"must be divisible by o_groups ({self.o_groups})"
+            )
+        if (self.o_group_in_dim % 64) != 0 or (self.o_lora_total_dim % 64) != 0:
+            raise ValueError(
+                f"o_group_in_dim ({self.o_group_in_dim}) and o_lora_total_dim ({self.o_lora_total_dim}) "
+                "must be divisible by 64"
+            )
+        if self.moe_intermediate_size <= 0 or (self.moe_intermediate_size % 64) != 0:
+            raise ValueError(f"moe_intermediate_size must be a positive multiple of 64, got {self.moe_intermediate_size}")
+        if self.n_routed_experts < 1 or not (1 <= self.num_experts_per_tok <= self.n_routed_experts):
+            raise ValueError(
+                f"Invalid MoE routing counts: n_routed_experts={self.n_routed_experts}, "
+                f"num_experts_per_tok={self.num_experts_per_tok}"
+            )
         if self.page_size < 1 or (self.page_size & (self.page_size - 1)) != 0:
             raise ValueError(f"page_size must be a power of 2, got {self.page_size}")
-        if self.num_q_heads % self.num_kv_heads != 0:
-            raise ValueError(f"num_q_heads ({self.num_q_heads}) must be divisible by num_kv_heads ({self.num_kv_heads})")
+        if self.num_attention_heads % self.num_key_value_heads != 0:
+            raise ValueError(
+                f"num_attention_heads ({self.num_attention_heads}) must be divisible by "
+                f"num_key_value_heads ({self.num_key_value_heads})"
+            )
         if self.dspark_topology not in ("parallel", "causal", "block_recurrent"):
             raise ValueError(f"Unsupported dspark_topology={self.dspark_topology!r}")
-        if not self.kv_pool_producer_layers:
-            raise ValueError("kv_pool_producer_layers must be non-empty")
-        if any(not (0 <= l < self.num_encoder_layers) for l in self.kv_pool_producer_layers):
-            raise ValueError(f"kv_pool_producer_layers must lie inside encoder [0, {self.num_encoder_layers})")
-        if self.mhc_streams < 1 or self.mhc_dim <= 0 or (self.mhc_dim % 64) != 0:
-            raise ValueError(f"mhc_streams >= 1 and mhc_dim multiple of 64 required, got {(self.mhc_streams, self.mhc_dim)}")
+        if not self.kv_source_layer_ids:
+            raise ValueError("kv_source_layer_ids must be non-empty")
+        if any(not (0 <= l < self.num_hidden_layers) for l in self.kv_source_layer_ids):
+            raise ValueError(f"kv_source_layer_ids must lie inside [0, {self.num_hidden_layers})")
+        if any(not (0 <= l < self.num_hidden_layers) for l in self.index_source_layer_ids):
+            raise ValueError(f"index_source_layer_ids must lie inside [0, {self.num_hidden_layers})")
+        if len(self.engram_layer_ids) != len(self.engram_num_embeddings):
+            raise ValueError(
+                f"engram_layer_ids ({len(self.engram_layer_ids)}) and "
+                f"engram_num_embeddings ({len(self.engram_num_embeddings)}) length mismatch"
+            )
+        if any(not (0 <= l < self.num_hidden_layers) for l in self.engram_layer_ids):
+            raise ValueError(f"engram_layer_ids must lie inside [0, {self.num_hidden_layers})")
+        if self.engram_layer_ids and (self.engram_dim <= 0 or (self.engram_dim % 64) != 0):
+            raise ValueError(f"engram_dim must be a positive multiple of 64, got {self.engram_dim}")
+        if self.hc_mult < 1:
+            raise ValueError(f"hc_mult must be >= 1, got {self.hc_mult}")
+
+    @classmethod
+    def from_checkpoint_config(cls, path: str | Path) -> DeepSeekV41FlashConfig:
+        """Strictly parse a real DeepSeek-V4.1-Flash-1214 ``config.json`` (or checkpoint dir)."""
+        p = Path(path).expanduser()
+        cfg_path = (p / "config.json") if p.is_dir() else p
+        if not cfg_path.is_file():
+            raise FileNotFoundError(f"DeepSeek-V4.1-Flash-1214 config.json not found: {cfg_path}")
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"Expected JSON object in {cfg_path}")
+        tc: Mapping[str, Any] = raw["text_config"] if isinstance(raw.get("text_config"), Mapping) else raw
+
+        def _req(key: str) -> Any:
+            if key not in tc:
+                raise KeyError(f"Missing required key {key!r} in {cfg_path}")
+            return tc[key]
+
+        n_layers = int(_req("num_hidden_layers"))
+        raw_cr = tc.get("compress_ratios")
+        if raw_cr is None:
+            raise KeyError(f"Missing required key 'compress_ratios' in {cfg_path}")
+        compress_ratios = tuple(int(v) for v in raw_cr)
+        if len(compress_ratios) < n_layers:
+            raise ValueError(f"compress_ratios len {len(compress_ratios)} < num_hidden_layers {n_layers} in {cfg_path}")
+
+        return cls(
+            model_name=str(cfg_path.parent.name or "DeepSeek-V4.1-Flash-1214"),
+            vocab_size=int(_req("vocab_size")),
+            hidden_size=int(_req("hidden_size")),
+            num_hidden_layers=n_layers,
+            num_attention_heads=int(_req("num_attention_heads")),
+            num_key_value_heads=int(_req("num_key_value_heads")),
+            head_dim=int(_req("head_dim")),
+            qk_rope_head_dim=int(_req("qk_rope_head_dim")),
+            q_lora_rank=int(_req("q_lora_rank")),
+            o_lora_rank=int(_req("o_lora_rank")),
+            o_groups=int(_req("o_groups")),
+            sliding_window=int(_req("sliding_window")),
+            page_size=16,
+            compress_ratios=compress_ratios,
+            kv_source_layer_ids=tuple(int(v) for v in _req("kv_source_layer_ids")),
+            index_source_layer_ids=tuple(int(v) for v in _req("index_source_layer_ids")),
+            index_n_heads=int(_req("index_n_heads")),
+            index_head_dim=int(_req("index_head_dim")),
+            index_topk=int(_req("index_topk")),
+            candidate_source_layer_id=int(tc.get("candidate_source_layer_id", -1)),
+            candidate_topk_blocks=int(tc.get("candidate_topk_blocks", 0)),
+            candidate_block_size=int(tc.get("candidate_block_size", 0)),
+            moe_intermediate_size=int(_req("moe_intermediate_size")),
+            n_routed_experts=int(_req("n_routed_experts")),
+            n_shared_experts=int(_req("n_shared_experts")),
+            num_experts_per_tok=int(_req("num_experts_per_tok")),
+            scoring_func=str(_req("scoring_func")),
+            route_scale=float(tc.get("routed_scaling_factor", tc.get("route_scale", 1.5))),
+            swiglu_limit=float(tc.get("swiglu_limit", 10.0)),
+            hc_mult=int(_req("hc_mult")),
+            hc_sinkhorn_iters=int(tc.get("hc_sinkhorn_iters", 20)),
+            hc_eps=float(tc.get("hc_eps", 1e-6)),
+            engram_layer_ids=tuple(int(v) for v in _req("engram_layer_ids")),
+            engram_num_embeddings=tuple(int(v) for v in _req("engram_num_embeddings")),
+            engram_max_ngram_size=int(_req("engram_max_ngram_size")),
+            engram_vocab_size=int(tc.get("engram_vocab_size", 16_000_000)),
+            engram_n_heads=int(_req("engram_n_heads")),
+            engram_head_dim=int(_req("engram_head_dim")),
+            engram_pad_token_id=int(tc.get("engram_pad_token_id", 2)),
+            engram_compressed_vocab_size=int(tc.get("engram_compressed_vocab_size", 99_092)),
+            num_nextn_predict_layers=int(tc.get("num_nextn_predict_layers", 3)),
+            dspark_block_size=int(tc.get("dspark_block_size", 5)),
+            dspark_sub_block_size=2,
+            dspark_topology="block_recurrent",
+            dspark_target_layer_ids=tuple(int(v) for v in tc.get("dspark_target_layer_ids", ())),
+            dspark_markov_rank=int(tc.get("dspark_markov_rank", 256)),
+            dspark_n_routed_experts=int(tc.get("dspark_n_routed_experts", 128)),
+            dspark_num_experts_per_tok=int(tc.get("dspark_num_experts_per_tok", 3)),
+            rmsnorm_eps=float(tc.get("rms_norm_eps", 1e-20)),
+            bos_token_id=int(raw.get("bos_token_id", 0)),
+            is_synthetic_profile=False,
+        )
+
+    @classmethod
+    def full_1214(cls) -> DeepSeekV41FlashConfig:
+        """Canonical DeepSeek-V4.1-Flash-1214 config (551.9B backbone + 196.6B Engram + 14.2B MTP)."""
+        return cls(is_synthetic_profile=False)
 
     @classmethod
     def full_748b(cls) -> DeepSeekV41FlashConfig:
-        """Canonical 748B DeepSeek-V4.1-Flash-1017 config (552B MoE + 196B Engram, 890 B/tok KV)."""
-        return cls(is_synthetic_profile=False)
+        """Backwards-compatible alias for canonical DeepSeek-V4.1-Flash-1214 config."""
+        return cls.full_1214()
 
     @classmethod
     def synthetic_40l(
         cls,
         *,
         hidden_size: int = 256,
-        num_q_heads: int = 2,
-        num_kv_heads: int = 1,
-        d_k: int = 192,
-        d_v: int = 128,
-        num_routed_experts: int = 8,
-        expert_ffn_dim: int = 128,
-        shared_ffn_dim: int = 128,
-        dense_ffn_dim: int = 256,
-        top_k: int = 2,
-        engram_dim: int = 128,
+        num_attention_heads: int = 4,
+        num_key_value_heads: int = 1,
+        head_dim: int = 128,
+        q_lora_rank: int = 128,
+        o_lora_rank: int = 64,
+        o_groups: int = 4,
+        n_routed_experts: int = 8,
+        moe_intermediate_size: int = 128,
+        num_experts_per_tok: int = 2,
         vocab_size: int = 256,
-        csa2_index_heads: int = 4,
-        csa2_index_dim: int = 64,
+        index_n_heads: int = 4,
+        index_head_dim: int = 64,
+        engram_n_heads: int = 4,
+        engram_head_dim: int = 16,
     ) -> DeepSeekV41FlashConfig:
-        """Explicitly-requested scaled 40-layer synthetic profile for live SM 120 ws-2 verification."""
+        """Explicitly-requested scaled 40-layer synthetic profile matching exact 1214 topology."""
         return cls(
+            model_name="DeepSeek-V4.1-Flash-1214-Synthetic40L",
             vocab_size=vocab_size,
             hidden_size=hidden_size,
-            num_encoder_layers=20,
-            num_decoder_layers=20,
-            num_q_heads=num_q_heads,
-            num_kv_heads=num_kv_heads,
-            d_k=d_k,
-            d_v=d_v,
+            num_hidden_layers=40,
+            num_attention_heads=num_attention_heads,
+            num_key_value_heads=num_key_value_heads,
+            head_dim=head_dim,
+            qk_rope_head_dim=64,
+            q_lora_rank=q_lora_rank,
+            o_lora_rank=o_lora_rank,
+            o_groups=o_groups,
+            sliding_window=128,
             page_size=16,
-            kv_pool_producer_layers=(4, 9, 14, 19),
-            csa2_index_heads=csa2_index_heads,
-            csa2_index_dim=csa2_index_dim,
-            csa2_topk=32,
-            dense_ffn_dim=dense_ffn_dim,
-            num_routed_experts=num_routed_experts,
-            expert_ffn_dim=expert_ffn_dim,
-            shared_ffn_dim=shared_ffn_dim,
-            top_k=top_k,
-            engram_layers=(2, 15, 22, 35),
-            engram_num_heads=4,
-            engram_dim=engram_dim,
-            engram_vocab_slots_per_head=64,
-            mhc_streams=4,
-            mhc_dim=64,
-            dspark_block_size=8,
+            compress_ratios=_DEFAULT_1214_COMPRESS_RATIOS,
+            kv_source_layer_ids=(2, 8, 14, 20),
+            index_source_layer_ids=(2, 8, 14, 20, 24, 28, 32, 36),
+            index_n_heads=index_n_heads,
+            index_head_dim=index_head_dim,
+            index_topk=32,
+            candidate_source_layer_id=20,
+            candidate_topk_blocks=64,
+            candidate_block_size=8,
+            moe_intermediate_size=moe_intermediate_size,
+            n_routed_experts=n_routed_experts,
+            n_shared_experts=1,
+            num_experts_per_tok=num_experts_per_tok,
+            scoring_func="sqrtsoftplus",
+            route_scale=1.5,
+            swiglu_limit=10.0,
+            hc_mult=4,
+            hc_sinkhorn_iters=20,
+            hc_eps=1e-6,
+            engram_layer_ids=(1, 14),
+            engram_num_embeddings=(1_024, 1_024),
+            engram_max_ngram_size=4,
+            engram_vocab_size=256,
+            engram_n_heads=engram_n_heads,
+            engram_head_dim=engram_head_dim,
+            engram_pad_token_id=2,
+            engram_compressed_vocab_size=256,
+            num_nextn_predict_layers=3,
+            dspark_block_size=5,
             dspark_sub_block_size=2,
             dspark_topology="block_recurrent",
+            dspark_target_layer_ids=(37, 38, 39),
+            dspark_markov_rank=64,
+            dspark_n_routed_experts=8,
+            dspark_num_experts_per_tok=2,
+            rmsnorm_eps=1e-6,
             is_synthetic_profile=True,
         )
 
     @property
     def num_layers(self) -> int:
-        return self.num_encoder_layers + self.num_decoder_layers
+        return self.num_hidden_layers
+
+    @property
+    def num_encoder_layers(self) -> int:
+        return self.num_hidden_layers // 2
+
+    @property
+    def num_decoder_layers(self) -> int:
+        return self.num_hidden_layers - self.num_encoder_layers
+
+    @property
+    def num_q_heads(self) -> int:
+        return self.num_attention_heads
+
+    @property
+    def num_kv_heads(self) -> int:
+        return self.num_key_value_heads
+
+    @property
+    def d_k(self) -> int:
+        return self.head_dim
+
+    @property
+    def d_v(self) -> int:
+        return self.head_dim
+
+    @property
+    def num_routed_experts(self) -> int:
+        return self.n_routed_experts
+
+    @property
+    def expert_ffn_dim(self) -> int:
+        return self.moe_intermediate_size
+
+    @property
+    def shared_ffn_dim(self) -> int:
+        return self.moe_intermediate_size
+
+    @property
+    def top_k(self) -> int:
+        return self.num_experts_per_tok
+
+    @property
+    def engram_layers(self) -> tuple[int, ...]:
+        return self.engram_layer_ids
+
+    @property
+    def engram_n_hash_cols(self) -> int:
+        return max(1, self.engram_max_ngram_size - 1) * self.engram_n_heads
+
+    @property
+    def engram_dim(self) -> int:
+        return self.engram_n_hash_cols * self.engram_head_dim
+
+    @property
+    def kv_pool_producer_layers(self) -> tuple[int, ...]:
+        return self.kv_source_layer_ids
 
     @property
     def num_kv_pools(self) -> int:
-        return len(self.kv_pool_producer_layers)
+        return len(self.kv_source_layer_ids)
+
+    @property
+    def csa2_index_heads(self) -> int:
+        return self.index_n_heads
+
+    @property
+    def csa2_index_dim(self) -> int:
+        return self.index_head_dim
+
+    @property
+    def csa2_topk(self) -> int:
+        return self.index_topk
+
+    @property
+    def mhc_streams(self) -> int:
+        return self.hc_mult
+
+    @property
+    def mix_hc(self) -> int:
+        return (2 + self.hc_mult) * self.hc_mult
+
+    @property
+    def hc_dim(self) -> int:
+        return self.hc_mult * self.hidden_size
+
+    @property
+    def o_group_in_dim(self) -> int:
+        return (self.num_attention_heads * self.head_dim) // self.o_groups
+
+    @property
+    def o_lora_total_dim(self) -> int:
+        return self.o_groups * self.o_lora_rank
 
     def is_encoder_layer(self, layer_idx: int) -> bool:
         return 0 <= layer_idx < self.num_encoder_layers
 
     def is_decoder_layer(self, layer_idx: int) -> bool:
-        return self.num_encoder_layers <= layer_idx < self.num_layers
+        return self.num_encoder_layers <= layer_idx < self.num_hidden_layers
 
     def is_kv_pool_producer(self, layer_idx: int) -> bool:
-        return layer_idx in self.kv_pool_producer_layers
+        return layer_idx in self.kv_source_layer_ids
+
+    def is_index_source(self, layer_idx: int) -> bool:
+        return layer_idx in self.index_source_layer_ids
+
+    def compress_ratio_for_layer(self, layer_idx: int) -> int:
+        if 0 <= layer_idx < len(self.compress_ratios):
+            return int(self.compress_ratios[layer_idx])
+        return 0
 
     def kv_pool_for_layer(self, layer_idx: int) -> int:
-        n_pools = len(self.kv_pool_producer_layers)
-        if self.is_encoder_layer(layer_idx):
-            for p_idx, prod in enumerate(self.kv_pool_producer_layers):
-                if layer_idx <= prod:
-                    return p_idx
-            return n_pools - 1
-        dec_idx = layer_idx - self.num_encoder_layers
-        group = max(1, (self.num_decoder_layers + n_pools - 1) // n_pools)
-        return min(n_pools - 1, dec_idx // group)
+        pool = 0
+        for p_idx, src in enumerate(self.kv_source_layer_ids):
+            if layer_idx >= src:
+                pool = p_idx
+        return pool
 
     @property
     def kv_bytes_per_token(self) -> int:
-        """Exact NVFP4 (FP4 E2M1 + UE4M3/16) KV + CSA2 hierarchical indexer bytes/token."""
-        per_pool_kv = self.num_kv_heads * ((self.d_k * 9) // 16 + (self.d_v * 9) // 16)
-        kv_payload = self.num_kv_pools * per_pool_kv
-        csa2_fine_fp8 = self.csa2_index_dim
-        csa2_coarse_fp8 = max(16, self.csa2_index_dim // 4)
-        gscale_and_norm = 8 + 2
-        return kv_payload + csa2_fine_fp8 + csa2_coarse_fp8 + gscale_and_norm
+        """Exact NVFP4 (FP4 E2M1 + UE4M3/16) compressed KV + indexer bytes/token across 4 KV pools."""
+        total_kv = 0
+        for src in self.kv_source_layer_ids:
+            ratio = max(1, self.compress_ratio_for_layer(src))
+            per_latent = self.num_key_value_heads * ((self.head_dim * 9) // 16)
+            total_kv += (per_latent + ratio - 1) // ratio
+        # Indexer K cache (FP4 + E8M0/32) across 4 KV-owning indexers
+        idx_k_bytes = len(self.kv_source_layer_ids) * ((self.index_head_dim // 2) + max(1, self.index_head_dim // 32))
+        return total_kv + idx_k_bytes + 8
 
     def nvfp4_kv_codec(self, *, max_seq_len: int = 4096, hot_window: int = 128) -> KVCacheCodec:
         return KVCacheCodec(
@@ -237,48 +503,101 @@ class DeepSeekV41FlashConfig:
         )
 
     def parameter_summary(self) -> dict[str, int | float]:
-        d, v = self.hidden_size, self.vocab_size
-        n_moe_enc = max(0, self.num_encoder_layers - 1)
-        n_moe_dec = self.num_decoder_layers
-        n_moe = n_moe_enc + n_moe_dec
-        embed_lm = 2 * v * d
-        attn_q_o = self.num_layers * (d * (self.num_q_heads * self.d_k) + d * (self.num_q_heads * self.d_v))
-        attn_kv_prod = self.num_kv_pools * (d * self.num_kv_heads * (self.d_k + self.d_v))
-        csa2 = self.num_layers * (d * self.csa2_index_dim + d * self.csa2_index_heads) + self.num_kv_pools * (d * self.csa2_index_dim)
-        mhc_layer = 2 * d * self.mhc_dim + self.mhc_dim * self.mhc_dim
-        mhc = self.num_layers * mhc_layer
-        l0_ffn = 3 * d * self.dense_ffn_dim
-        routers = n_moe * (d * self.num_routed_experts)
-        shared_exp = n_moe * (3 * d * self.shared_ffn_dim)
-        routed_exp = n_moe * self.num_routed_experts * (3 * d * self.expert_ffn_dim)
-        n_eng_enc = sum(1 for l in self.engram_layers if self.is_encoder_layer(l))
-        n_eng_tot = len(self.engram_layers)
-        engram_proj = n_eng_tot * (2 * self.engram_dim * d + 2 * d * d + 2 * d)
-        backbone = embed_lm + attn_q_o + attn_kv_prod + csa2 + mhc + l0_ffn + routers + shared_exp + routed_exp + engram_proj
-        engram_mem = n_eng_tot * self.engram_num_heads * self.engram_vocab_slots_per_head * self.engram_dim
-        enc_attn = self.num_encoder_layers * (d * (self.num_q_heads * self.d_k) + d * (self.num_q_heads * self.d_v)) + attn_kv_prod
-        enc_csa2 = self.num_encoder_layers * (d * self.csa2_index_dim + d * self.csa2_index_heads) + self.num_kv_pools * (d * self.csa2_index_dim)
-        enc_mhc = self.num_encoder_layers * mhc_layer
-        enc_engram = n_eng_enc * (2 * self.engram_dim * d + 2 * d * d + 2 * d)
-        active_prefill = (
-            (v * d) + enc_attn + enc_csa2 + enc_mhc + l0_ffn + enc_engram
-            + n_moe_enc * (d * self.num_routed_experts + 3 * d * self.shared_ffn_dim + self.top_k * 3 * d * self.expert_ffn_dim)
+        d, v, n_l = self.hidden_size, self.vocab_size, self.num_hidden_layers
+        q_dim = self.num_attention_heads * self.head_dim
+        kv_dim = self.num_key_value_heads * self.head_dim
+        embed_head_norm = 2 * v * d + d
+
+        attn_per_layer = (
+            self.q_lora_rank * d
+            + self.q_lora_rank
+            + q_dim * self.q_lora_rank
+            + kv_dim * d
+            + kv_dim
+            + self.o_lora_total_dim * self.o_group_in_dim
+            + d * self.o_lora_total_dim
+            + self.num_attention_heads
         )
+        attn_base = n_l * attn_per_layer
+        comp_params = 0
+        for src in self.kv_source_layer_ids:
+            comp_params += self.head_dim * d + self.head_dim
+            if self.compress_ratio_for_layer(src) > 1:
+                comp_params += self.head_dim * d
+        idx_params = len(self.index_source_layer_ids) * (
+            (self.index_n_heads * self.index_head_dim) * self.q_lora_rank + self.index_n_heads * d
+        ) + len(self.kv_source_layer_ids) * (self.index_head_dim * self.head_dim + self.index_head_dim)
+        attn_total = attn_base + comp_params + idx_params
+
+        layer_norms = n_l * (2 * d)
+        mhc_per_layer = 2 * (self.mix_hc * self.hc_dim + self.mix_hc + 3)
+        mhc_total = n_l * mhc_per_layer
+
+        routers = n_l * (self.n_routed_experts * d + 2 * self.n_routed_experts)
+        shared_exp = n_l * self.n_shared_experts * (3 * d * self.moe_intermediate_size)
+        routed_exp = n_l * self.n_routed_experts * (3 * d * self.moe_intermediate_size)
+
+        n_eng = len(self.engram_layer_ids)
+        engram_proj = n_eng * ((self.hc_mult + 1) * d * self.engram_dim + 2 * self.hc_mult * d)
+        engram_rows_total = sum(self.engram_num_embeddings)
+        engram_mem_params = engram_rows_total * self.engram_head_dim
+        engram_ssd_bytes = engram_rows_total * (self.engram_head_dim + (self.engram_head_dim // 32))
+
+        backbone = embed_head_norm + attn_total + layer_norms + mhc_total + routers + shared_exp + routed_exp + engram_proj
+
+        # DSpark MTP draft layers (3 layers, 128 routed experts each + shared + attn + markov)
+        mtp_attn = self.num_nextn_predict_layers * attn_per_layer
+        mtp_mhc = self.num_nextn_predict_layers * mhc_per_layer
+        mtp_moe = self.num_nextn_predict_layers * (
+            self.dspark_n_routed_experts * (3 * d * self.moe_intermediate_size)
+            + self.n_shared_experts * (3 * d * self.moe_intermediate_size)
+            + self.dspark_n_routed_experts * d
+        )
+        mtp_extra = (len(self.dspark_target_layer_ids) * d * d + d) + (2 * v * self.dspark_markov_rank + d + self.dspark_markov_rank)
+        mtp_total = mtp_attn + mtp_mhc + mtp_moe + mtp_extra
+
         active_decode = (
-            embed_lm + attn_q_o + attn_kv_prod + csa2 + mhc + l0_ffn + engram_proj
-            + n_moe * (d * self.num_routed_experts + 3 * d * self.shared_ffn_dim + self.top_k * 3 * d * self.expert_ffn_dim)
+            embed_head_norm
+            + attn_total
+            + layer_norms
+            + mhc_total
+            + engram_proj
+            + routers
+            + shared_exp
+            + n_l * self.num_experts_per_tok * (3 * d * self.moe_intermediate_size)
         )
+
+        # 4x RTX 5090 (128 GiB VRAM) + DDR5 + NVMe SSD budget breakdown at ~2.05 bpw routed MoE
+        non_routed_backbone = backbone - routed_exp
+        non_routed_vram_gb = round((non_routed_backbone * 1.15) / 1e9, 3)  # FP8/BF16 floors + scales
+        routed_moe_2bpw_gb = round((routed_exp * (2.05 / 8.0)) / 1e9, 3)
+        total_vram_4x5090_gib = 128.0
+        total_vram_4x5090_gb = round(128.0 * (1024**3) / 1e9, 3)
+        kv_and_runtime_reserve_gb = 16.0
+        vram_for_routed_gb = max(0.0, round(total_vram_4x5090_gb - non_routed_vram_gb - kv_and_runtime_reserve_gb, 3))
+        ddr5_moe_overflow_gb = max(0.0, round(routed_moe_2bpw_gb - vram_for_routed_gb, 3))
+
         return {
-            "num_layers": self.num_layers,
-            "num_encoder_layers": self.num_encoder_layers,
-            "num_decoder_layers": self.num_decoder_layers,
+            "model_name": self.model_name,
+            "num_layers": n_l,
             "num_kv_pools": self.num_kv_pools,
             "kv_bytes_per_token": self.kv_bytes_per_token,
             "backbone_params": backbone,
-            "engram_memory_params": engram_mem,
-            "total_params": backbone + engram_mem,
-            "active_prefill_params": active_prefill,
+            "routed_moe_params": routed_exp,
+            "non_routed_backbone_params": non_routed_backbone,
+            "engram_memory_params": engram_mem_params,
+            "engram_ssd_mxfp8_bytes": engram_ssd_bytes,
+            "engram_ssd_mxfp8_gb": round(engram_ssd_bytes / 1e9, 3),
+            "mtp_dspark_params": mtp_total,
+            "total_text_params": backbone + engram_mem_params,
+            "total_params": backbone + engram_mem_params + mtp_total,
             "active_decode_params": active_decode,
+            "budget_4x_rtx5090_vram_gib": total_vram_4x5090_gib,
+            "budget_non_routed_vram_gb": non_routed_vram_gb,
+            "budget_routed_moe_2bpw_gb": routed_moe_2bpw_gb,
+            "budget_vram_routed_cache_gb": vram_for_routed_gb,
+            "budget_ddr5_moe_overflow_gb": ddr5_moe_overflow_gb,
+            "budget_ssd_engram_gb": round(engram_ssd_bytes / 1e9, 3),
         }
 
 
@@ -293,7 +612,7 @@ def require_sm120_node(target: str | NodeArch | None = None) -> NodeArch:
     )
     if not is_sm120:
         raise NotImplementedError(
-            f"TODO: DeepSeek-V4.1-Flash declarative graph targets CUDA SM 120 only; "
+            f"TODO: DeepSeek-V4.1-Flash-1214 declarative graph targets CUDA SM 120 only; "
             f"unsupported target node {node.sku_id!r}"
         )
     return node
@@ -321,6 +640,7 @@ class DeepSeekV41FlashGraphSpec:
     persistent_ports: tuple[PersistentStatePort, ...]
     grouped_moe_node_meta: dict[str, tuple[int, int, int, str, str, str]]
     layer_boundary_edges: tuple[str, ...] = ()
+    layer_range: tuple[int, int] = (0, 40)
 
 
 def _edge_id(ckpt_key: str) -> str:
@@ -340,7 +660,7 @@ def build_deepseek_v41_flash_fx_graph(
     layer_range: tuple[int, int] | None = None,
     dtype: torch.dtype = torch.bfloat16,
 ) -> DeepSeekV41FlashGraphSpec:
-    """Build a thin declarative FX graph for DeepSeek-V4.1-Flash compiled through ``fx_lower``."""
+    """Build a thin declarative FX graph for DeepSeek-V4.1-Flash-1214 compiled through ``fx_lower``."""
     if phase not in ("prefill", "decode"):
         raise ValueError(f"phase must be 'prefill' or 'decode', got {phase!r}")
     if moe_mode not in ("explicit_active", "grouped_indirect"):
@@ -352,19 +672,19 @@ def build_deepseek_v41_flash_fx_graph(
     elif phase == "prefill":
         l_start, l_end = 0, config.num_encoder_layers
     else:
-        l_start, l_end = 0, config.num_layers
-    if not (0 <= l_start < l_end <= config.num_layers):
-        raise ValueError(f"Invalid layer_range={(l_start, l_end)} for num_layers={config.num_layers}")
+        l_start, l_end = 0, config.num_hidden_layers
+    if not (0 <= l_start < l_end <= config.num_hidden_layers):
+        raise ValueError(f"Invalid layer_range={(l_start, l_end)} for num_hidden_layers={config.num_hidden_layers}")
 
     dev = torch.device("cuda", 0)
     m_tokens = batch * q_len
     d = config.hidden_size
-    s_mhc = config.mhc_streams
-    eff_topk = min(max_seq_len, int(csa2_topk if csa2_topk is not None else config.csa2_topk))
+    hc_mult = config.hc_mult
+    eff_topk = min(max_seq_len, int(csa2_topk if csa2_topk is not None else config.index_topk))
     eff_topo = str(dspark_topology or config.dspark_topology)
     max_pages = (max_seq_len + config.page_size - 1) // config.page_size
     num_pages = max(1, batch * max_pages)
-    kv_codec = config.nvfp4_kv_codec(max_seq_len=max_seq_len)
+    kv_codec = config.nvfp4_kv_codec(max_seq_len=max_seq_len, hot_window=config.sliding_window)
 
     g = fx.Graph()
     input_names: list[str] = []
@@ -410,11 +730,18 @@ def build_deepseek_v41_flash_fx_graph(
     def _sigmoid(x: fx.Node, shape: tuple[int, ...]) -> fx.Node:
         return _meta(g.call_function(torch.sigmoid, (x,)), shape)
 
-    # Single-Pass mHC multi-stream residual entry (compact width-1 boundary state)
-    h = _inp("h_in", (m_tokens, d))
-    d_mhc = config.mhc_dim
+    def _slice_last(x: fx.Node, start: int, end: int, out_shape: tuple[int, ...]) -> fx.Node:
+        return _meta(g.call_function(torch.ops.aten.slice.Tensor, (x, 1, int(start), int(end), 1)), out_shape)
 
-    # Shared paged NVFP4 KV cache pools + block tables + CSA2/DSpark gather indices
+    def _expand_hc(x: fx.Node) -> fx.Node:
+        x3 = _meta(g.call_function(torch.reshape, (x, (m_tokens, 1, d))), (m_tokens, 1, d))
+        xb = _meta(g.call_function(torch.broadcast_to, (x3, (m_tokens, hc_mult, d))), (m_tokens, hc_mult, d))
+        return _meta(g.call_function(torch.reshape, (xb, (m_tokens, config.hc_dim))), (m_tokens, config.hc_dim))
+
+    # Residual entry (compact width-1 boundary state)
+    h = _inp("h_in", (m_tokens, d))
+
+    # Shared paged NVFP4 KV cache pools + block tables + sparse gather indices
     block_tables = _inp("block_tables", (batch, max_pages), torch.int32)
     kv_seq_lens = _inp("kv_seq_lens", (batch,), torch.int32)
     ctx_idx = _inp("ctx_idx", (batch, eff_topk), torch.int32)
@@ -423,13 +750,13 @@ def build_deepseek_v41_flash_fx_graph(
     used_pools = sorted({config.kv_pool_for_layer(l) for l in range(l_start, l_end)})
     kv_pools: dict[int, tuple[fx.Node, fx.Node, fx.Node, fx.Node, fx.Node, fx.Node]] = {}
     persistent_ports: list[PersistentStatePort] = []
-    k_pool_bytes = num_pages * config.num_kv_heads * config.page_size * (config.d_k // 2)
-    v_pool_bytes = num_pages * config.num_kv_heads * config.page_size * (config.d_v // 2)
+    k_pool_bytes = num_pages * config.num_key_value_heads * config.page_size * (config.head_dim // 2)
+    v_pool_bytes = num_pages * config.num_key_value_heads * config.page_size * (config.head_dim // 2)
     for p in used_pools:
-        kp = _inp(f"kv_pool_{p}_k", (num_pages, config.num_kv_heads, config.page_size, config.d_k // 2), torch.uint8)
-        vp = _inp(f"kv_pool_{p}_v", (num_pages, config.num_kv_heads, config.page_size, config.d_v // 2), torch.uint8)
-        ks = _inp(f"kv_pool_{p}_k_scale", (num_pages, config.num_kv_heads, config.page_size, config.d_k // 16), torch.uint8)
-        vs = _inp(f"kv_pool_{p}_v_scale", (num_pages, config.num_kv_heads, config.page_size, config.d_v // 16), torch.uint8)
+        kp = _inp(f"kv_pool_{p}_k", (num_pages, config.num_key_value_heads, config.page_size, config.head_dim // 2), torch.uint8)
+        vp = _inp(f"kv_pool_{p}_v", (num_pages, config.num_key_value_heads, config.page_size, config.head_dim // 2), torch.uint8)
+        ks = _inp(f"kv_pool_{p}_k_scale", (num_pages, config.num_key_value_heads, config.page_size, config.head_dim // 16), torch.uint8)
+        vs = _inp(f"kv_pool_{p}_v_scale", (num_pages, config.num_key_value_heads, config.page_size, config.head_dim // 16), torch.uint8)
         kg = _inp(f"kv_pool_{p}_k_gscale", (1,), torch.float32)
         vg = _inp(f"kv_pool_{p}_v_gscale", (1,), torch.float32)
         kv_pools[p] = (kp, vp, ks, vs, kg, vg)
@@ -441,53 +768,88 @@ def build_deepseek_v41_flash_fx_graph(
     kv_pool_map: dict[int, int] = {l: config.kv_pool_for_layer(l) for l in range(l_start, l_end)}
     kv_fanout_targets: dict[str, tuple[int, ...]] = {}
     for p in used_pools:
-        prod_l = config.kv_pool_producer_layers[p]
+        prod_l = config.kv_source_layer_ids[p]
         consumers = tuple(l for l in range(l_start, l_end) if kv_pool_map[l] == p and l != prod_l)
         if consumers:
-            kv_fanout_targets[f"layers.{prod_l}.attn.k_proj.weight"] = consumers
-            kv_fanout_targets[f"layers.{prod_l}.attn.v_proj.weight"] = consumers
+            kv_fanout_targets[f"layers.{prod_l}.attn.compressor.wkv.weight"] = consumers
+            kv_fanout_targets[f"layers.{prod_l}.attn.wkv.weight"] = consumers
 
     aux_outputs: list[fx.Node] = []
     layer_boundary_edges: list[str] = []
 
+    q_dim = config.num_attention_heads * config.head_dim
+    kv_dim = config.num_key_value_heads * config.head_dim
+    group_in = config.o_group_in_dim
+    o_lora_tot = config.o_lora_total_dim
+    moe_inter = config.moe_intermediate_size
+
     for l in range(l_start, l_end):
-        # 1. Single-Pass mHC multi-stream residual mixing (treewidth <= 2)
+        # 1. Optional Engram conditional memory branch (layers 1 & 14; runs pre-attention as in model.py)
+        if l in config.engram_layer_ids:
+            eng_lookup = _inp(f"engram_l{l}_lookup", (m_tokens, config.engram_dim))
+            w_eng_wkv = _weight(f"layers.{l}.engram.wkv.weight", ((hc_mult + 1) * d, config.engram_dim), "engram_proj", l)
+            w_eng_q = _weight(f"layers.{l}.engram.q_weight", (hc_mult, d), "engram_gate", l)
+            w_eng_k = _weight(f"layers.{l}.engram.k_weight", (hc_mult, d), "engram_gate", l)
+            eng_kv = _linear(eng_lookup, w_eng_wkv, (m_tokens, (hc_mult + 1) * d))
+            eng_k0 = _slice_last(eng_kv, 0, d, (m_tokens, d))
+            eng_v = _slice_last(eng_kv, hc_mult * d, (hc_mult + 1) * d, (m_tokens, d))
+            eng_qs = _linear(h, w_eng_q, (m_tokens, hc_mult))
+            eng_ks = _linear(eng_k0, w_eng_k, (m_tokens, hc_mult))
+            aux_outputs.append(_sigmoid(_mul(eng_qs, eng_ks, (m_tokens, hc_mult)), (m_tokens, hc_mult)))
+            eng_gate = _sigmoid(_mul(h, eng_k0, (m_tokens, d)), (m_tokens, d))
+            h = _add(h, _mul(eng_gate, eng_v, (m_tokens, d)), (m_tokens, d))
+            layer_boundary_edges.append(h.name)
+
+        # 2. mHC attention mixing + RMSNorm
         w_attn_norm = _weight(f"layers.{l}.attn_norm.weight", (d,), "layer0" if l == 0 else "norm", l)
         x_norm = _rms(h, w_attn_norm, (m_tokens, d))
-
-        w_mhc_pre = _weight(f"layers.{l}.mhc.h_pre_proj.weight", (d_mhc, d), "mhc", l)
-        w_mhc_res = _weight(f"layers.{l}.mhc.h_res_proj.weight", (d_mhc, d_mhc), "mhc", l)
-        w_mhc_post = _weight(f"layers.{l}.mhc.h_post_proj.weight", (d, d_mhc), "mhc", l)
-        mhc_s = _linear(x_norm, w_mhc_pre, (m_tokens, d_mhc))
-        mhc_m = _sigmoid(_linear(mhc_s, w_mhc_res, (m_tokens, d_mhc)), (m_tokens, d_mhc))
-        mhc_delta = _linear(mhc_m, w_mhc_post, (m_tokens, d))
-        x_branch = _add(x_norm, mhc_delta, (m_tokens, d))
+        w_hc_attn = _weight(f"layers.{l}.hc_attn_fn", (config.mix_hc, config.hc_dim), "mhc", l)
+        hc_attn_in = _expand_hc(x_norm)
+        layer_boundary_edges.append(hc_attn_in.name)
+        aux_outputs.append(_sigmoid(_linear(hc_attn_in, w_hc_attn, (m_tokens, config.mix_hc)), (m_tokens, config.mix_hc)))
+        x_branch = x_norm
         layer_boundary_edges.append(x_branch.name)
 
-        # 2. CSA2 hierarchical Top-K sparse indexer + cross-layer shared NVFP4 paged KV attention
-        q_dim = config.num_q_heads * config.d_k
-        v_dim = config.num_q_heads * config.d_v
+        # 3. 1214 Attention: low-rank Q (wq_a -> q_norm -> wq_b), window KV (wkv -> kv_norm),
+        #    optional Compressor (kv_source_layer_ids), optional Indexer (index_source_layer_ids),
+        #    NVFP4 paged mixed attention, and grouped LoRA O (wo_a -> wo_b)
         attn_role = "layer0" if l == 0 else "attn_proj"
-        w_idx_q = _weight(f"layers.{l}.attn.indexer.wq.weight", (config.csa2_index_dim, d), "csa2_indexer", l)
-        w_idx_w = _weight(f"layers.{l}.attn.indexer.weights_proj.weight", (config.csa2_index_heads, d), "csa2_indexer", l)
-        idx_q = _linear(x_branch, w_idx_q, (m_tokens, config.csa2_index_dim))
-        idx_w = _linear(x_branch, w_idx_w, (m_tokens, config.csa2_index_heads))
-        aux_outputs.extend((idx_q, idx_w))
+        w_qa = _weight(f"layers.{l}.attn.wq_a.weight", (config.q_lora_rank, d), attn_role, l)
+        w_qnorm = _weight(f"layers.{l}.attn.q_norm.weight", (config.q_lora_rank,), "layer0" if l == 0 else "norm", l)
+        w_qb = _weight(f"layers.{l}.attn.wq_b.weight", (q_dim, config.q_lora_rank), attn_role, l)
+        qr = _rms(_linear(x_branch, w_qa, (m_tokens, config.q_lora_rank)), w_qnorm, (m_tokens, config.q_lora_rank))
+        q_proj = _linear(qr, w_qb, (m_tokens, q_dim))
+
+        w_kv = _weight(f"layers.{l}.attn.wkv.weight", (kv_dim, d), attn_role, l)
+        w_kvnorm = _weight(f"layers.{l}.attn.kv_norm.weight", (kv_dim,), "layer0" if l == 0 else "norm", l)
+        kv_lat = _rms(_linear(x_branch, w_kv, (m_tokens, kv_dim)), w_kvnorm, (m_tokens, kv_dim))
+        aux_outputs.append(kv_lat)
+
+        comp_lat: fx.Node | None = None
+        if config.is_kv_pool_producer(l):
+            w_ckv = _weight(f"layers.{l}.attn.compressor.wkv.weight", (config.head_dim, d), attn_role, l)
+            w_cnorm = _weight(f"layers.{l}.attn.compressor.norm.weight", (config.head_dim,), "norm", l)
+            c_raw = _linear(x_branch, w_ckv, (m_tokens, config.head_dim))
+            if config.compress_ratio_for_layer(l) > 1:
+                w_cgate = _weight(f"layers.{l}.attn.compressor.wgate.weight", (config.head_dim, d), attn_role, l)
+                c_g = _sigmoid(_linear(x_branch, w_cgate, (m_tokens, config.head_dim)), (m_tokens, config.head_dim))
+                c_raw = _mul(c_raw, c_g, (m_tokens, config.head_dim))
+            comp_lat = _rms(c_raw, w_cnorm, (m_tokens, config.head_dim))
+            aux_outputs.append(comp_lat)
+
+        if config.is_index_source(l):
+            idx_q_dim = config.index_n_heads * config.index_head_dim
+            w_iqb = _weight(f"layers.{l}.attn.indexer.wq_b.weight", (idx_q_dim, config.q_lora_rank), "csa2_indexer", l)
+            w_iw = _weight(f"layers.{l}.attn.indexer.weights_proj.weight", (config.index_n_heads, d), "csa2_indexer", l)
+            aux_outputs.append(_linear(qr, w_iqb, (m_tokens, idx_q_dim)))
+            aux_outputs.append(_linear(x_branch, w_iw, (m_tokens, config.index_n_heads)))
+            if config.is_kv_pool_producer(l):
+                assert comp_lat is not None
+                w_ik = _weight(f"layers.{l}.attn.indexer.wk.weight", (config.index_head_dim, config.head_dim), "csa2_indexer", l)
+                w_iknorm = _weight(f"layers.{l}.attn.indexer.k_norm.weight", (config.index_head_dim,), "norm", l)
+                aux_outputs.append(_rms(_linear(comp_lat, w_ik, (m_tokens, config.index_head_dim)), w_iknorm, (m_tokens, config.index_head_dim)))
 
         pool_id = kv_pool_map[l]
-        if config.is_kv_pool_producer(l):
-            w_k = _weight(f"layers.{l}.attn.k_proj.weight", (config.num_kv_heads * config.d_k, d), attn_role, l)
-            w_v = _weight(f"layers.{l}.attn.v_proj.weight", (config.num_kv_heads * config.d_v, d), attn_role, l)
-            w_idx_k = _weight(f"layers.{l}.attn.indexer.wk.weight", (config.csa2_index_dim, d), "csa2_indexer", l)
-            aux_outputs.extend((
-                _linear(x_branch, w_k, (m_tokens, config.num_kv_heads * config.d_k)),
-                _linear(x_branch, w_v, (m_tokens, config.num_kv_heads * config.d_v)),
-                _linear(x_branch, w_idx_k, (m_tokens, config.csa2_index_dim)),
-            ))
-
-        w_q = _weight(f"layers.{l}.attn.q_proj.weight", (q_dim, d), attn_role, l)
-        q_proj = _linear(x_branch, w_q, (m_tokens, q_dim))
-
         kp, vp, ks, vs, kg, vg = kv_pools[pool_id]
         ig_spec = IndexGatherSpec(
             ctx_idx_name=ctx_idx.name,
@@ -512,10 +874,10 @@ def build_deepseek_v41_flash_fx_graph(
                     "ctx_idx": ctx_idx,
                     "ctx_valid": ctx_valid,
                     "batch": batch,
-                    "num_q_heads": config.num_q_heads,
-                    "num_kv_heads": config.num_kv_heads,
-                    "head_dim": config.d_k,
-                    "d_v": config.d_v,
+                    "num_q_heads": config.num_attention_heads,
+                    "num_kv_heads": config.num_key_value_heads,
+                    "head_dim": config.head_dim,
+                    "d_v": config.head_dim,
                     "max_seq_len": max_seq_len,
                     "q_len": q_len,
                     "page_size": config.page_size,
@@ -524,93 +886,81 @@ def build_deepseek_v41_flash_fx_graph(
                     "index_gather": ig_spec,
                 },
             ),
-            (m_tokens, v_dim),
+            (m_tokens, q_dim),
         )
-        w_o = _weight(f"layers.{l}.attn.o_proj.weight", (d, v_dim), attn_role, l)
-        h_attn = _linear(attn_out, w_o, (m_tokens, d))
+        layer_boundary_edges.append(attn_out.name)
+        o_acc = _slice_last(attn_out, 0, group_in, (m_tokens, group_in))
+        for grp in range(1, config.o_groups):
+            o_acc = _add(o_acc, _slice_last(attn_out, grp * group_in, (grp + 1) * group_in, (m_tokens, group_in)), (m_tokens, group_in))
+        w_oa = _weight(f"layers.{l}.attn.wo_a.weight", (o_lora_tot, group_in), attn_role, l)
+        w_ob = _weight(f"layers.{l}.attn.wo_b.weight", (d, o_lora_tot), attn_role, l)
+        o_lora = _linear(o_acc, w_oa, (m_tokens, o_lora_tot))
+        h_attn = _linear(o_lora, w_ob, (m_tokens, d))
         h = _add(h, h_attn, (m_tokens, d))
         layer_boundary_edges.append(h.name)
 
-        # 3. Optional Engram conditional memory branch (multi-head N-gram gather -> W_K/W_V -> dual norm -> gate)
-        if l in config.engram_layers:
-            eng_lookup = _inp(f"engram_l{l}_lookup", (m_tokens, config.engram_dim))
-            w_ek = _weight(f"layers.{l}.engram.w_k.weight", (d, config.engram_dim), "engram_proj", l)
-            w_ev = _weight(f"layers.{l}.engram.w_v.weight", (d, config.engram_dim), "engram_proj", l)
-            w_enq = _weight(f"layers.{l}.engram.norm_q.weight", (d,), "norm", l)
-            w_enk = _weight(f"layers.{l}.engram.norm_k.weight", (d,), "norm", l)
-            w_egate = _weight(f"layers.{l}.engram.gate_proj.weight", (d, d), "engram_gate", l)
-            w_econv = _weight(f"layers.{l}.engram.conv_proj.weight", (d, d), "engram_gate", l)
-            ek = _linear(eng_lookup, w_ek, (m_tokens, d))
-            qn = _rms(h, w_enq, (m_tokens, d))
-            kn = _rms(ek, w_enk, (m_tokens, d))
-            eg = _sigmoid(_linear(_mul(qn, kn, (m_tokens, d)), w_egate, (m_tokens, d)), (m_tokens, d))
-            ev = _linear(eng_lookup, w_ev, (m_tokens, d))
-            eng_out = _silu(_linear(_mul(eg, ev, (m_tokens, d)), w_econv, (m_tokens, d)), (m_tokens, d))
-            h = _add(h, eng_out, (m_tokens, d))
-            layer_boundary_edges.append(h.name)
-
-        # 4. Layer 0 dense SwiGLU vs Layers 1..39 fine-grained routed MoE + shared expert
+        # 4. All-40-layers MoE FFN (NO dense layer 0 in 1214!) + mHC FFN mixing
         w_ffn_norm = _weight(f"layers.{l}.ffn_norm.weight", (d,), "layer0" if l == 0 else "norm", l)
         x_ffn = _rms(h, w_ffn_norm, (m_tokens, d))
+        w_hc_ffn = _weight(f"layers.{l}.hc_ffn_fn", (config.mix_hc, config.hc_dim), "mhc", l)
+        hc_ffn_in = _expand_hc(x_ffn)
+        layer_boundary_edges.append(hc_ffn_in.name)
+        aux_outputs.append(_sigmoid(_linear(hc_ffn_in, w_hc_ffn, (m_tokens, config.mix_hc)), (m_tokens, config.mix_hc)))
         layer_boundary_edges.append(x_ffn.name)
 
-        if l == 0:
-            w_g0 = _weight("layers.0.mlp.gate_proj.weight", (config.dense_ffn_dim, d), "layer0", 0)
-            w_u0 = _weight("layers.0.mlp.up_proj.weight", (config.dense_ffn_dim, d), "layer0", 0)
-            w_d0 = _weight("layers.0.mlp.down_proj.weight", (d, config.dense_ffn_dim), "layer0", 0)
-            ffn_out = _linear(
-                _mul(_silu(_linear(x_ffn, w_g0, (m_tokens, config.dense_ffn_dim)), (m_tokens, config.dense_ffn_dim)),
-                     _linear(x_ffn, w_u0, (m_tokens, config.dense_ffn_dim)), (m_tokens, config.dense_ffn_dim)),
-                w_d0,
-                (m_tokens, d),
-            )
-            h = _add(h, ffn_out, (m_tokens, d))
+        w_router = _weight(f"layers.{l}.ffn.gate.weight", (config.n_routed_experts, d), "router", l)
+        router_scores = _sigmoid(_linear(x_ffn, w_router, (m_tokens, config.n_routed_experts)), (m_tokens, config.n_routed_experts))
+        aux_outputs.append(router_scores)
+
+        sh_role = "layer0" if l == 0 else "shared_expert"
+        w_sw1 = _weight(f"layers.{l}.ffn.shared_experts.w1.weight", (moe_inter, d), sh_role, l)
+        w_sw3 = _weight(f"layers.{l}.ffn.shared_experts.w3.weight", (moe_inter, d), sh_role, l)
+        w_sw2 = _weight(f"layers.{l}.ffn.shared_experts.w2.weight", (d, moe_inter), sh_role, l)
+        sh_out = _linear(
+            _mul(
+                _silu(_linear(x_ffn, w_sw1, (m_tokens, moe_inter)), (m_tokens, moe_inter)),
+                _linear(x_ffn, w_sw3, (m_tokens, moe_inter)),
+                (m_tokens, moe_inter),
+            ),
+            w_sw2,
+            (m_tokens, d),
+        )
+        h = _add(h, sh_out, (m_tokens, d))
+        layer_boundary_edges.append(h.name)
+
+        if moe_mode == "grouped_indirect":
+            tasks_n = _inp(f"moe_l{l}_tile_tasks", (max(1, config.n_routed_experts * 4),), torch.int32)
+            toks_n = _inp(f"moe_l{l}_token_indices", (max(1, m_tokens * config.num_experts_per_tok),), torch.int32)
+            w_eg = _weight(f"layers.{l}.ffn.experts.gate_up.weight", (config.n_routed_experts * 2 * moe_inter, d), "moe_expert", l)
+            w_ed = _weight(f"layers.{l}.ffn.experts.down.weight", (config.n_routed_experts * d, moe_inter), "moe_expert", l)
+            routed_mid = _linear(x_ffn, w_eg, (m_tokens, moe_inter))
+            routed_out = _linear(routed_mid, w_ed, (m_tokens, d))
+            grouped_moe_meta[routed_mid.name] = (config.n_routed_experts, moe_inter, d, tasks_n.name, toks_n.name, "swiglu")
+            grouped_moe_meta[routed_out.name] = (config.n_routed_experts, d, moe_inter, tasks_n.name, toks_n.name, "")
+            h = _add(h, routed_out, (m_tokens, d))
         else:
-            w_router = _weight(f"layers.{l}.moe.router.weight", (config.num_routed_experts, d), "router", l)
-            router_scores = _sigmoid(_linear(x_ffn, w_router, (m_tokens, config.num_routed_experts)), (m_tokens, config.num_routed_experts))
-            aux_outputs.append(router_scores)
-
-            w_sg = _weight(f"layers.{l}.moe.shared_expert.gate_proj.weight", (config.shared_ffn_dim, d), "shared_expert", l)
-            w_su = _weight(f"layers.{l}.moe.shared_expert.up_proj.weight", (config.shared_ffn_dim, d), "shared_expert", l)
-            w_sd = _weight(f"layers.{l}.moe.shared_expert.down_proj.weight", (d, config.shared_ffn_dim), "shared_expert", l)
-            sh_out = _linear(
-                _mul(_silu(_linear(x_ffn, w_sg, (m_tokens, config.shared_ffn_dim)), (m_tokens, config.shared_ffn_dim)),
-                     _linear(x_ffn, w_su, (m_tokens, config.shared_ffn_dim)), (m_tokens, config.shared_ffn_dim)),
-                w_sd,
-                (m_tokens, d),
-            )
-            h = _add(h, sh_out, (m_tokens, d))
-            layer_boundary_edges.append(h.name)
-
-            if moe_mode == "grouped_indirect":
-                tasks_n = _inp(f"moe_l{l}_tile_tasks", (max(1, config.num_routed_experts * 4),), torch.int32)
-                toks_n = _inp(f"moe_l{l}_token_indices", (max(1, m_tokens * config.top_k),), torch.int32)
-                w_eg = _weight(f"layers.{l}.moe.experts.gate_up.weight", (config.num_routed_experts * 2 * config.expert_ffn_dim, d), "moe_expert", l)
-                w_ed = _weight(f"layers.{l}.moe.experts.down.weight", (config.num_routed_experts * d, config.expert_ffn_dim), "moe_expert", l)
-                routed_mid = _linear(x_ffn, w_eg, (m_tokens, config.expert_ffn_dim))
-                routed_out = _linear(routed_mid, w_ed, (m_tokens, d))
-                grouped_moe_meta[routed_mid.name] = (config.num_routed_experts, config.expert_ffn_dim, d, tasks_n.name, toks_n.name, "swiglu")
-                grouped_moe_meta[routed_out.name] = (config.num_routed_experts, d, config.expert_ffn_dim, tasks_n.name, toks_n.name, "")
-                h = _add(h, routed_out, (m_tokens, d))
-            else:
-                for e_slot in range(config.top_k):
-                    w_eg = _weight(f"layers.{l}.moe.experts.{e_slot}.gate_proj.weight", (config.expert_ffn_dim, d), "moe_expert", l)
-                    w_eu = _weight(f"layers.{l}.moe.experts.{e_slot}.up_proj.weight", (config.expert_ffn_dim, d), "moe_expert", l)
-                    w_ed = _weight(f"layers.{l}.moe.experts.{e_slot}.down_proj.weight", (d, config.expert_ffn_dim), "moe_expert", l)
-                    e_out = _linear(
-                        _mul(_silu(_linear(x_ffn, w_eg, (m_tokens, config.expert_ffn_dim)), (m_tokens, config.expert_ffn_dim)),
-                             _linear(x_ffn, w_eu, (m_tokens, config.expert_ffn_dim)), (m_tokens, config.expert_ffn_dim)),
-                        w_ed,
-                        (m_tokens, d),
-                    )
-                    h = _add(h, e_out, (m_tokens, d))
-                    layer_boundary_edges.append(h.name)
+            for e_slot in range(config.num_experts_per_tok):
+                w_ew1 = _weight(f"layers.{l}.ffn.experts.{e_slot}.w1.weight", (moe_inter, d), "moe_expert", l)
+                w_ew3 = _weight(f"layers.{l}.ffn.experts.{e_slot}.w3.weight", (moe_inter, d), "moe_expert", l)
+                w_ew2 = _weight(f"layers.{l}.ffn.experts.{e_slot}.w2.weight", (d, moe_inter), "moe_expert", l)
+                e_out = _linear(
+                    _mul(
+                        _silu(_linear(x_ffn, w_ew1, (m_tokens, moe_inter)), (m_tokens, moe_inter)),
+                        _linear(x_ffn, w_ew3, (m_tokens, moe_inter)),
+                        (m_tokens, moe_inter),
+                    ),
+                    w_ew2,
+                    (m_tokens, d),
+                )
+                h = _add(h, e_out, (m_tokens, d))
+                layer_boundary_edges.append(h.name)
 
         layer_boundary_edges.append(h.name)
 
-    w_final_norm = _weight("model.norm.weight", (d,), "lm_head", config.num_layers - 1)
+    # Final RMSNorm & LM head (exact 1214 checkpoint keys: norm.weight, head.weight)
+    w_final_norm = _weight("norm.weight", (d,), "lm_head", config.num_hidden_layers - 1)
     h_norm = _rms(h, w_final_norm, (m_tokens, d))
-    w_lm_head = _weight("lm_head.weight", (config.vocab_size, d), "lm_head", config.num_layers - 1)
+    w_lm_head = _weight("head.weight", (config.vocab_size, d), "lm_head", config.num_hidden_layers - 1)
     logits = _linear(h_norm, w_lm_head, (m_tokens, config.vocab_size))
 
     out_nodes = (logits, *aux_outputs)
@@ -634,6 +984,7 @@ def build_deepseek_v41_flash_fx_graph(
         persistent_ports=tuple(persistent_ports),
         grouped_moe_node_meta=grouped_moe_meta,
         layer_boundary_edges=tuple(dict.fromkeys(layer_boundary_edges)),
+        layer_range=(l_start, l_end),
     )
 
 
@@ -646,17 +997,28 @@ def build_deepseek_layer_codec_specs(
     empirical_sensitivities: Mapping[str, float] | None = None,
     include_all_routed_experts_per_layer: bool = False,
 ) -> list[LayerCodecSpec]:
-    """Construct all 40-layer ``LayerCodecSpec`` entries with depthwise sensitivity + floors."""
+    """Construct all 40-layer 1214 ``LayerCodecSpec`` entries with depthwise sensitivity + floors.
+
+    Because ALL 40 layers (including layer 0) are MoE in 1214, layer 0 attention/shared/mHC/router
+    carry explicit >=8-16 bpe floors while layer 0 routed MoE experts still participate in the
+    [1.6, 2.25] bpw sub-4-bit MoE allocation tier.
+    """
     d = config.hidden_size
+    q_dim = config.num_attention_heads * config.head_dim
+    kv_dim = config.num_key_value_heads * config.head_dim
+    group_in = config.o_group_in_dim
+    o_lora_tot = config.o_lora_total_dim
+    moe_inter = config.moe_intermediate_size
+
     specs: list[LayerCodecSpec] = []
     kv_fanout: dict[str, tuple[int, ...]] = {}
-    for p, prod_l in enumerate(config.kv_pool_producer_layers):
-        consumers = tuple(l for l in range(config.num_layers) if config.kv_pool_for_layer(l) == p and l != prod_l)
+    for p, prod_l in enumerate(config.kv_source_layer_ids):
+        consumers = tuple(l for l in range(config.num_hidden_layers) if config.kv_pool_for_layer(l) == p and l != prod_l)
         if consumers:
-            kv_fanout[f"layers.{prod_l}.attn.k_proj.weight"] = consumers
-            kv_fanout[f"layers.{prod_l}.attn.v_proj.weight"] = consumers
+            kv_fanout[f"layers.{prod_l}.attn.compressor.wkv.weight"] = consumers
+            kv_fanout[f"layers.{prod_l}.attn.wkv.weight"] = consumers
 
-    def _add(name: str, layer_idx: int, n_out: int, k_in: int, role: str) -> None:
+    def _add(name: str, layer_idx: int, n_out: int, k_in: int, role: str, *, min_bpe: float = 0.0) -> None:
         tm = weight_moments.get(name) if weight_moments else None
         specs.append(
             LayerCodecSpec(
@@ -668,57 +1030,69 @@ def build_deepseek_layer_codec_specs(
                 tensor_moments=tm,
                 has_hessian=True,
                 role=role,
+                min_bpe=min_bpe,
             )
         )
 
-    d_mhc = config.mhc_dim
-    for l in range(config.num_layers):
+    for l in range(config.num_hidden_layers):
+        l0_floor = 8.0 if l == 0 else 0.0
         attn_role = "layer0" if l == 0 else "attn_proj"
-        _add(f"layers.{l}.mhc.h_pre_proj.weight", l, d_mhc, d, "mhc")
-        _add(f"layers.{l}.mhc.h_res_proj.weight", l, d_mhc, d_mhc, "mhc")
-        _add(f"layers.{l}.mhc.h_post_proj.weight", l, d, d_mhc, "mhc")
-        _add(f"layers.{l}.attn.q_proj.weight", l, config.num_q_heads * config.d_k, d, attn_role)
+        sh_role = "layer0" if l == 0 else "shared_expert"
+
+        if l in config.engram_layer_ids:
+            _add(f"layers.{l}.engram.wkv.weight", l, (config.hc_mult + 1) * d, config.engram_dim, "engram_proj")
+            _add(f"layers.{l}.engram.q_weight", l, config.hc_mult, d, "engram_gate")
+            _add(f"layers.{l}.engram.k_weight", l, config.hc_mult, d, "engram_gate")
+
+        _add(f"layers.{l}.hc_attn_fn", l, config.mix_hc, config.hc_dim, "mhc")
+        _add(f"layers.{l}.hc_ffn_fn", l, config.mix_hc, config.hc_dim, "mhc")
+
+        _add(f"layers.{l}.attn.wq_a.weight", l, config.q_lora_rank, d, attn_role, min_bpe=l0_floor)
+        _add(f"layers.{l}.attn.wq_b.weight", l, q_dim, config.q_lora_rank, attn_role, min_bpe=l0_floor)
+        _add(f"layers.{l}.attn.wkv.weight", l, kv_dim, d, attn_role, min_bpe=l0_floor)
+        _add(f"layers.{l}.attn.wo_a.weight", l, o_lora_tot, group_in, attn_role, min_bpe=l0_floor)
+        _add(f"layers.{l}.attn.wo_b.weight", l, d, o_lora_tot, attn_role, min_bpe=l0_floor)
+
         if config.is_kv_pool_producer(l):
-            _add(f"layers.{l}.attn.k_proj.weight", l, config.num_kv_heads * config.d_k, d, attn_role)
-            _add(f"layers.{l}.attn.v_proj.weight", l, config.num_kv_heads * config.d_v, d, attn_role)
-            _add(f"layers.{l}.attn.indexer.wk.weight", l, config.csa2_index_dim, d, "csa2_indexer")
-        _add(f"layers.{l}.attn.indexer.wq.weight", l, config.csa2_index_dim, d, "csa2_indexer")
-        _add(f"layers.{l}.attn.indexer.weights_proj.weight", l, config.csa2_index_heads, d, "csa2_indexer")
-        _add(f"layers.{l}.attn.o_proj.weight", l, d, config.num_q_heads * config.d_v, attn_role)
-        if l in config.engram_layers:
-            _add(f"layers.{l}.engram.w_k.weight", l, d, config.engram_dim, "engram_proj")
-            _add(f"layers.{l}.engram.w_v.weight", l, d, config.engram_dim, "engram_proj")
-            _add(f"layers.{l}.engram.gate_proj.weight", l, d, d, "engram_gate")
-            _add(f"layers.{l}.engram.conv_proj.weight", l, d, d, "engram_gate")
-        if l == 0:
-            _add("layers.0.mlp.gate_proj.weight", 0, config.dense_ffn_dim, d, "layer0")
-            _add("layers.0.mlp.up_proj.weight", 0, config.dense_ffn_dim, d, "layer0")
-            _add("layers.0.mlp.down_proj.weight", 0, d, config.dense_ffn_dim, "layer0")
+            _add(f"layers.{l}.attn.compressor.wkv.weight", l, config.head_dim, d, attn_role, min_bpe=l0_floor)
+            if config.compress_ratio_for_layer(l) > 1:
+                _add(f"layers.{l}.attn.compressor.wgate.weight", l, config.head_dim, d, attn_role, min_bpe=l0_floor)
+
+        if config.is_index_source(l):
+            idx_q_dim = config.index_n_heads * config.index_head_dim
+            _add(f"layers.{l}.attn.indexer.wq_b.weight", l, idx_q_dim, config.q_lora_rank, "csa2_indexer")
+            _add(f"layers.{l}.attn.indexer.weights_proj.weight", l, config.index_n_heads, d, "csa2_indexer")
+            if config.is_kv_pool_producer(l):
+                _add(f"layers.{l}.attn.indexer.wk.weight", l, config.index_head_dim, config.head_dim, "csa2_indexer")
+
+        _add(f"layers.{l}.ffn.gate.weight", l, config.n_routed_experts, d, "router")
+        _add(f"layers.{l}.ffn.shared_experts.w1.weight", l, moe_inter, d, sh_role, min_bpe=l0_floor)
+        _add(f"layers.{l}.ffn.shared_experts.w3.weight", l, moe_inter, d, sh_role, min_bpe=l0_floor)
+        _add(f"layers.{l}.ffn.shared_experts.w2.weight", l, d, moe_inter, sh_role, min_bpe=l0_floor)
+
+        if include_all_routed_experts_per_layer:
+            for e in range(config.n_routed_experts):
+                _add(f"layers.{l}.ffn.experts.{e}.w1.weight", l, moe_inter, d, "moe_expert")
+                _add(f"layers.{l}.ffn.experts.{e}.w3.weight", l, moe_inter, d, "moe_expert")
+                _add(f"layers.{l}.ffn.experts.{e}.w2.weight", l, d, moe_inter, "moe_expert")
         else:
-            _add(f"layers.{l}.moe.router.weight", l, config.num_routed_experts, d, "router")
-            _add(f"layers.{l}.moe.shared_expert.gate_proj.weight", l, config.shared_ffn_dim, d, "shared_expert")
-            _add(f"layers.{l}.moe.shared_expert.up_proj.weight", l, config.shared_ffn_dim, d, "shared_expert")
-            _add(f"layers.{l}.moe.shared_expert.down_proj.weight", l, d, config.shared_ffn_dim, "shared_expert")
-            if include_all_routed_experts_per_layer:
-                for e in range(config.num_routed_experts):
-                    _add(f"layers.{l}.moe.experts.{e}.gate_proj.weight", l, config.expert_ffn_dim, d, "moe_expert")
-                    _add(f"layers.{l}.moe.experts.{e}.up_proj.weight", l, config.expert_ffn_dim, d, "moe_expert")
-                    _add(f"layers.{l}.moe.experts.{e}.down_proj.weight", l, d, config.expert_ffn_dim, "moe_expert")
-            else:
-                e_scale = config.num_routed_experts
-                _add(f"layers.{l}.moe.experts.gate_proj.weight", l, e_scale * config.expert_ffn_dim, d, "moe_expert")
-                _add(f"layers.{l}.moe.experts.up_proj.weight", l, e_scale * config.expert_ffn_dim, d, "moe_expert")
-                _add(f"layers.{l}.moe.experts.down_proj.weight", l, e_scale * d, config.expert_ffn_dim, "moe_expert")
-    _add("lm_head.weight", config.num_layers - 1, config.vocab_size, d, "lm_head")
+            e_scale = config.n_routed_experts
+            _add(f"layers.{l}.ffn.experts.w1.weight", l, e_scale * moe_inter, d, "moe_expert")
+            _add(f"layers.{l}.ffn.experts.w3.weight", l, e_scale * moe_inter, d, "moe_expert")
+            _add(f"layers.{l}.ffn.experts.w2.weight", l, e_scale * d, moe_inter, "moe_expert")
+
+    _add("head.weight", config.num_hidden_layers - 1, config.vocab_size, d, "lm_head")
 
     weighted = compute_depthwise_sensitivity(
         specs,
         kv_fanout_targets=kv_fanout,
-        output_layer_names=("lm_head",),
+        output_layer_names=("head.weight",),
         output_layer_gain=2.0,
         empirical_sensitivities=empirical_sensitivities,
     )
-    return apply_sensitivity_floors(weighted)
+    # Disable blanket layer_idx==0 override so layer 0 routed MoE experts still compress to [1.6, 2.25] bpw,
+    # while layer 0 attention/shared weights keep their explicit min_bpe=8.0 floor above.
+    return apply_sensitivity_floors(weighted, role_floors={"layer0": 0.0})
 
 
 def lower_deepseek_spec_to_mesh_ir(
@@ -726,11 +1100,11 @@ def lower_deepseek_spec_to_mesh_ir(
     *,
     node: str | NodeArch | None = None,
 ) -> MeshIRGraph:
-    """Lift declarative DeepSeek-V4.1-Flash FX graph into annotated ``MeshIRGraph`` for SM 120."""
+    """Lift declarative DeepSeek-V4.1-Flash-1214 FX graph into annotated ``MeshIRGraph`` for SM 120."""
     arch = require_sm120_node(node)
     ir_graph, _ = lift_fx_to_mesh_ir(spec.fx_graph)
     ir_graph.metadata["node_arch"] = arch
-    ir_graph.metadata["model_name"] = "DeepSeek-V4.1-Flash-1017"
+    ir_graph.metadata["model_name"] = spec.config.model_name
     ir_graph.metadata["kv_pool_map"] = dict(spec.kv_pool_map)
     ir_graph.metadata["kv_bytes_per_token"] = spec.config.kv_bytes_per_token
     for nd in ir_graph.nodes:
@@ -745,7 +1119,12 @@ def lower_deepseek_spec_to_mesh_ir(
                 "indirect_domain": IndirectTileDomain(
                     mode=IndirectMode.GROUPED_MOE,
                     group_count=n_exp,
-                    ragged_extent=RaggedExtent(tasks_e, toks_e, max(1, spec.batch * spec.q_len), max(1, spec.batch * spec.q_len * spec.config.top_k)),
+                    ragged_extent=RaggedExtent(
+                        tasks_e,
+                        toks_e,
+                        max(1, spec.batch * spec.q_len),
+                        max(1, spec.batch * spec.q_len * spec.config.num_experts_per_tok),
+                    ),
                 ),
                 "num_experts": n_exp,
             }
@@ -766,7 +1145,7 @@ def compile_deepseek_v41_flash_to_solved_graph(
     pin_layer_boundaries: bool = True,
     candidate_states: Sequence[PhysicalEdgeRepr] | None = None,
 ) -> SolvedTileGraph:
-    """Compile declarative DeepSeek-V4.1-Flash FX spec through ``fx_lower`` -> ``SolvedTileGraph`` (SM 120 only)."""
+    """Compile declarative DeepSeek-V4.1-Flash-1214 FX spec through ``fx_lower`` -> ``SolvedTileGraph`` (SM 120 only)."""
     arch = require_sm120_node(node)
     ir_graph = lower_deepseek_spec_to_mesh_ir(spec, node=arch)
     bf16_state = PhysicalEdgeRepr(basis=IdentityBasis(), gauge=UnitGauge(), codec=ATOM_WIRE_BF16)
