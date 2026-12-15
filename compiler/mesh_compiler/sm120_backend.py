@@ -32,7 +32,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .sm120_moe_offload import SM120MoEOffloader
 
 import torch
 
@@ -437,7 +440,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         page_table_plan: Any = None, program_id: str | None = None, shared_page_table_buf: torch.Tensor | None = None,
         peer_ipc_handles: Sequence[Any] | Mapping[int, Any] | None = None, peer_device_ids: Sequence[int] | None = None,
         peer_ptrs: Sequence[int] | Mapping[int | str, int] | None = None, node: NodeArch | None = None,
-        nic_rail_handle: Any = None,
+        nic_rail_handle: Any = None, moe_offloader: SM120MoEOffloader | None = None,
     ) -> None:
         self.min_snr_db: float | None = float(min_snr_db) if min_snr_db is not None else None
         if self.min_snr_db is not None and not math.isfinite(self.min_snr_db): raise ValueError(f"min_snr_db must be finite, got {min_snr_db!r}")
@@ -447,6 +450,8 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         self.param_tensors = merge_param_tensors(param_tensors, packed_weights, packed_overrides_param=False)
         self.peer_ipc_handles, self.peer_ptrs = peer_ipc_handles, peer_ptrs
         self._nic_rail_handle: Any = nic_rail_handle
+        self.moe_offloader: SM120MoEOffloader | None = moe_offloader
+        self._offloaded_param_slots: list[tuple[int, str]] = []
         self.peer_device_ids: tuple[int, ...] = tuple(int(d) for d in peer_device_ids) if peer_device_ids is not None else ()
         self.node_arch: NodeArch = self._resolve_node_arch(graph_or_program, node, label="CompiledSM120MeshGraph")
         self._explicit_node, self._handle, self._shared_pt_slot = (node is not None), 0, -1
@@ -475,13 +480,23 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 return CompiledSM120MeshGraph(graph, node=arch, param_tensors=weights, min_snr_db=min_snr_db,
                     input_names=input_names, output_names=output_names, world_size=world_size, rank=rank,
                     peer_ipc_handles=peer_ipc_handles, peer_device_ids=peer_device_ids, peer_ptrs=peer_ptrs,
-                    nic_rail_handle=nic_rail_handle)
+                    nic_rail_handle=nic_rail_handle, moe_offloader=moe_offloader)
             self._phase = PhaseExecution(solved, param_tensors or {}, instantiate)
             solved, param_tensors = self._phase.physical(self._phase.channels)
             self.param_tensors = param_tensors
-        if (pw := auto_pack_weights(solved, param_tensors, self.packed_weights)) is not self.packed_weights:
+        eff_pack_params = param_tensors
+        if self.moe_offloader is not None and self.packed_weights is None and param_tensors is not None:
+            eff_pack_params = dict(param_tensors)
+            for ename in (*(getattr(solved, "input_edges", ()) or ()), *(getattr(solved, "weight_edges", ()) or ())):
+                if self.moe_offloader.owns_param(ename) and ename not in eff_pack_params:
+                    eff_pack_params[ename] = self.moe_offloader.param_slot_view(ename)
+        if (pw := auto_pack_weights(solved, eff_pack_params, self.packed_weights)) is not self.packed_weights:
             self.packed_weights = pw
             self.param_tensors = merge_param_tensors(param_tensors, self.packed_weights, packed_overrides_param=True)
+        if self.moe_offloader is not None:
+            for ename in (*(getattr(solved, "input_edges", ()) or ()), *(getattr(solved, "weight_edges", ()) or ())):
+                if self.moe_offloader.owns_param(ename) and ename not in self.param_tensors:
+                    self.param_tensors[ename] = self.moe_offloader.param_slot_view(ename)
         if self.min_snr_db is not None: validate_error_certificate(solved, self.min_snr_db)
         self._compile_solved_tile_graph(solved, page_table_plan=page_table_plan)
         if sample_inputs is not None: validate_sample_inputs(sample_inputs, self.user_ph_names, getattr(solved, "edges", None) or {})
@@ -521,6 +536,12 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             partial_edge_map = dict(op_attrs.split_partial_edge_map or ())
             ep_in_edges = tuple(op_attrs.epilogue_in_edges or ())
             w_edge, smap = resolve_weight_stream_map(sop, self.packed_weights)
+            if self.moe_offloader is not None:
+                if w_edge is None and len(sop.in_edges) >= 2 and self.moe_offloader.owns_param(sop.in_edges[1]):
+                    w_edge = sop.in_edges[1]
+                if w_edge is not None and self.moe_offloader.owns_param(w_edge):
+                    if off_smap := self.moe_offloader.param_stream_map(w_edge):
+                        smap = off_smap
             pidx_of = {nm: i for i, nm in enumerate(pnames)}
             max_in_idx = max((int(k) for _, r, k in pbinds if r == BindingRole.IN_EDGE), default=-1)
             base_in_cnt = max(max_in_idx + 1, 2 if w_edge is not None else 0)
@@ -586,7 +607,17 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         ptr_idx = [i for i, ct in enumerate(pctypes) if ct == "ptr"] or list(range(len(s_in) + len(s_out)))
         out_p, weight_p = frozenset(getattr(k_src, "output_param_names", ()) or ()), frozenset(getattr(k_src, "weight_param_names", ()) or ())
         w_edge, smap = resolve_weight_stream_map(sop, self.packed_weights)
-        w_cands = {f"w_{stream}": stream for stream in smap if not weight_p or f"w_{stream}" in weight_p}
+        if self.moe_offloader is not None:
+            if w_edge is None and len(sop.in_edges) >= 2 and self.moe_offloader.owns_param(sop.in_edges[1]):
+                w_edge = sop.in_edges[1]
+            if w_edge is not None and self.moe_offloader.owns_param(w_edge):
+                if off_smap := self.moe_offloader.param_stream_map(w_edge):
+                    smap = off_smap
+        w_cands: dict[str, str] = {}
+        for stream in smap:
+            for cand in (f"w_{stream}", f"W_{stream}"):
+                if not weight_p or cand in weight_p:
+                    w_cands[cand] = stream
         if w_edge is not None and w_cands and (smap or self.packed_weights is not None):
             in_sp_l, out_sp_l, ic, oc = list[tuple[int, int]](), list[tuple[int, int]](), 0, 0
             for pi in ptr_idx:
@@ -1436,6 +1467,8 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
             if role == edge_role:
                 slot_of.setdefault(name, sid)
             slot_names.append(name if stream is None else f"{name}__stream__{stream}")
+            if nbytes is None and stream is None and self.moe_offloader is not None and self.moe_offloader.owns_param(name):
+                nbytes = self.moe_offloader.param_vram_nbytes(name)
             slot_bytes.append(nbytes if nbytes is not None else resolve_edge_bytes(name, edges, self.param_tensors, min_bytes=4, prefer_param_bytes=True))
             slot_ab.append(alias_base)
             slot_ao.append(alias_off)
@@ -1644,7 +1677,13 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     for tk, tv in (getattr(k_src, "tile_config", ()) or ()):
                         if tk in ("head_dim", "bm", "bn", "bk", "bq", "bkv", "split_k", "split_kv", "splits") and isinstance(tv, (int, float)) and not isinstance(tv, bool):
                             stg_dims.setdefault(tk, int(tv))
-                    descs.append(self._build_cu_func_op_desc(k_src, grid=_infer_grid_for_kernel(k_src, sop, solved, launch_contract=stg_contract), args=_infer_kernel_args(k_src, sop, solved), in_slot_params=in_sp, out_slot_params=out_sp, shape_dims=stg_dims, launch_contract=stg_contract, indirect_grid=ind, indirect_slot=ind_slot, predicate_slot=pred_slot, ragged_offsets_slot=rag_slot, stream_lane=dst_lane))
+                    k_args = _infer_kernel_args(k_src, sop, solved)
+                    if self.moe_offloader is not None and len(sop.in_edges) >= 2 and self.moe_offloader.owns_param(sop.in_edges[1]):
+                        if (vram_ne := self.moe_offloader.param_vram_num_experts(sop.in_edges[1])) is not None:
+                            for pi_k, pnm_k in enumerate(tuple(getattr(k_src, "param_names", ()) or ())):
+                                if pnm_k.lower() == "num_experts" and pi_k < len(k_args):
+                                    k_args[pi_k] = int(vram_ne)
+                    descs.append(self._build_cu_func_op_desc(k_src, grid=_infer_grid_for_kernel(k_src, sop, solved, launch_contract=stg_contract), args=k_args, in_slot_params=in_sp, out_slot_params=out_sp, shape_dims=stg_dims, launch_contract=stg_contract, indirect_grid=ind, indirect_slot=ind_slot, predicate_slot=pred_slot, ragged_offsets_slot=rag_slot, stream_lane=dst_lane))
                 if dst_lane > 0:
                     for os_i in out_slots:
                         active_lanes[os_i] = dst_lane
@@ -1821,9 +1860,13 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         self._handle_vp = ctypes.c_void_p(self._handle)
         self._io_ptrs_buf = (ctypes.c_void_p * max(1, self.num_io))()
         self._io_ptrs_ref = ctypes.byref(self._io_ptrs_buf)
-        self._device_params, self._out_bufs, self._out_views = [], [], []
+        self._device_params, self._offloaded_param_slots, self._out_bufs, self._out_views = [], [], [], []
         with allow_frontend("sm120_backend_buffer_alloc"):
             for sid, nm in self._io_param_slots:
+                if self.moe_offloader is not None and self.moe_offloader.owns_param(nm):
+                    self._offloaded_param_slots.append((sid, nm))
+                    self._io_ptrs_buf[sid] = int(self.moe_offloader.param_device_ptr(nm, allow_initial=True))
+                    continue
                 pt = self.param_tensors[nm]; td = pt if (pt.device == device and pt.is_contiguous()) else pt.detach().to(device=device).contiguous()
                 self._device_params.append((sid, td, int(td.data_ptr()))); self._io_ptrs_buf[sid] = int(td.data_ptr())
             if self._shared_pt_slot >= 0:
@@ -1929,13 +1972,29 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
         self._waterfill_driver.launch_kernel(fn_h, (n_blocks, 1, 1), (32, 1, 1), ct_args)
         return out_c, out_e, out_p
 
+    def _sync_and_bind_moe_offloader(self, dev: torch.device, stream_ptr: int | None = None) -> torch.cuda.Stream | None:
+        if self.moe_offloader is None:
+            return None
+        c_stream = (
+            torch.cuda.ExternalStream(int(stream_ptr), device=dev)
+            if stream_ptr is not None
+            else torch.cuda.current_stream(dev)
+        )
+        self.moe_offloader.wait_on_stream(c_stream)
+        for sid, nm in self._offloaded_param_slots:
+            self._io_ptrs_buf[sid] = int(self.moe_offloader.param_device_ptr(nm))
+        return c_stream
+
     def replay_captured(self, stream_ptr: int | None = None, *, n_reps: int = 1) -> Any:
         assert self._lib is not None and self._handle != 0 and self._device is not None
         with torch.cuda.device(self._device):
+            c_stream = self._sync_and_bind_moe_offloader(self._device, stream_ptr)
             st_vp = ctypes.c_void_p(_current_cuda_stream_ptr(self._device) if stream_ptr is None else int(stream_ptr))
             run_fn, h_vp, io_ref, n_io = self._lib.sm120_graph_run, self._handle_vp, self._io_ptrs_ref, self.num_io
             for _ in range(max(1, int(n_reps))):
                 check_cuda_rc(run_fn(h_vp, io_ref, n_io, st_vp), "sm120_graph_run")
+            if self.moe_offloader is not None:
+                self.moe_offloader.mark_compute_submitted(c_stream)
         return self._out_views[0] if len(self._out_views) == 1 else tuple(self._out_views)
 
     def __call__(self, *inputs: torch.Tensor) -> Any:
@@ -1955,7 +2014,10 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 if not t.is_contiguous(): t = t.contiguous(); keep.append(t)
                 self._io_ptrs_buf[i] = int(t.data_ptr())
             if self._shared_pt_slot >= 0 and self.shared_page_table_buf is not None: self._io_ptrs_buf[self._shared_pt_slot] = int(self.shared_page_table_buf.data_ptr())
+            c_stream = self._sync_and_bind_moe_offloader(dev)
             check_cuda_rc(self._lib.sm120_graph_run(ctypes.c_void_p(self._handle), ctypes.byref(self._io_ptrs_buf), self.num_io, ctypes.c_void_p(_current_cuda_stream_ptr(dev))), "sm120_graph_run")
+            if self.moe_offloader is not None:
+                self.moe_offloader.mark_compute_submitted(c_stream)
         _ = keep
         outs = [inputs[sid].view(sh) if (sid < len(self.user_ph_names) and sh) else (inputs[sid] if sid < len(self.user_ph_names) else self._out_views[idx]) for idx, (sid, _nm, sh, _dt) in enumerate(self._io_output_specs)]
         return outs[0] if len(outs) == 1 else tuple(outs)
@@ -1975,12 +2037,15 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                 fn = CudaDriverBinding().lib.cuMemcpyDtoDAsync_v2; fn.argtypes, fn.restype = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_void_p], ctypes.c_int; self._cu_memcpy_dtod_async = fn
             st_ptr, stage_ptrs = _current_cuda_stream_ptr(dev), [int(b.data_ptr()) for b in self._step_stage_bufs]
             for i, ptr in enumerate(stage_ptrs): self._io_ptrs_buf[i] = ptr
+            c_stream = self._sync_and_bind_moe_offloader(dev)
             for args in steps:
                 for i, t in enumerate(args):
                     if not t.is_contiguous(): raise RuntimeError("run_steps requires contiguous CUDA tensors")
                     if (rc_cp := self._cu_memcpy_dtod_async(stage_ptrs[i], int(t.data_ptr()), int(t.numel() * t.element_size()), ctypes.c_void_p(st_ptr))) != CUDA_SUCCESS:
                         raise RuntimeError(f"cuMemcpyDtoDAsync_v2 failed (CUresult={rc_cp})")
                 check_cuda_rc(self._lib.sm120_graph_run(ctypes.c_void_p(self._handle), ctypes.byref(self._io_ptrs_buf), self.num_io, ctypes.c_void_p(st_ptr)), "sm120_graph_run")
+            if self.moe_offloader is not None:
+                self.moe_offloader.mark_compute_submitted(c_stream)
         outs = [self._out_views[idx] for idx in range(len(self._io_output_specs))]
         return outs[0] if len(outs) == 1 else tuple(outs)
 
@@ -2007,7 +2072,7 @@ class CompiledSM120MeshGraph(BaseSolvedGraphExecutor):
                     for ptr_i in opened_ipc:
                         if ptr_i: cf(ctypes.c_void_p(ptr_i))
             opened_ipc.clear()
-        for attr in ("_device_params", "_out_bufs", "_step_stage_bufs", "_peer_dev_ptrs"):
+        for attr in ("_device_params", "_offloaded_param_slots", "_out_bufs", "_step_stage_bufs", "_peer_dev_ptrs"):
             if hasattr(self, attr): getattr(self, attr).clear()
 
     def __del__(self) -> None: self.close()
