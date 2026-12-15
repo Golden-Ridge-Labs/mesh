@@ -461,7 +461,7 @@ class Ep4RemoteDispatchRequest:
             raise self._error
 
         dev = self._transport.device if target_device is None else require_sm120_cuda(target_device)
-        with torch.cuda.device(dev):
+        with allow_compiler_frontend("sm120_ep_transport.req_wait"), torch.cuda.device(dev):
             target_stream = compute_stream if compute_stream is not None else torch.cuda.current_stream(dev)
             if self._has_output and self._out_i8 is not None and self._out_sc is not None:
                 if self._h2d_event is not None:
@@ -769,7 +769,7 @@ class SM120Ep4NodeTransport:
             self._alloc_staging(m_tokens)
         if device is None or device == self.device:
             return self._zero_y_i8_gpu[:m_tokens], self._zero_y_sc_gpu[:m_tokens]
-        with torch.cuda.device(device):
+        with allow_compiler_frontend("sm120_ep_transport.zero_out"), torch.cuda.device(device):
             return (
                 torch.zeros((m_tokens, self.hidden_dim), dtype=torch.int8, device=device),
                 torch.zeros((m_tokens,), dtype=torch.float32, device=device),
@@ -874,7 +874,7 @@ class SM120Ep4NodeTransport:
                 return
             req, d2h_ev, m_tokens, force_roundtrip = item
             try:
-                with self._io_lock:
+                with allow_compiler_frontend("sm120_ep_transport.coord_io_loop"), self._io_lock:
                     d2h_ev.synchronize()
 
                     # Check if any active routed expert falls in remote range [rem_lo, rem_hi).

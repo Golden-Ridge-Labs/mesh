@@ -434,7 +434,8 @@ class _Sm120DeviceKernelSuite:
     ) -> None:
         self.device = require_sm120_cuda(device)
         self.weight_mode = weight_mode
-        self.workspace = Sm120WireGemmWorkspace(self.device)
+        with allow_compiler_frontend("deepseek_ep4.kernel_suite_init"):
+            self.workspace = Sm120WireGemmWorkspace(self.device)
         self.audit_records: dict[str, dict[str, int]] = {}
         self._prng_seed: int = 0x51A9C301 + int(self.device.index or 0) * 0x9E3779B9
 
@@ -1092,7 +1093,7 @@ class DeepSeekV41FlashEp4Worker:
 
         def _run_rank(rank: int) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
             ex = self.executors[rank]
-            with torch.cuda.device(ex.device):
+            with allow_compiler_frontend("deepseek_ep4.worker_rank"), torch.cuda.device(ex.device):
                 x_g = pkt.x_i8_pin.to(device=ex.device, non_blocking=True)
                 sc_g = pkt.x_sc_pin.to(device=ex.device, non_blocking=True)
                 idx_g = pkt.topk_indices_pin.to(device=ex.device, non_blocking=True)
@@ -1115,7 +1116,7 @@ class DeepSeekV41FlashEp4Worker:
 
         # Reduce Rank 3 partial into Rank 2 via intra-node CUDA P2P + 4xi8 SWAR residual add.
         assert y2_i8 is not None and y2_sc is not None and y3_i8 is not None and y3_sc is not None
-        with torch.cuda.device(self.dev2):
+        with allow_compiler_frontend("deepseek_ep4.worker_p2p_combine"), torch.cuda.device(self.dev2):
             y3_on_2_i8 = y3_i8.to(device=self.dev2, non_blocking=True)
             y3_on_2_sc = y3_sc.to(device=self.dev2, non_blocking=True)
             self.kernels[2].residual_add_i8(y2_i8, y2_sc, y3_on_2_i8, y3_on_2_sc, inplace=True)
@@ -2037,7 +2038,7 @@ class DeepSeekV41FlashEp4Coordinator:
 
             def _run_peer_local() -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
                 peer_ex = self.local_executors[peer_rank]
-                with torch.cuda.device(peer_ex.device):
+                with allow_compiler_frontend("deepseek_ep4.coord_peer_rank"), torch.cuda.device(peer_ex.device):
                     torch.cuda.current_stream(peer_ex.device).wait_event(ev_ready)
                     res = peer_ex.run_experts_i8(lw.layer_id, x_i8, x_sc, indices, weights)
                     torch.cuda.current_stream(peer_ex.device).synchronize()
@@ -2434,26 +2435,27 @@ def _run_standalone_transport_test(args: argparse.Namespace) -> int:
             accept_timeout_s=args.connect_timeout,
         ) as transport:
             results: list[dict[str, Any]] = []
-            for m_tok in (1, 16, 64):
-                x_i8 = torch.randint(-127, 128, (m_tok, 5120), dtype=torch.int8, device=dev0)
-                x_sc = torch.linspace(0.01, 0.25, m_tok, dtype=torch.float32, device=dev0)
-                rtts: list[float] = []
-                bit_exact = True
-                for _ in range(10):
-                    y_i8, y_sc, rtt_ms = transport.ping_int8_wire(x_i8, x_sc)
-                    if not (torch.equal(x_i8, y_i8) and torch.equal(x_sc, y_sc)):
-                        bit_exact = False
-                    rtts.append(rtt_ms)
-                results.append(
-                    {
-                        "m_tokens": m_tok,
-                        "payload_bytes": m_tok * (5120 + 4),
-                        "bit_exact": bit_exact,
-                        "rtt_min_ms": round(min(rtts), 4),
-                        "rtt_avg_ms": round(sum(rtts) / len(rtts), 4),
-                        "rtt_max_ms": round(max(rtts), 4),
-                    }
-                )
+            with allow_compiler_frontend("deepseek_ep4.transport_test"):
+                for m_tok in (1, 16, 64):
+                    x_i8 = torch.randint(-127, 128, (m_tok, 5120), dtype=torch.int8, device=dev0)
+                    x_sc = torch.linspace(0.01, 0.25, m_tok, dtype=torch.float32, device=dev0)
+                    rtts: list[float] = []
+                    bit_exact = True
+                    for _ in range(10):
+                        y_i8, y_sc, rtt_ms = transport.ping_int8_wire(x_i8, x_sc)
+                        if not (torch.equal(x_i8, y_i8) and torch.equal(x_sc, y_sc)):
+                            bit_exact = False
+                        rtts.append(rtt_ms)
+                    results.append(
+                        {
+                            "m_tokens": m_tok,
+                            "payload_bytes": m_tok * (5120 + 4),
+                            "bit_exact": bit_exact,
+                            "rtt_min_ms": round(min(rtts), 4),
+                            "rtt_avg_ms": round(sum(rtts) / len(rtts), 4),
+                            "rtt_max_ms": round(max(rtts), 4),
+                        }
+                    )
             transport.send_shutdown()
             out = {"test": "SM120Ep4NodeTransport_int8_wire_loopback", "dual_rail": bool(args.dual_rail), "results": results}
             print(json.dumps(out, indent=2))
