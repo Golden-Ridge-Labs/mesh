@@ -1923,6 +1923,12 @@ _SWAR_TANS_TABLE_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor
 _POW3_5_CACHE: dict[int, torch.Tensor] = {}
 _BIT8_WEIGHTS_CACHE: dict[int, torch.Tensor] = {}
 _LUT2B_SPARSE_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_STREAM_LUT_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float]] = {}
+_LLOYD_MAX_LUT_I8: dict[int, tuple[int, ...]] = {
+    2: (-3, -1, 1, 3),
+    3: (-12, -8, -4, -1, 1, 4, 8, 12),
+}
+_LLOYD_MAX_OUTER_SIGMA: dict[int, float] = {2: 1.5104, 3: 2.1520}
 
 
 def _dev_cache_key(device: torch.device) -> int:
@@ -2050,6 +2056,65 @@ def _get_lut2b_sparse_gpu(device: torch.device) -> tuple[torch.Tensor, torch.Ten
     res = (lut_i8, lut_f32, mids_f32)
     _LUT2B_SPARSE_CACHE[key] = res
     return res
+
+
+def _get_stream_lut_gpu(
+    device: torch.device,
+    bits: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float]:
+    b = int(bits)
+    if b not in _LLOYD_MAX_LUT_I8:
+        raise ValueError(f"Unsupported StreamLut bits={bits}; expected one of {sorted(_LLOYD_MAX_LUT_I8)}")
+    key = (_dev_cache_key(device), b)
+    cached = _STREAM_LUT_CACHE.get(key)
+    if cached is not None and cached[0].device == device:
+        return cached
+    levels = _LLOYD_MAX_LUT_I8[b]
+    max_lvl = float(max(abs(x) for x in levels))
+    outer_sigma = float(_LLOYD_MAX_OUTER_SIGMA[b])
+    with allow_compiler_frontend("sm120_moe_offload.stream_lut"):
+        lut_i8 = torch.tensor(levels, dtype=torch.int8, device=device)
+        lut_f32 = lut_i8.to(torch.float32)
+        mids_f32 = (0.5 * (lut_f32[1:] + lut_f32[:-1])).contiguous()
+    res = (lut_i8, lut_f32, mids_f32, max_lvl, outer_sigma)
+    _STREAM_LUT_CACHE[key] = res
+    return res
+
+
+def _prepare_salience_blk64(
+    salience_d: torch.Tensor | None,
+    n: int,
+    nb: int,
+    device: torch.device,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Validate and reshape post-transform RMS activation salience ``d_j`` to ``(1|N, nb, 64)``.
+
+    Returns ``(d_blk, v_blk)`` where ``d_blk >= 1e-6`` and ``v_blk = d_blk^2 / mean(d_blk^2)``
+    normalized per 64-element block, or ``(None, None)`` when ``salience_d is None``.
+    """
+    if salience_d is None:
+        return None, None
+    if not isinstance(salience_d, torch.Tensor):
+        raise TypeError(f"salience_d must be a torch.Tensor or None, got {type(salience_d).__name__}")
+    k = nb * 64
+    sh = tuple(int(s) for s in salience_d.shape)
+    if sh == (k,):
+        d_raw = salience_d.reshape(1, nb, 64)
+    elif sh == (nb, 64):
+        d_raw = salience_d.reshape(1, nb, 64)
+    elif sh == (n, k):
+        d_raw = salience_d.reshape(n, nb, 64)
+    elif sh == (n, nb, 64):
+        d_raw = salience_d
+    else:
+        raise ValueError(
+            f"salience_d shape mismatch for weight shape {(n, k)}: got {sh}, "
+            f"expected {(k,)}, {(nb, 64)}, {(n, k)}, or {(n, nb, 64)}"
+        )
+    d_blk = d_raw.detach().to(device=device, dtype=torch.float32).clamp_min(1e-6)
+    v_raw = (d_blk * d_blk).clamp_min(1e-12)
+    v_blk = v_raw / v_raw.mean(dim=-1, keepdim=True).clamp_min(1e-12)
+    return d_blk, v_blk
 
 
 def normalize_sub4_codec_name(
@@ -2258,29 +2323,38 @@ def _fit_ternary_blk64(
     *,
     valid_mask: torch.Tensor | None = None,
     min_scale: torch.Tensor | None = None,
+    salience_v: torch.Tensor | None = None,
     n_iters: int = 3,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """MSE-optimal per-64-block ternary ``{-1, 0, +1}`` quantization returning ``(trits_i32, scale_f32)``."""
+    """Globally optimal closed-form weighted per-64-block ternary ``{-1, 0, +1}`` solver.
+
+    Minimizes ``sum_{j=0}^{63} v_j (r_j - alpha * q_j)^2`` over ``q_j in {-1, 0, +1}, alpha > 0``
+    in closed form by sorting ``|r_j|`` descending per 64-block and maximizing ``S1(m)^2 / S0(m)``.
+    """
+    _ = n_iters
     absw = wb.abs()
-    if valid_mask is not None:
-        absw_v = torch.where(valid_mask, absw, torch.zeros_like(absw))
-        cnt_v = valid_mask.sum(dim=-1).clamp_min(1).to(torch.float32)
-        rms = (absw_v.pow(2).sum(dim=-1) / cnt_v).sqrt()
+    r_abs = torch.where(valid_mask, absw, torch.zeros_like(absw)) if valid_mask is not None else absw
+    r_s, idx_s = torch.sort(r_abs, dim=-1, descending=True)
+    pos_mask = r_s > 0.0
+    if salience_v is not None:
+        v_s = salience_v.expand_as(r_abs).gather(-1, idx_s)
     else:
-        absw_v = absw
-        rms = wb.pow(2).mean(dim=-1).sqrt()
-    sc = (rms * 1.2240).clamp_min(1e-7)
-    for _ in range(max(1, int(n_iters))):
-        active = absw_v >= (0.5 * sc.unsqueeze(-1))
-        cnt = active.sum(dim=-1)
-        num = torch.where(active, absw_v, torch.zeros_like(absw_v)).sum(dim=-1)
-        sc = torch.where(cnt > 0, num / cnt.clamp_min(1).to(torch.float32), sc).clamp_min(1e-7)
+        v_s = torch.ones_like(r_s)
+    v_s_pos = torch.where(pos_mask, v_s, torch.zeros_like(v_s))
+    s1 = torch.cumsum(v_s_pos * r_s, dim=-1)
+    s0 = torch.cumsum(v_s_pos, dim=-1)
+    obj = torch.where(pos_mask & (s0 > 0.0), (s1 * s1) / s0.clamp_min(1e-12), torch.full_like(s1, -1.0))
+    m_star = obj.argmax(dim=-1, keepdim=True)
+    s1_star = s1.gather(-1, m_star).squeeze(-1)
+    s0_star = s0.gather(-1, m_star).squeeze(-1)
+    has_pos = pos_mask[..., 0]
+    sc = torch.where(has_pos & (s0_star > 0.0), s1_star / s0_star.clamp_min(1e-12), torch.zeros_like(s1_star))
     if min_scale is not None:
         sc = torch.maximum(sc, min_scale)
-    nonzero = absw.amax(dim=-1) > 0.0
+    nonzero = has_pos
     if min_scale is not None:
         nonzero = nonzero | (min_scale > 0.0)
-    sc = torch.where(nonzero, sc, torch.zeros_like(sc))
+    sc = torch.where(nonzero, sc.clamp_min(1e-7), torch.zeros_like(sc))
     return wb, sc
 
 
@@ -2393,6 +2467,25 @@ def _pack_2b_indices_gpu(idxs: torch.Tensor) -> torch.Tensor:
 def _unpack_2b_indices_gpu(data_u8: torch.Tensor, n: int, nb: int) -> torch.Tensor:
     b = data_u8.reshape(n, nb, 16).to(torch.int64)
     return torch.stack((b & 3, (b >> 2) & 3, (b >> 4) & 3, (b >> 6) & 3), dim=-1).reshape(n, nb, 64)
+
+
+def _pack_3b_indices_gpu(idxs: torch.Tensor) -> torch.Tensor:
+    n, nb = int(idxs.shape[0]), int(idxs.shape[1])
+    c = (idxs.to(torch.int32) & 0x7).reshape(n, nb, 8, 8)
+    w24 = (
+        c[..., 0]
+        | (c[..., 1] << 3)
+        | (c[..., 2] << 6)
+        | (c[..., 3] << 9)
+        | (c[..., 4] << 12)
+        | (c[..., 5] << 15)
+        | (c[..., 6] << 18)
+        | (c[..., 7] << 21)
+    )
+    b0 = (w24 & 0xFF).to(torch.uint8)
+    b1 = ((w24 >> 8) & 0xFF).to(torch.uint8)
+    b2 = ((w24 >> 16) & 0xFF).to(torch.uint8)
+    return torch.stack((b0, b1, b2), dim=-1).reshape(n, nb, 24).contiguous()
 
 
 def _unpack_3b_indices_gpu(data_u8: torch.Tensor, n: int, nb: int) -> torch.Tensor:
@@ -2792,8 +2885,18 @@ def pack_phase3_sub4_streams(
     *,
     fwht64_mat: torch.Tensor | None = None,
     copacked: bool = False,
+    salience_d: torch.Tensor | None = None,
 ) -> tuple[dict[str, torch.Tensor], tuple[str, ...]]:
     """Fast GPU packer for all SM 120 Phase-3 sub-4-bit codecs returning ``(stream_dict, ordered_names)``.
+
+    Optional ``salience_d`` supplies positive post-transform RMS activation magnitudes
+    ``d_j = sqrt(E[x_tilde_j^2])`` (shape ``[K]``, ``[nb, 64]``, ``[N, K]``, or ``[N, nb, 64]``)
+    in the post-transform basis (post-``FWHT64`` when ``codec_expr`` carries ``OrthoWrap``):
+      - Sparse outlier selection scores each weight by ``|W_blk| * d_blk`` (``|W_blk|`` when ``None``).
+      - Ternary codecs (``trit5*``, ``bitplane_ternary*``, ``swar_tans_mr2x2``) solve the globally
+        optimal closed-form weighted objective ``min sum_j v_j (r_j - alpha q_j)^2`` with ``v_j = d_j^2``.
+      - Fixed-codebook LUT codecs (``lut2b_sparse_outlier``, ``lut2b``, ``lut3b``) solve weighted
+        least-squares scales ``alpha* = sum(v r q) / sum(v q^2)`` over 3 Lloyd-Max iterations.
 
     When ``copacked=False``, emits separate streams matching legacy ``emit_sm120_sub4_i8_gemm_cuda``:
       - ``lut3b`` / ``lut2b``: ``data [N, nb, 24|16] u8``, ``lut [8|4] i8``, ``scale [N, nb] f16``.
@@ -2830,6 +2933,7 @@ def pack_phase3_sub4_streams(
 
         f16_max = float(torch.finfo(torch.float16).max)
         wb = w_work.reshape(n, nb, 64)
+        d_blk, v_blk = _prepare_salience_blk64(salience_d, n, nb, wb.device)
         out_streams: dict[str, torch.Tensor] | None = None
         out_ordered: tuple[str, ...] = ()
 
@@ -2838,7 +2942,7 @@ def pack_phase3_sub4_streams(
                 raise NotImplementedError(
                     f"TODO: Phase-3 GPU packer requires ScaleFmt.BLK64_FP16 for {core.storage_packing!r}, got {core.scale_fmt!r}"
                 )
-            _, sc_f32 = _fit_ternary_blk64(wb)
+            _, sc_f32 = _fit_ternary_blk64(wb, salience_v=v_blk)
             nonzero = wb.abs().amax(dim=-1) > 0.0
             scale_f16 = torch.where(nonzero, sc_f32.clamp(1e-7, f16_max), torch.zeros_like(sc_f32)).to(torch.float16).contiguous()
             sc_eff = scale_f16.to(torch.float32).unsqueeze(-1)
@@ -2866,7 +2970,8 @@ def pack_phase3_sub4_streams(
             and core.outlier.kind == ATOM_INT8.kind
         ):
             k_out = int(core.k_outliers)
-            top_idx = torch.topk(wb.abs(), k=k_out, dim=-1, largest=True, sorted=True).indices
+            outlier_score = (wb.abs() * d_blk) if d_blk is not None else wb.abs()
+            top_idx = torch.topk(outlier_score, k=k_out, dim=-1, largest=True, sorted=True).indices
             top_val = torch.gather(wb, dim=-1, index=top_idx)
             is_bulk = torch.ones((n, nb, 64), dtype=torch.bool, device=wb.device)
             is_bulk.scatter_(dim=-1, index=top_idx, value=False)
@@ -2879,7 +2984,7 @@ def pack_phase3_sub4_streams(
                         f"TODO: Phase-3 {core.bulk.storage_packing}_sparse_outlier requires ScaleFmt.BLK64_FP16, got {core.bulk.scale_fmt!r}"
                     )
                 bulk_w = wb.clone().scatter_(dim=-1, index=top_idx, value=0.0)
-                _, sc_bulk_f32 = _fit_ternary_blk64(bulk_w, valid_mask=is_bulk)
+                _, sc_bulk_f32 = _fit_ternary_blk64(bulk_w, valid_mask=is_bulk, salience_v=v_blk)
                 unit_sc = torch.maximum(sc_bulk_f32 / float(_TRIT5_SPARSE_SCALE_MUL), top_amax / 127.0)
                 bulk_scale_f16 = torch.where(
                     block_nonzero, unit_sc.clamp(1e-7, f16_max), torch.zeros_like(unit_sc)
@@ -2908,16 +3013,16 @@ def pack_phase3_sub4_streams(
 
             elif isinstance(core.bulk, StreamLutCode) and int(core.bulk.bits_per_index) == 2 and core.bulk.scale_fmt == ScaleFmt.BLK64_FP16:
                 lut_i8, lut_f32, mids_f32 = _get_lut2b_sparse_gpu(wb.device)
-                bulk_cnt = float(max(1, 64 - k_out))
-                bulk_rms = (torch.where(is_bulk, wb.pow(2), torch.zeros_like(wb)).sum(dim=-1) / bulk_cnt).sqrt()
-                max_lvl = float(lut_f32.abs().amax().item())
+                v_w = v_blk.expand_as(wb) if v_blk is not None else torch.ones_like(wb)
+                v_bulk = torch.where(is_bulk, v_w, torch.zeros_like(v_w))
+                v_bulk_sum = v_bulk.sum(dim=-1).clamp_min(1e-12)
+                bulk_rms = ((v_bulk * wb.pow(2)).sum(dim=-1) / v_bulk_sum).sqrt()
+                max_lvl = float(max(abs(x) for x in _LUT2B_SPARSE_LEVELS))
                 sc_unit = (bulk_rms * (1.5104 / max_lvl)).clamp_min(1e-7)
                 for _ in range(3):
                     q_all = lut_f32[torch.bucketize(wb / sc_unit.unsqueeze(-1), mids_f32)]
-                    q_b = torch.where(is_bulk, q_all, torch.zeros_like(q_all))
-                    w_b = torch.where(is_bulk, wb, torch.zeros_like(wb))
-                    den = q_b.pow(2).sum(dim=-1)
-                    num = (w_b * q_b).sum(dim=-1)
+                    den = (v_bulk * q_all.pow(2)).sum(dim=-1)
+                    num = (v_bulk * wb * q_all).sum(dim=-1)
                     sc_unit = torch.where((den > 0.0) & (num > 0.0), num / den.clamp_min(1e-18), sc_unit).clamp_min(1e-7)
                 sc_unit = torch.maximum(sc_unit, top_amax / 127.0)
                 bulk_scale_f16 = torch.where(
@@ -2941,7 +3046,55 @@ def pack_phase3_sub4_streams(
                 }
                 out_ordered = ("bulk_data", "bulk_lut", "bulk_scale", "sp_idx", "sp_val")
 
+        elif (
+            isinstance(core, StreamLutCode)
+            and int(core.stages) == 1
+            and int(core.group_dim) == 1
+            and int(core.bits_per_index) in (2, 3)
+            and core.codebook_codomain == ExecCodomain.I8
+            and core.scale_fmt == ScaleFmt.BLK64_FP16
+            and not core.entropy_wrap
+            and not core.lattice_coset
+        ):
+            bits = int(core.bits_per_index)
+            lut_i8, lut_f32, mids_f32, max_lvl, outer_sigma = _get_stream_lut_gpu(wb.device, bits)
+            amax = wb.abs().amax(dim=-1)
+            nonzero = amax > 0.0
+            v_w = v_blk.expand_as(wb) if v_blk is not None else torch.ones_like(wb)
+            v_sum = v_w.sum(dim=-1).clamp_min(1e-12)
+            rms = ((v_w * wb.pow(2)).sum(dim=-1) / v_sum).sqrt()
+            sc_ls = (rms * (outer_sigma / max_lvl)).clamp_min(1e-7)
+            for _ in range(3):
+                q_all = lut_f32[torch.bucketize(wb / sc_ls.unsqueeze(-1), mids_f32)]
+                den = (v_w * q_all.pow(2)).sum(dim=-1)
+                num = (v_w * wb * q_all).sum(dim=-1)
+                sc_ls = torch.where((den > 0.0) & (num > 0.0), num / den.clamp_min(1e-18), sc_ls).clamp_min(1e-7)
+            sc_abs = (amax / max_lvl).clamp_min(1e-7)
+            sc_ls_q = torch.where(nonzero, sc_ls.clamp(1e-7, f16_max), torch.zeros_like(sc_ls)).to(torch.float16)
+            sc_abs_q = torch.where(nonzero, sc_abs.clamp(1e-7, f16_max), torch.zeros_like(sc_abs)).to(torch.float16)
+            sf_ls = sc_ls_q.to(torch.float32).unsqueeze(-1)
+            sf_abs = sc_abs_q.to(torch.float32).unsqueeze(-1)
+            q_ls = lut_f32[torch.bucketize(wb / torch.where(sf_ls > 0.0, sf_ls, torch.ones_like(sf_ls)), mids_f32)] * sf_ls
+            q_abs = lut_f32[torch.bucketize(wb / torch.where(sf_abs > 0.0, sf_abs, torch.ones_like(sf_abs)), mids_f32)] * sf_abs
+            err_ls = (v_w * (wb - q_ls).pow(2)).sum(dim=-1)
+            err_abs = (v_w * (wb - q_abs).pow(2)).sum(dim=-1)
+            scale_f16 = torch.where(err_abs < err_ls, sc_abs_q, sc_ls_q).contiguous()
+            sf_eff = scale_f16.to(torch.float32).unsqueeze(-1)
+            safe_sf = torch.where(sf_eff > 0.0, sf_eff, torch.ones_like(sf_eff))
+            idxs = torch.bucketize(wb / safe_sf, mids_f32)
+            packed_data = _pack_2b_indices_gpu(idxs) if bits == 2 else _pack_3b_indices_gpu(idxs)
+            out_streams = {
+                "data": packed_data,
+                "lut": lut_i8.contiguous(),
+                "scale": scale_f16,
+            }
+            out_ordered = ("data", "lut", "scale")
+
         if out_streams is None:
+            if salience_d is not None:
+                raise NotImplementedError(
+                    f"TODO: salience-weighted Phase-3 sub4 packing is not implemented for codec {codec_expr!r}"
+                )
             from .codec_optimizer import _pack_streams_recursive
 
             streams: dict[str, torch.Tensor] = {}
@@ -2969,6 +3122,7 @@ def pack_phase3_sub4_tensor(
     align_bytes: int = _ALIGN_BYTES,
     fwht64_mat: torch.Tensor | None = None,
     copacked: bool | None = None,
+    salience_d: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, tuple[tuple[str, int, int], ...]]:
     """Pack a 2D weight matrix into a 256B-aligned SM 120 Phase-3 sub-4-bit blob + stream offsets.
 
@@ -2982,7 +3136,11 @@ def pack_phase3_sub4_tensor(
             else bool(copacked)
         )
         streams, ordered = pack_phase3_sub4_streams(
-            w_f32, codec_expr, fwht64_mat=fwht64_mat, copacked=eff_copacked
+            w_f32,
+            codec_expr,
+            fwht64_mat=fwht64_mat,
+            copacked=eff_copacked,
+            salience_d=salience_d,
         )
         return _assemble_aligned_streams_u8(streams, ordered, align_bytes=align_bytes, device=w_f32.device)
 
@@ -3063,6 +3221,7 @@ def measure_phase3_sub4_snr(
     *,
     align_bytes: int = _ALIGN_BYTES,
     copacked: bool | None = None,
+    salience_d: torch.Tensor | None = None,
 ) -> dict[str, float]:
     """Pack and bit-exact-dequantize ``w_f32`` with ``codec_expr``, returning realized_bpe, snr_db, rel_rmse, and pack_ms."""
     with allow_compiler_frontend("sm120_moe_offload.measure_phase3_snr"):
@@ -3071,7 +3230,13 @@ def measure_phase3_sub4_snr(
         if wf.device.type == "cuda":
             torch.cuda.synchronize(wf.device)
         t0 = time.perf_counter()
-        blob, s_offs = pack_phase3_sub4_tensor(wf, codec_expr, align_bytes=align_bytes, copacked=copacked)
+        blob, s_offs = pack_phase3_sub4_tensor(
+            wf,
+            codec_expr,
+            align_bytes=align_bytes,
+            copacked=copacked,
+            salience_d=salience_d,
+        )
         if wf.device.type == "cuda":
             torch.cuda.synchronize(wf.device)
         pack_ms = (time.perf_counter() - t0) * 1000.0
@@ -3091,6 +3256,214 @@ def measure_phase3_sub4_snr(
             "aligned_blob_bytes": float(int(blob.numel())),
             "pack_ms": pack_ms,
         }
+
+
+def _parse_metadata_bool(meta: Mapping[str, str], key: str, path: Path) -> bool:
+    if key not in meta:
+        raise ValueError(f"Salience file {path} missing required metadata key {key!r}")
+    raw = str(meta[key]).strip().lower()
+    if raw in ("true", "1", "yes"):
+        return True
+    if raw in ("false", "0", "no"):
+        return False
+    raise ValueError(f"Salience file {path} has invalid boolean metadata {key}={meta[key]!r}")
+
+
+class MoESalienceTable:
+    """Validated post-transform activation RMS salience table for MoE sub-4 quantization."""
+
+    def __init__(
+        self,
+        *,
+        path: Path,
+        sha256: str,
+        fwht64: bool,
+        rad_mask: int,
+        w13_d: torch.Tensor,
+        w2_d: torch.Tensor,
+        metadata: Mapping[str, str],
+    ) -> None:
+        self.path: Path = path
+        self.sha256: str = sha256
+        self.fwht64: bool = bool(fwht64)
+        self.rad_mask: int = int(rad_mask) & _MASK64
+        self.w13_d: torch.Tensor = w13_d
+        self.w2_d: torch.Tensor = w2_d
+        self.metadata: dict[str, str] = dict(metadata)
+        self.num_layers: int = int(w13_d.shape[0])
+        self.hidden_dim: int = int(w13_d.shape[1])
+        self.num_experts: int = int(w2_d.shape[1])
+        self.inter_dim: int = int(w2_d.shape[2])
+        self._w13_dev_cache: dict[tuple[int, int], torch.Tensor] = {}
+        self._lock = threading.Lock()
+
+    def validate_layers(self, layers: Sequence[int]) -> None:
+        bad = [int(li) for li in layers if not (0 <= int(li) < self.num_layers)]
+        if bad:
+            raise ValueError(
+                f"Salience table {self.path} covers layers 0..{self.num_layers - 1}, "
+                f"missing requested layers {bad[:8]}"
+            )
+
+    def get_layer_w13_d(self, layer: int, device: torch.device) -> torch.Tensor:
+        li = int(layer)
+        if not (0 <= li < self.num_layers):
+            raise IndexError(f"Salience layer {li} out of range [0, {self.num_layers})")
+        key = (li, _dev_cache_key(device))
+        with self._lock:
+            cached = self._w13_dev_cache.get(key)
+            if cached is not None and cached.device == device:
+                return cached
+        with allow_compiler_frontend("sm120_moe_offload.salience_w13"):
+            t = self.w13_d[li].to(device=device, dtype=torch.float32).contiguous()
+        with self._lock:
+            self._w13_dev_cache[key] = t
+        return t
+
+    def get_layer_w2_d(self, layer: int, device: torch.device) -> torch.Tensor:
+        li = int(layer)
+        if not (0 <= li < self.num_layers):
+            raise IndexError(f"Salience layer {li} out of range [0, {self.num_layers})")
+        with allow_compiler_frontend("sm120_moe_offload.salience_w2_layer"):
+            return self.w2_d[li].to(device=device, dtype=torch.float32).contiguous()
+
+    def get_expert_w2_d(self, layer: int, expert_id: int, device: torch.device) -> torch.Tensor:
+        li, ei = int(layer), int(expert_id)
+        if not (0 <= li < self.num_layers):
+            raise IndexError(f"Salience layer {li} out of range [0, {self.num_layers})")
+        if not (0 <= ei < self.num_experts):
+            raise IndexError(f"Salience expert {ei} out of range [0, {self.num_experts})")
+        with allow_compiler_frontend("sm120_moe_offload.salience_w2_expert"):
+            return self.w2_d[li, ei].to(device=device, dtype=torch.float32).contiguous()
+
+    def clear_device_cache(self) -> None:
+        with self._lock:
+            self._w13_dev_cache.clear()
+
+
+def load_moe_salience_table(
+    path: str | Path,
+    *,
+    expected_fwht64: bool,
+    expected_rad_mask: int | None = None,
+    expected_hidden_dim: int | None = None,
+    expected_inter_dim: int | None = None,
+    expected_num_experts: int | None = None,
+    expected_layers: Sequence[int] | None = None,
+) -> MoESalienceTable:
+    """Load and strictly validate an offline MoE salience safetensors file (zero silent fallbacks)."""
+    from safetensors import safe_open
+
+    p = Path(path).expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Salience safetensors file not found: {p}")
+
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        while True:
+            chunk = fh.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    sha256_hex = h.hexdigest()
+
+    with safe_open(str(p), framework="pt", device="cpu") as sf:
+        meta = dict(sf.metadata() or {})
+        file_fwht64 = _parse_metadata_bool(meta, "fwht64", p)
+        if file_fwht64 != bool(expected_fwht64):
+            raise ValueError(
+                f"Salience metadata fwht64 mismatch in {p}: file has fwht64={file_fwht64}, "
+                f"but packing requested fwht64={bool(expected_fwht64)}"
+            )
+        raw_mask = meta.get("rad_mask")
+        if file_fwht64:
+            if raw_mask is None or not str(raw_mask).strip():
+                raise ValueError(f"Salience file {p} has fwht64=true but is missing 'rad_mask' metadata")
+            try:
+                file_rad_mask = int(str(raw_mask).strip(), 0) & _MASK64
+            except ValueError as exc:
+                raise ValueError(f"Salience file {p} has unparseable rad_mask={raw_mask!r}") from exc
+            exp_mask = (
+                (int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64)
+                if expected_rad_mask is None
+                else (int(expected_rad_mask) & _MASK64)
+            )
+            if file_rad_mask != exp_mask:
+                raise ValueError(
+                    f"Salience metadata rad_mask mismatch in {p}: file has 0x{file_rad_mask:016x}, "
+                    f"expected 0x{exp_mask:016x}"
+                )
+        else:
+            file_rad_mask = 0 if not raw_mask else (int(str(raw_mask).strip(), 0) & _MASK64)
+
+        keys = set(sf.keys())
+        for req_k in ("w13_d", "w2_d"):
+            if req_k not in keys:
+                raise KeyError(f"Salience file {p} missing required tensor {req_k!r} (found {sorted(keys)})")
+        with allow_compiler_frontend("sm120_moe_offload.load_salience"):
+            w13_raw = sf.get_tensor("w13_d")
+            w2_raw = sf.get_tensor("w2_d")
+
+    if w13_raw.ndim != 2:
+        raise ValueError(f"Salience tensor 'w13_d' in {p} must be 2D [L, H], got {tuple(w13_raw.shape)}")
+    if w2_raw.ndim != 3:
+        raise ValueError(f"Salience tensor 'w2_d' in {p} must be 3D [L, E, I], got {tuple(w2_raw.shape)}")
+    n_layers, h_dim = int(w13_raw.shape[0]), int(w13_raw.shape[1])
+    n_layers_2, n_exp, i_dim = int(w2_raw.shape[0]), int(w2_raw.shape[1]), int(w2_raw.shape[2])
+    if n_layers <= 0 or n_layers != n_layers_2:
+        raise ValueError(
+            f"Salience layer count mismatch in {p}: w13_d has {n_layers}, w2_d has {n_layers_2}"
+        )
+    if h_dim <= 0 or (h_dim % 64) != 0 or i_dim <= 0 or (i_dim % 64) != 0:
+        raise ValueError(
+            f"Salience dimensions in {p} must be positive multiples of 64, got hidden={h_dim}, inter={i_dim}"
+        )
+    if expected_hidden_dim is not None and h_dim != int(expected_hidden_dim):
+        raise ValueError(
+            f"Salience hidden_dim mismatch in {p}: file has {h_dim}, expected {int(expected_hidden_dim)}"
+        )
+    if expected_inter_dim is not None and i_dim != int(expected_inter_dim):
+        raise ValueError(
+            f"Salience inter_dim mismatch in {p}: file has {i_dim}, expected {int(expected_inter_dim)}"
+        )
+    if expected_num_experts is not None and n_exp != int(expected_num_experts):
+        raise ValueError(
+            f"Salience num_experts mismatch in {p}: file has {n_exp}, expected {int(expected_num_experts)}"
+        )
+
+    with allow_compiler_frontend("sm120_moe_offload.validate_salience"):
+        w13_f32 = w13_raw.to(dtype=torch.float32).contiguous()
+        if not bool(torch.isfinite(w13_f32).all().item()):
+            raise ValueError(f"Salience tensor 'w13_d' in {p} contains non-finite values")
+        if bool((w13_f32 < 0.0).any().item()):
+            raise ValueError(f"Salience tensor 'w13_d' in {p} contains negative values")
+        if not bool((w13_f32.amax(dim=-1) > 0.0).all().item()):
+            raise ValueError(f"Salience tensor 'w13_d' in {p} contains an all-zero layer")
+
+        w2_keep = (
+            w2_raw.contiguous()
+            if w2_raw.dtype in (torch.float16, torch.float32)
+            else w2_raw.to(dtype=torch.float32).contiguous()
+        )
+        if not bool(torch.isfinite(w2_keep).all().item()):
+            raise ValueError(f"Salience tensor 'w2_d' in {p} contains non-finite values")
+        if bool((w2_keep < 0.0).any().item()):
+            raise ValueError(f"Salience tensor 'w2_d' in {p} contains negative values")
+        if not bool((w2_keep.amax(dim=-1) > 0.0).all().item()):
+            raise ValueError(f"Salience tensor 'w2_d' in {p} contains an all-zero expert")
+
+    tbl = MoESalienceTable(
+        path=p,
+        sha256=sha256_hex,
+        fwht64=file_fwht64,
+        rad_mask=file_rad_mask,
+        w13_d=w13_f32,
+        w2_d=w2_keep,
+        metadata=meta,
+    )
+    if expected_layers is not None:
+        tbl.validate_layers(expected_layers)
+    return tbl
 
 
 class _MoEIoUringBackend:
@@ -4687,6 +5060,7 @@ class Safetensors1214MoECache:
         protected_layers: Sequence[int] = (0,),
         sub4_sparse_k: int = 2,
         copacked: bool | None = None,
+        salience_path: str | Path | None = None,
         io_backend: MoEIoBackendKind = "io_uring",
         aot_cache_dir: str | Path | None = None,
         min_vram_slots: int = 1,
@@ -4742,6 +5116,7 @@ class Safetensors1214MoECache:
             self._protected_layers: tuple[int, ...] = ()
             self._protected_layer_set: frozenset[int] = frozenset()
             self._protected_codec_expr: CodecExpr | None = None
+            self._salience: MoESalienceTable | None = None
 
             if self.weight_mode == "sm120_sub4":
                 if sub4_codec_expr is not None:
@@ -4766,6 +5141,22 @@ class Safetensors1214MoECache:
                 if eff_fwht64:
                     self._fwht64_mat_gpu = _get_fwht64_matrix(
                         self.device, int(RAD_FWHT64_BASIS.rad_sign_mask), inverse=False
+                    )
+                if salience_path is not None:
+                    _, ortho_steps = _unwrap_ortho_chain(expr)
+                    exp_rad_mask = (
+                        int(ortho_steps[0][0]) & _MASK64
+                        if (eff_fwht64 and ortho_steps)
+                        else (int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64 if eff_fwht64 else 0)
+                    )
+                    self._salience = load_moe_salience_table(
+                        salience_path,
+                        expected_fwht64=eff_fwht64,
+                        expected_rad_mask=exp_rad_mask,
+                        expected_hidden_dim=self._mxfp4_layout.w1_shape[1],
+                        expected_inter_dim=self._mxfp4_layout.w2_shape[1],
+                        expected_num_experts=self._index.num_experts,
+                        expected_layers=self._index.layers,
                     )
                 self._sub4_layout = self._probe_sub4_layout(
                     expr, codec_name=codec_name, uses_fwht64=eff_fwht64, copacked=copacked
@@ -4871,6 +5262,7 @@ class Safetensors1214MoECache:
                     protected_layers=(),
                     sub4_sparse_k=int(sub4_sparse_k),
                     copacked=copacked,
+                    salience_path=(salience_path if child_wm == "sm120_sub4" else None),
                     io_backend=io_backend,
                     aot_cache_dir=aot_cache_dir,
                     min_vram_slots=min(min_slots_i, prot_exps),
@@ -4985,6 +5377,14 @@ class Safetensors1214MoECache:
                                         f"sparse_k={flat_arch.sub4_sparse_k} does not match requested "
                                         f"codec={self._sub4_codec_name!r} fwht64={self._uses_fwht64}"
                                     )
+                        if self.weight_mode == "sm120_sub4" and self._salience is not None:
+                            m_sal_sha = str(flat_arch.manifest.get("salience_sha256") or "")
+                            if m_sal_sha != self._salience.sha256:
+                                raise ValueError(
+                                    f"Flat AOT manifest salience_sha256 mismatch at {aot_root}: "
+                                    f"manifest has {m_sal_sha!r}, requested salience {self._salience.path} "
+                                    f"({self._salience.sha256})"
+                                )
                     except Exception:
                         flat_arch.close()
                         raise
@@ -4994,8 +5394,9 @@ class Safetensors1214MoECache:
                     codec_tag = re.sub(r"[^a-zA-Z0-9_.-]+", "_", self._sub4_layout.sub4_codec_name or "custom")
                     fwht_tag = "fwht64" if self._sub4_layout.uses_fwht64 else "nofwht"
                     lay_tag = "copack64" if self._sub4_layout.copacked else "sep"
+                    sal_tag = f"_sal_{self._salience.sha256[:12]}" if self._salience is not None else ""
                     self._aot_dir = (
-                        aot_root / f"sub4_{codec_tag}_{fwht_tag}_{lay_tag}_{self._sub4_layout.codec_digest_hex[:16]}"
+                        aot_root / f"sub4_{codec_tag}_{fwht_tag}_{lay_tag}_{self._sub4_layout.codec_digest_hex[:16]}{sal_tag}"
                     )
                     self._aot_dir.mkdir(parents=True, exist_ok=True)
 
@@ -5240,6 +5641,7 @@ class Safetensors1214MoECache:
         protected_layers: Sequence[int] = (0,),
         sub4_sparse_k: int = 2,
         copacked: bool | None = None,
+        salience_path: str | Path | None = None,
         io_backend: MoEIoBackendKind = "io_uring",
         aot_cache_dir: str | Path | None = None,
         min_vram_slots: int = 1,
@@ -5265,6 +5667,7 @@ class Safetensors1214MoECache:
             protected_layers=protected_layers,
             sub4_sparse_k=sub4_sparse_k,
             copacked=copacked,
+            salience_path=salience_path,
             io_backend=io_backend,
             aot_cache_dir=aot_cache_dir,
             min_vram_slots=min_vram_slots,
@@ -5360,6 +5763,23 @@ class Safetensors1214MoECache:
     @property
     def sub4_layout_id(self) -> str | None:
         return self._sub4_layout_id
+
+    @property
+    def salience_path(self) -> Path | None:
+        return self._salience.path if self._salience is not None else None
+
+    @property
+    def salience_sha256(self) -> str | None:
+        return self._salience.sha256 if self._salience is not None else None
+
+    def _salience_for_proj(self, layer: int, expert_id: int, proj_nm: str) -> torch.Tensor | None:
+        if self._salience is None:
+            return None
+        if proj_nm in ("w1", "w3"):
+            return self._salience.get_layer_w13_d(layer, self.device)
+        if proj_nm == "w2":
+            return self._salience.get_expert_w2_d(layer, expert_id, self.device)
+        raise ValueError(f"Unknown projection {proj_nm!r} for salience lookup")
 
     @property
     def layer0_mode(self) -> Layer0ProtectMode:
@@ -5978,12 +6398,14 @@ class Safetensors1214MoECache:
                         w_gpu = self._mxfp4_gpu_stage[w_off : w_off + w_nb].view(w_sh)
                         s_gpu = self._mxfp4_gpu_stage[s_off : s_off + s_nb].view(s_sh)
                         w_f32 = decode_mxfp4_tensor(w_gpu, s_gpu, out_dtype=torch.float32, lut_f32=self._fp4_lut_gpu)
+                        sal_d = self._salience_for_proj(layer, ei, proj_nm)
                         blob, s_offs = pack_phase3_sub4_tensor(
                             w_f32,
                             slay.codec_expr,
                             align_bytes=_ALIGN_BYTES,
                             fwht64_mat=self._fwht64_mat_gpu,
                             copacked=slay.copacked,
+                            salience_d=sal_d,
                         )
                         del w_f32
                         exp_nb = slay.proj_nbytes[proj_nm]
@@ -6440,12 +6862,14 @@ class Safetensors1214MoECache:
                 w_gpu = self._mxfp4_gpu_stage[w_off : w_off + w_nb].view(w_sh)
                 s_gpu = self._mxfp4_gpu_stage[s_off : s_off + s_nb].view(s_sh)
                 w_f32 = decode_mxfp4_tensor(w_gpu, s_gpu, out_dtype=torch.float32, lut_f32=self._fp4_lut_gpu)
+                sal_d = self._salience_for_proj(layer, eid, proj_nm)
                 blob, s_offs = pack_phase3_sub4_tensor(
                     w_f32,
                     slay.codec_expr,
                     align_bytes=_ALIGN_BYTES,
                     fwht64_mat=self._fwht64_mat_gpu,
                     copacked=slay.copacked,
+                    salience_d=sal_d,
                 )
                 del w_f32
                 exp_nb = slay.proj_nbytes[proj_nm]
@@ -7023,6 +7447,9 @@ class Safetensors1214MoECache:
             self._stage_h2d_pending = False
             self._fp4_lut_gpu = None
             self._fwht64_mat_gpu = None
+            if self._salience is not None:
+                self._salience.clear_device_cache()
+                self._salience = None
             self._expert_to_slot_gpu = None
             self._expert_to_slot_gpu_ptr = 0
             self._routing_idx_pin = None
@@ -7062,6 +7489,7 @@ __all__ = [
     "MoEIoBackendKind",
     "MoEMode",
     "MoEOffloadStats",
+    "MoESalienceTable",
     "MoEWeightMode",
     "Mxfp4WeightDtypeKind",
     "SEPARATE_STREAMS_LAYOUT_ID",
@@ -7078,6 +7506,7 @@ __all__ = [
     "describe_copacked_64x64_layout",
     "fwht64_rademacher_gpu",
     "load_aot_manifest",
+    "load_moe_salience_table",
     "measure_phase3_sub4_snr",
     "normalize_sub4_codec_name",
     "pack_aot_flat_layer_header",
