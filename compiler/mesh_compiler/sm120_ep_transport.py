@@ -43,7 +43,15 @@ from typing import Any, Literal
 import torch
 
 from .abi_schema import STREAM_I8_LEVELS, ScaleFmt
-from .codec_algebra import CodecExpr, StreamLutCode
+from .codec_algebra import (
+    ATOM_INT8,
+    RAD_FWHT64_BASIS,
+    CodecExpr,
+    MixedRadixPack,
+    OrthoWrap,
+    SparseOutlierSplit,
+    StreamLutCode,
+)
 from .codec_types import ExecCodomain
 from .eager_guard import allow_compiler_frontend
 from .sm120_moe_offload import (
@@ -1885,6 +1893,81 @@ class _DualRailWeightClient:
                     pass
 
 
+Sub4CodecKind = Literal[
+    "lut3b",
+    "lut2b",
+    "trit5_mr2x2",
+    "swar_tans_mr2x2",
+    "trit5_sparse_outlier",
+    "lut2b_sparse_outlier",
+]
+Layer0ModeKind = Literal["mxfp4_native", "lut3b", "same"]
+
+
+def _resolve_remote_sub4_codec(
+    sub4_codec: Sub4CodecKind | None,
+    *,
+    sub4_bits: int = 3,
+    use_fwht64: bool = False,
+    sparse_k: int = 2,
+    sub4_codec_expr: CodecExpr | None = None,
+) -> tuple[str, CodecExpr]:
+    if sub4_codec_expr is not None:
+        return (sub4_codec or "custom"), sub4_codec_expr
+    from . import sm120_moe_offload as _moe_mod
+
+    ext_resolver = getattr(_moe_mod, "resolve_phase3_sub4_codec_expr", None)
+    if ext_resolver is not None:
+        resolved = ext_resolver(sub4_codec, sub4_bits=sub4_bits, use_fwht64=use_fwht64, sparse_k=sparse_k)
+        name = sub4_codec if sub4_codec is not None else ("lut3b" if int(sub4_bits) == 3 else "lut2b")
+        return name, resolved
+
+    name = sub4_codec if sub4_codec is not None else ("lut3b" if int(sub4_bits) == 3 else "lut2b")
+    if name == "lut3b":
+        core: CodecExpr = StreamLutCode(3, group_dim=1, stages=1, codebook_codomain=ExecCodomain.I8, scale_fmt=ScaleFmt.BLK64_FP16)
+    elif name == "lut2b":
+        core = StreamLutCode(2, group_dim=1, stages=1, codebook_codomain=ExecCodomain.I8, scale_fmt=ScaleFmt.BLK64_FP16)
+    elif name == "trit5_mr2x2":
+        core = MixedRadixPack(
+            radices=(3, 3), col_pack=2, base_w=16, q_w_max=1, carry_free_mma=True,
+            storage_packing="trit5", scale_fmt=ScaleFmt.BLK64_FP16,
+        )
+    elif name == "swar_tans_mr2x2":
+        core = MixedRadixPack(
+            radices=(3, 3), col_pack=2, base_w=16, q_w_max=1, carry_free_mma=True,
+            storage_packing="swar_tans", scale_fmt=ScaleFmt.BLK64_FP16,
+        )
+    elif name == "trit5_sparse_outlier":
+        bulk = MixedRadixPack(
+            radices=(3, 3), col_pack=2, base_w=16, q_w_max=1, carry_free_mma=True,
+            storage_packing="trit5", scale_fmt=ScaleFmt.BLK64_FP16,
+        )
+        core = SparseOutlierSplit(int(sparse_k), 64, ATOM_INT8, bulk)
+    elif name == "lut2b_sparse_outlier":
+        bulk = StreamLutCode(2, group_dim=1, stages=1, codebook_codomain=ExecCodomain.I8, scale_fmt=ScaleFmt.BLK64_FP16)
+        core = SparseOutlierSplit(int(sparse_k), 64, ATOM_INT8, bulk)
+    else:
+        raise ValueError(f"Unsupported sub4_codec={name!r}")
+    expr: CodecExpr = OrthoWrap(RAD_FWHT64_BASIS, core) if use_fwht64 else core
+    return name, expr
+
+
+def _pack_remote_sub4_tensor(
+    w_f32: torch.Tensor,
+    codec_expr: CodecExpr,
+    *,
+    align_bytes: int = _ALIGN_BYTES,
+) -> tuple[torch.Tensor, tuple[tuple[str, int, int], ...]]:
+    from . import sm120_moe_offload as _moe_mod
+
+    ext_packer = getattr(_moe_mod, "pack_phase3_sub4_tensor", None)
+    if ext_packer is not None:
+        return ext_packer(w_f32, codec_expr, align_bytes=align_bytes)
+    from .codec_optimizer import pack_codec_streams_for_micro_ir
+
+    return pack_codec_streams_for_micro_ir(w_f32, codec_expr, align_bytes=align_bytes)
+
+
 class RemoteSafetensorsMoECache:
     """3-tier Remote-Net (ws-2) -> Pinned-DDR5 (ws-1) -> RTX 5090 VRAM MoE Expert Cache.
 
@@ -1908,17 +1991,25 @@ class RemoteSafetensorsMoECache:
         ram_budget_bytes: int,
         weight_mode: MoEWeightMode = "mxfp4_native",
         sub4_bits: int = 3,
+        sub4_codec: Sub4CodecKind | None = None,
+        use_fwht64: bool = False,
+        layer0_mode: Layer0ModeKind = "same",
+        protected_layers: Sequence[int] = (0,),
+        sub4_sparse_k: int = 2,
         sub4_codec_expr: CodecExpr | None = None,
         aot_cache_dir: str | Path | None = None,
         min_vram_slots: int = 1,
         mxfp4_weight_dtype: Mxfp4WeightDtypeKind = "uint8",
         connect_timeout_s: float = 60.0,
+        _is_protected_subpool: bool = False,
     ) -> None:
         self.device: torch.device = require_sm120_cuda(device)
         if weight_mode not in ("mxfp4_native", "sm120_sub4"):
             raise ValueError(f"weight_mode must be 'mxfp4_native' or 'sm120_sub4', got {weight_mode!r}")
         if int(min_vram_slots) < 1:
             raise ValueError(f"min_vram_slots must be >= 1, got {min_vram_slots}")
+        if layer0_mode not in ("mxfp4_native", "lut3b", "same"):
+            raise ValueError(f"layer0_mode must be 'mxfp4_native', 'lut3b', or 'same', got {layer0_mode!r}")
 
         self._mxfp4_weight_torch_dtype = _resolve_mxfp4_weight_torch_dtype(mxfp4_weight_dtype)
         self._mxfp4_scale_torch_dtype = _E8M0_DTYPE if _E8M0_DTYPE is not None else torch.uint8
@@ -1926,6 +2017,12 @@ class RemoteSafetensorsMoECache:
         self.vram_budget_bytes: int = int(vram_budget_bytes)
         self.ram_budget_bytes: int = int(ram_budget_bytes)
         self._closed: bool = False
+        self._is_protected_subpool: bool = bool(_is_protected_subpool)
+        self._sub4_codec_name: str | None = None
+        self._uses_fwht64: bool = bool(use_fwht64) if weight_mode == "sm120_sub4" else False
+        self._layer0_mode: Layer0ModeKind = layer0_mode
+        self._protected_layers: tuple[int, ...] = ()
+        self._protected_cache: RemoteSafetensorsMoECache | None = None
 
         sec_addr = (str(secondary_host), int(secondary_port)) if secondary_host else None
         self._client = _DualRailWeightClient(
@@ -1965,19 +2062,15 @@ class RemoteSafetensorsMoECache:
             self._mxfp4_host_stage: torch.Tensor | None = None
 
             if self.weight_mode == "sm120_sub4":
-                if sub4_codec_expr is not None:
-                    expr = sub4_codec_expr
-                else:
-                    b_i = int(sub4_bits)
-                    if b_i not in (2, 3):
-                        raise ValueError(f"sub4_bits must be 2 or 3 when sub4_codec_expr is None, got {sub4_bits!r}")
-                    expr = StreamLutCode(
-                        bits_per_index=b_i,
-                        group_dim=1,
-                        stages=1,
-                        codebook_codomain=ExecCodomain.I8,
-                        scale_fmt=ScaleFmt.BLK64_FP16,
-                    )
+                cname, expr = _resolve_remote_sub4_codec(
+                    sub4_codec,
+                    sub4_bits=sub4_bits,
+                    use_fwht64=use_fwht64,
+                    sparse_k=sub4_sparse_k,
+                    sub4_codec_expr=sub4_codec_expr,
+                )
+                self._sub4_codec_name = cname
+                self._uses_fwht64 = isinstance(expr, OrthoWrap) or bool(use_fwht64)
                 self._sub4_layout = self._probe_sub4_layout(expr)
                 self._slot_bytes: int = self._sub4_layout.slot_bytes
                 with torch.cuda.device(self.device), allow_compiler_frontend("sm120_ep_transport.fp4_lut"):
@@ -1985,20 +2078,62 @@ class RemoteSafetensorsMoECache:
             else:
                 self._slot_bytes = self._mxfp4_layout.slot_bytes
 
+            # Carve a dedicated protected-layer sub-pool (e.g., Layer-0 sensitivity floor) within budgets.
+            eff_vram_budget = self.vram_budget_bytes
+            eff_ram_budget = self.ram_budget_bytes
+            prot_l = tuple(sorted({int(l) for l in protected_layers if int(l) in self._layers}))
+            if (
+                not self._is_protected_subpool
+                and self.weight_mode == "sm120_sub4"
+                and self._layer0_mode in ("mxfp4_native", "lut3b")
+                and prot_l
+            ):
+                prot_mode: MoEWeightMode = "mxfp4_native" if self._layer0_mode == "mxfp4_native" else "sm120_sub4"
+                prot_slot_est = self._mxfp4_layout.slot_bytes
+                n_prot_exp = len(prot_l) * (self._expert_range[1] - self._expert_range[0])
+                max_prot_v = min(n_prot_exp * prot_slot_est, max(int(min_vram_slots) * prot_slot_est, eff_vram_budget // 8))
+                max_prot_r = min(n_prot_exp * prot_slot_est, max(prot_slot_est, eff_ram_budget // 8))
+                if eff_vram_budget - max_prot_v >= int(min_vram_slots) * self._slot_bytes and eff_ram_budget - max_prot_r >= self._slot_bytes:
+                    self._protected_cache = RemoteSafetensorsMoECache(
+                        primary_host,
+                        primary_port,
+                        secondary_host=secondary_host,
+                        secondary_port=secondary_port,
+                        layers=prot_l,
+                        expert_range=self._expert_range,
+                        device=self.device,
+                        vram_budget_bytes=max_prot_v,
+                        ram_budget_bytes=max_prot_r,
+                        weight_mode=prot_mode,
+                        sub4_bits=3,
+                        sub4_codec="lut3b" if prot_mode == "sm120_sub4" else None,
+                        use_fwht64=False,
+                        layer0_mode="same",
+                        protected_layers=(),
+                        aot_cache_dir=aot_cache_dir,
+                        min_vram_slots=min_vram_slots,
+                        mxfp4_weight_dtype=mxfp4_weight_dtype,
+                        connect_timeout_s=connect_timeout_s,
+                        _is_protected_subpool=True,
+                    )
+                    self._protected_layers = prot_l
+                    eff_vram_budget -= max_prot_v
+                    eff_ram_budget -= max_prot_r
+
             min_slots_i = int(min_vram_slots)
-            if self.vram_budget_bytes < min_slots_i * self._slot_bytes:
+            if eff_vram_budget < min_slots_i * self._slot_bytes:
                 raise ValueError(
                     f"vram_budget_bytes={self.vram_budget_bytes} cannot hold min_vram_slots={min_slots_i} "
                     f"experts (slot_bytes={self._slot_bytes})."
                 )
-            if self.ram_budget_bytes < self._slot_bytes:
+            if eff_ram_budget < self._slot_bytes:
                 raise ValueError(
                     f"ram_budget_bytes={self.ram_budget_bytes} cannot hold even 1 expert slot (slot_bytes={self._slot_bytes})."
                 )
 
             owned_experts_total = len(self._layers) * (self._expert_range[1] - self._expert_range[0])
-            max_vram_slots = self.vram_budget_bytes // self._slot_bytes
-            max_ram_slots = self.ram_budget_bytes // self._slot_bytes
+            max_vram_slots = eff_vram_budget // self._slot_bytes
+            max_ram_slots = eff_ram_budget // self._slot_bytes
             self._num_vram_slots = max(min(max_vram_slots, owned_experts_total), min(min_slots_i, owned_experts_total))
             self._num_ram_slots = max(1, min(max_ram_slots, owned_experts_total))
 
@@ -2100,18 +2235,18 @@ class RemoteSafetensorsMoECache:
             self._aot_cache_hits = 0
             self._aot_cache_writes = 0
         except Exception:
+            if self._protected_cache is not None:
+                self._protected_cache.close()
             self._client.close()
             raise
 
     def _probe_sub4_layout(self, expr: CodecExpr) -> _Sub4SlotLayout:
-        from .codec_optimizer import pack_codec_streams_for_micro_ir
-
         w1_sh = self._mxfp4_layout.w1_shape
         w3_sh = self._mxfp4_layout.w3_shape
         w2_sh = self._mxfp4_layout.w2_shape
         with torch.cuda.device(self.device), allow_compiler_frontend("sm120_ep_transport.probe_sub4"):
             d1 = torch.full(w1_sh, 0.01, dtype=torch.float32, device=self.device)
-            b1, so1 = pack_codec_streams_for_micro_ir(d1, expr, align_bytes=_ALIGN_BYTES)
+            b1, so1 = _pack_remote_sub4_tensor(d1, expr, align_bytes=_ALIGN_BYTES)
             nb1 = int(b1.numel())
             del d1, b1
 
@@ -2119,12 +2254,12 @@ class RemoteSafetensorsMoECache:
                 nb3, so3 = nb1, so1
             else:
                 d3 = torch.full(w3_sh, 0.01, dtype=torch.float32, device=self.device)
-                b3, so3 = pack_codec_streams_for_micro_ir(d3, expr, align_bytes=_ALIGN_BYTES)
+                b3, so3 = _pack_remote_sub4_tensor(d3, expr, align_bytes=_ALIGN_BYTES)
                 nb3 = int(b3.numel())
                 del d3, b3
 
             d2 = torch.full(w2_sh, 0.01, dtype=torch.float32, device=self.device)
-            b2, so2 = pack_codec_streams_for_micro_ir(d2, expr, align_bytes=_ALIGN_BYTES)
+            b2, so2 = _pack_remote_sub4_tensor(d2, expr, align_bytes=_ALIGN_BYTES)
             nb2 = int(b2.numel())
             del d2, b2
 
@@ -2189,6 +2324,31 @@ class RemoteSafetensorsMoECache:
     @property
     def sub4_codec_expr(self) -> CodecExpr | None:
         return self._sub4_layout.codec_expr if self._sub4_layout is not None else None
+
+    @property
+    def sub4_codec_name(self) -> str | None:
+        return self._sub4_codec_name
+
+    @property
+    def uses_fwht64(self) -> bool:
+        return self._uses_fwht64
+
+    @property
+    def layer0_mode(self) -> Layer0ModeKind:
+        return self._layer0_mode
+
+    @property
+    def protected_layers(self) -> tuple[int, ...]:
+        return self._protected_layers
+
+    @property
+    def protected_codec_expr(self) -> CodecExpr | None:
+        if self._protected_cache is not None and self._protected_cache.weight_mode == "sm120_sub4":
+            return self._protected_cache.sub4_codec_expr
+        return None
+
+    def is_layer_protected(self, layer: int) -> bool:
+        return int(layer) in self._protected_layers
 
     @property
     def sub4_proj_stream_offsets(self) -> dict[str, tuple[tuple[str, int, int], ...]] | None:
@@ -2445,8 +2605,6 @@ class RemoteSafetensorsMoECache:
                     self._ram_slots[r_slot].pinned = False
 
     def _load_sub4_cold_misses(self, layer: int, misses: list[tuple[int, int]], *, pin_vram: bool) -> None:
-        from .codec_optimizer import pack_codec_streams_for_micro_ir
-
         assert self._sub4_layout is not None
         slay = self._sub4_layout
         mlay = self._mxfp4_layout
@@ -2502,7 +2660,7 @@ class RemoteSafetensorsMoECache:
                         s_gpu = self._mxfp4_host_stage[s_off : s_off + s_nb].view(s_sh).to(device=self.device, non_blocking=False)
                         w_f32 = decode_mxfp4_tensor(w_gpu, s_gpu, out_dtype=torch.float32, lut_f32=self._fp4_lut_gpu)
                         del w_gpu, s_gpu
-                        blob, s_offs = pack_codec_streams_for_micro_ir(w_f32, slay.codec_expr, align_bytes=_ALIGN_BYTES)
+                        blob, s_offs = _pack_remote_sub4_tensor(w_f32, slay.codec_expr, align_bytes=_ALIGN_BYTES)
                         del w_f32
                         exp_nb = slay.proj_nbytes[proj_nm]
                         if int(blob.numel()) != exp_nb or tuple(s_offs) != slay.proj_stream_offsets[proj_nm]:
@@ -2560,6 +2718,14 @@ class RemoteSafetensorsMoECache:
         assert self._sub4_layout is not None
         slay = self._sub4_layout
         b1, b3, b2, s1, s3, s2 = self._vram_sub4_slices[v_slot]
+        extra: dict[str, Any] = {}
+        fnames = ExpertSub4Views.__dataclass_fields__
+        if "sub4_codec_name" in fnames:
+            extra["sub4_codec_name"] = self._sub4_codec_name or ""
+        if "uses_fwht64" in fnames:
+            extra["uses_fwht64"] = self._uses_fwht64
+        if "is_protected" in fnames:
+            extra["is_protected"] = self._is_protected_subpool
         return ExpertSub4Views(
             layer=layer,
             expert_id=expert_id,
@@ -2577,9 +2743,12 @@ class RemoteSafetensorsMoECache:
             w3_shape=slay.w3_shape,
             w2_shape=slay.w2_shape,
             codec_expr=slay.codec_expr,
+            **extra,
         )
 
     def mark_compute_submitted(self, compute_stream: torch.cuda.Stream | None = None) -> None:
+        if self._protected_cache is not None:
+            self._protected_cache.mark_compute_submitted(compute_stream)
         if self._closed or not self._active_vram_slots:
             self._active_compute_marked = True
             return
@@ -2602,6 +2771,8 @@ class RemoteSafetensorsMoECache:
         if self._closed:
             raise RuntimeError("RemoteSafetensorsMoECache is closed")
         li = int(layer)
+        if self._protected_cache is not None and li in self._protected_layers:
+            return self._protected_cache.get_experts(li, expert_ids, compute_stream=compute_stream)
         if li not in self._layers:
             raise KeyError(f"Layer {li} not covered by RemoteSafetensorsMoECache")
         req_ids = [int(e) for e in expert_ids]
@@ -2706,37 +2877,40 @@ class RemoteSafetensorsMoECache:
     def stats(self) -> RemoteMoECacheStats:
         if not self._closed:
             self._drain_h2d_timings(force_sync=True)
+        ps = self._protected_cache.stats() if self._protected_cache is not None else None
         return RemoteMoECacheStats(
-            vram_hits=self._vram_hits,
-            ram_hits=self._ram_hits,
-            net_misses=self._net_misses,
-            evictions=self._evictions,
-            net_read_bytes=self._net_read_bytes,
-            rail0_bytes=self._rail0_bytes,
-            rail1_bytes=self._rail1_bytes,
-            pcie_h2d_bytes=self._pcie_h2d_bytes,
-            net_read_ms=self._net_read_ms,
-            h2d_ms=self._h2d_ms,
-            vram_bytes=self.vram_bytes,
-            ram_bytes=self.ram_bytes,
+            vram_hits=self._vram_hits + (ps.vram_hits if ps else 0),
+            ram_hits=self._ram_hits + (ps.ram_hits if ps else 0),
+            net_misses=self._net_misses + (ps.net_misses if ps else 0),
+            evictions=self._evictions + (ps.evictions if ps else 0),
+            net_read_bytes=self._net_read_bytes + (ps.net_read_bytes if ps else 0),
+            rail0_bytes=self._rail0_bytes + (ps.rail0_bytes if ps else 0),
+            rail1_bytes=self._rail1_bytes + (ps.rail1_bytes if ps else 0),
+            pcie_h2d_bytes=self._pcie_h2d_bytes + (ps.pcie_h2d_bytes if ps else 0),
+            net_read_ms=self._net_read_ms + (ps.net_read_ms if ps else 0.0),
+            h2d_ms=self._h2d_ms + (ps.h2d_ms if ps else 0.0),
+            vram_bytes=self.vram_bytes + (ps.vram_bytes if ps else 0),
+            ram_bytes=self.ram_bytes + (ps.ram_bytes if ps else 0),
             vram_budget_bytes=self.vram_budget_bytes,
             ram_budget_bytes=self.ram_budget_bytes,
             slot_bytes=self._slot_bytes,
-            num_vram_slots=self._num_vram_slots,
-            num_ram_slots=self._num_ram_slots,
-            vram_resident_experts=len(self._vram_key_to_slot),
-            ram_resident_experts=len(self._ram_key_to_slot),
-            ram_evictions=self._ram_evictions,
-            vram_to_ram_demotions=self._vram_to_ram_demotions,
-            pcie_d2h_bytes=self._pcie_d2h_bytes,
-            aot_cache_hits=self._aot_cache_hits,
-            aot_cache_writes=self._aot_cache_writes,
-            sub4_quant_ms=self._sub4_quant_ms,
+            num_vram_slots=self._num_vram_slots + (ps.num_vram_slots if ps else 0),
+            num_ram_slots=self._num_ram_slots + (ps.num_ram_slots if ps else 0),
+            vram_resident_experts=len(self._vram_key_to_slot) + (ps.vram_resident_experts if ps else 0),
+            ram_resident_experts=len(self._ram_key_to_slot) + (ps.ram_resident_experts if ps else 0),
+            ram_evictions=self._ram_evictions + (ps.ram_evictions if ps else 0),
+            vram_to_ram_demotions=self._vram_to_ram_demotions + (ps.vram_to_ram_demotions if ps else 0),
+            pcie_d2h_bytes=self._pcie_d2h_bytes + (ps.pcie_d2h_bytes if ps else 0),
+            aot_cache_hits=self._aot_cache_hits + (ps.aot_cache_hits if ps else 0),
+            aot_cache_writes=self._aot_cache_writes + (ps.aot_cache_writes if ps else 0),
+            sub4_quant_ms=self._sub4_quant_ms + (ps.sub4_quant_ms if ps else 0.0),
             weight_mode=self.weight_mode,
             dual_rail_enabled=self._client.dual_rail_enabled,
         )
 
     def reset_stats(self) -> None:
+        if self._protected_cache is not None:
+            self._protected_cache.reset_stats()
         if not self._closed:
             self._drain_h2d_timings(force_sync=True)
         self._vram_hits = 0
@@ -2760,6 +2934,9 @@ class RemoteSafetensorsMoECache:
         if self._closed:
             return
         try:
+            if self._protected_cache is not None:
+                self._protected_cache.close()
+                self._protected_cache = None
             self._drain_h2d_timings(force_sync=True)
             with torch.cuda.device(self.device):
                 self.h2d_stream.synchronize()
