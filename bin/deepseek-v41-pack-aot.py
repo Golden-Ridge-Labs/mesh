@@ -695,7 +695,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=list(_VALID_SUB4_CODECS),
         help=(
             "Phase-3 sub-4 codec for bulk layers "
-            "(default: trit5_sparse_outlier; supports zero-LUT bitplane_ternary_sparse_outlier and bitplane_ternary)."
+            "(default: trit5_sparse_outlier; supports zero-LUT tq1_0_sparse_outlier, tq1_0, bitplane_ternary_sparse_outlier, and bitplane_ternary)."
         ),
     )
     p.add_argument(

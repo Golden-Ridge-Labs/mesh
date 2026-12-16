@@ -5898,7 +5898,7 @@ def _try_describe_fast_sub4(
     fwht64_rad_mask: int | None,
     copacked: bool,
 ) -> Sm120CopackedTileSpec | None:
-    """Describe ``trit5`` / ``bitplane2`` / ``lut2b`` / ``lut3b`` / ``swar_tans`` sub-4 codecs for the unified register-direct backend."""
+    """Describe ``trit5`` / ``tq1_0`` / ``bitplane2`` / ``lut2b`` / ``lut3b`` / ``swar_tans`` sub-4 codecs for the unified register-direct backend."""
     spec: Sm120CopackedTileSpec | None = None
     try:
         spec = describe_sm120_copacked_tile(weight_codec, 64, 64)
@@ -6323,6 +6323,11 @@ def _setup_fast_sub4_proj(
         lut_smem = 0
         lut_lines = []
         lut_feats = ["zero_lut_bitplane2_lop3"]
+    elif spec.bulk_kind == "tq1_0":
+        lut_syms = ()
+        lut_smem = 0
+        lut_lines = []
+        lut_feats = ["zero_lut_tq1_0_swar"]
 
     if slot_stride_mode:
         final_params, slot_ptr_lines = _make_slot_stride_params(params)
@@ -6413,7 +6418,8 @@ def _emit_fast_sub4_load_raw_tile(
             f"{indent}    const int32_t _kb = {k_blk_e};",
             f"{indent}    uint8_t* _raw = reinterpret_cast<uint8_t*>({dst_e});",
         ])
-        if spec.bulk_kind == "trit5":
+        if spec.bulk_kind in ("trit5", "tq1_0"):
+            zero_byte = 128 if spec.bulk_kind == "tq1_0" else 121
             lines.extend([
                 f"{indent}    {{",
                 f"{indent}        const int _r = tid >> 1, _h = tid & 1; const int32_t _gr = bn0 + _r;",
@@ -6423,8 +6429,8 @@ def _emit_fast_sub4_load_raw_tile(
                 f"{indent}            if (_h == 0) {{\n{indent}                #pragma unroll\n{indent}                for (int _i = 0; _i < 7; ++_i) _d[_i] = __ldg(_s + _i); }}",
                 f"{indent}            else {{\n{indent}                #pragma unroll\n{indent}                for (int _i = 7; _i < 13; ++_i) _d[_i] = __ldg(_s + _i); }}",
                 f"{indent}        }} else {{",
-                f"{indent}            if (_h == 0) {{\n{indent}                #pragma unroll\n{indent}                for (int _i = 0; _i < 7; ++_i) _d[_i] = 121U; }}",
-                f"{indent}            else {{\n{indent}                #pragma unroll\n{indent}                for (int _i = 7; _i < 13; ++_i) _d[_i] = 121U; }}",
+                f"{indent}            if (_h == 0) {{\n{indent}                #pragma unroll\n{indent}                for (int _i = 0; _i < 7; ++_i) _d[_i] = {zero_byte}U; }}",
+                f"{indent}            else {{\n{indent}                #pragma unroll\n{indent}                for (int _i = 7; _i < 13; ++_i) _d[_i] = {zero_byte}U; }}",
                 f"{indent}        }}",
                 f"{indent}    }}",
             ])
@@ -6581,6 +6587,9 @@ def _emit_fast_sub4_dp4a_proj(
         if spec.bulk_kind == "trit5":
             lines.append(f"{indent}    if (half == 0) sm120_trit5_decode_half0_mul16(_row_b, {lut_syms[0]}, _w); else sm120_trit5_decode_half1_mul16(_row_b, {lut_syms[0]}, _w);")
             elem_fn = lambda j_e: f"sm120_trit5_elem_mul16(_row_b, {lut_syms[0]}, {j_e})"
+        elif spec.bulk_kind == "tq1_0":
+            lines.append(f"{indent}    sm120_tq1_0_decode_half(_row_b, half, {spec.w_mul}, _w);")
+            elem_fn = lambda j_e: f"sm120_tq1_0_elem(_row_b, {j_e}, {spec.w_mul})"
         elif spec.bulk_kind == "bitplane2":
             lines.append(f"{indent}    sm120_bitplane2_decode_half(_row_b, half, {spec.w_mul}, _w);")
             elem_fn = lambda j_e: f"sm120_bitplane2_elem(_row_b, {j_e}, {spec.w_mul})"
@@ -6730,6 +6739,8 @@ def _emit_fast_sub4_imma_proj(
             def _dec_k4(k_e: str) -> str:
                 if spec.bulk_kind == "trit5":
                     return f"sm120_trit5_decode_k4_mul16(_row_b, {lut_syms[0]}, {k_e})"
+                if spec.bulk_kind == "tq1_0":
+                    return f"sm120_tq1_0_decode_k4(_row_b, {k_e}, {spec.w_mul})"
                 if spec.bulk_kind == "bitplane2":
                     return f"sm120_bitplane2_decode_k4(_row_b, {k_e}, {spec.w_mul})"
                 if spec.bulk_kind == "lut2b":
@@ -7116,7 +7127,7 @@ def emit_sm120_sub4_i8_gemm_cuda(
     )
     if copacked and fast_spec is None:
         raise NotImplementedError(
-            f"TODO: SM 120 emit_sm120_sub4_i8_gemm_cuda copacked=True requires trit5/bitplane2/lut2b/lut3b/swar_tans, got {weight_codec!r}"
+            f"TODO: SM 120 emit_sm120_sub4_i8_gemm_cuda copacked=True requires trit5/tq1_0/bitplane2/lut2b/lut3b/swar_tans, got {weight_codec!r}"
         )
     eff_tma_ws = bool(copacked and fast_spec is not None) if use_tma_ws is None else bool(use_tma_ws)
     if eff_tma_ws and not (copacked and fast_spec is not None):
@@ -7427,7 +7438,7 @@ def emit_sm120_sub4_i8_gemm_cuda(
             launch_bounds=launch_threads,
         )
 
-    # Generic fallback for non-trit5/bitplane2/lut2b/lut3b/swar_tans CodecExprs (copacked=False only).
+    # Generic fallback for non-trit5/tq1_0/bitplane2/lut2b/lut3b/swar_tans CodecExprs (copacked=False only).
     arg_prefix = "w_bulk_" if sparse_k > 0 else "w_"
     sparse_params: list[tuple[str, str, str]] = (
         [
@@ -8952,7 +8963,7 @@ def _plan_sub4_proj_decode(
     w_params: list[tuple[str, str, str]] = []
     dec_feats: list[str] = []
 
-    if isinstance(bulk_codec, MixedRadixPack) and bulk_codec.storage_packing in ("trit5", "swar_tans", "bitplane2"):
+    if isinstance(bulk_codec, MixedRadixPack) and bulk_codec.storage_packing in ("trit5", "tq1_0", "swar_tans", "bitplane2"):
         raise NotImplementedError(
             f"TODO: SM 120 _plan_sub4_proj_decode requires bn=64 fast register-direct path for storage_packing={bulk_codec.storage_packing!r}"
         )
@@ -9433,7 +9444,7 @@ def emit_sm120_moe_fused_w13_swiglu_cuda(
         )
         if copacked and fast_spec is None:
             raise NotImplementedError(
-                f"TODO: SM 120 emit_sm120_moe_fused_w13_swiglu_cuda copacked=True requires trit5/bitplane2/lut2b/lut3b/swar_tans, got {weight_codec!r}"
+                f"TODO: SM 120 emit_sm120_moe_fused_w13_swiglu_cuda copacked=True requires trit5/tq1_0/bitplane2/lut2b/lut3b/swar_tans, got {weight_codec!r}"
             )
         eff_tma_ws = bool(copacked and fast_spec is not None) if use_tma_ws is None else bool(use_tma_ws)
         if eff_tma_ws and not (copacked and fast_spec is not None):
@@ -10682,7 +10693,7 @@ def emit_sm120_moe_grouped_w13_swiglu_cuda(
         )
         if copacked and fast_spec is None:
             raise NotImplementedError(
-                f"TODO: SM 120 emit_sm120_moe_grouped_w13_swiglu_cuda copacked=True requires trit5/bitplane2/lut2b/lut3b/swar_tans, got {weight_codec!r}"
+                f"TODO: SM 120 emit_sm120_moe_grouped_w13_swiglu_cuda copacked=True requires trit5/tq1_0/bitplane2/lut2b/lut3b/swar_tans, got {weight_codec!r}"
             )
         eff_tma_ws = bool(copacked and fast_spec is not None) if use_tma_ws is None else bool(use_tma_ws)
         if eff_tma_ws and not (copacked and fast_spec is not None):
@@ -11672,7 +11683,7 @@ def emit_sm120_moe_grouped_w2_reduce_cuda(
         )
         if copacked and fast_spec is None:
             raise NotImplementedError(
-                f"TODO: SM 120 emit_sm120_moe_grouped_w2_reduce_cuda copacked=True requires bn=64 and trit5/bitplane2/lut2b/lut3b/swar_tans, got bn={ebn}, codec={weight_codec!r}"
+                f"TODO: SM 120 emit_sm120_moe_grouped_w2_reduce_cuda copacked=True requires bn=64 and trit5/tq1_0/bitplane2/lut2b/lut3b/swar_tans, got bn={ebn}, codec={weight_codec!r}"
             )
         eff_tma_ws = bool(copacked and fast_spec is not None) if use_tma_ws is None else bool(use_tma_ws)
         if eff_tma_ws and not (copacked and fast_spec is not None):

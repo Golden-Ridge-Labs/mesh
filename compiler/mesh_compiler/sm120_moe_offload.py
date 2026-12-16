@@ -60,6 +60,8 @@ Sub4CodecKind = Literal[
     "lut2b_sparse_outlier",
     "bitplane_ternary",
     "bitplane_ternary_sparse_outlier",
+    "tq1_0",
+    "tq1_0_sparse_outlier",
 ]
 Layer0ProtectMode = Literal["mxfp4_native", "lut3b", "same"]
 Sub4LayoutId = Literal["copacked_64x64_v1", "separate_streams_v1"]
@@ -77,6 +79,8 @@ _VALID_SUB4_CODECS: tuple[str, ...] = (
     "lut2b_sparse_outlier",
     "bitplane_ternary",
     "bitplane_ternary_sparse_outlier",
+    "tq1_0",
+    "tq1_0_sparse_outlier",
 )
 _VALID_LAYER0_MODES: tuple[str, ...] = ("mxfp4_native", "lut3b", "same")
 _TRIT5_SPARSE_SCALE_MUL: int = 16
@@ -1921,6 +1925,7 @@ _MASK64 = (1 << 64) - 1
 _FWHT64_MAT_CACHE: dict[tuple[int, int, bool], torch.Tensor] = {}
 _SWAR_TANS_TABLE_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _POW3_5_CACHE: dict[int, torch.Tensor] = {}
+_POW3_5_DESC_CACHE: dict[int, torch.Tensor] = {}
 _BIT8_WEIGHTS_CACHE: dict[int, torch.Tensor] = {}
 _LUT2B_SPARSE_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _STREAM_LUT_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float]] = {}
@@ -1992,6 +1997,17 @@ def _get_pow3_5_gpu(device: torch.device) -> torch.Tensor:
     with allow_compiler_frontend("sm120_moe_offload.pow3"):
         t = torch.tensor([1, 3, 9, 27, 81], dtype=torch.int32, device=device)
     _POW3_5_CACHE[key] = t
+    return t
+
+
+def _get_pow3_5_desc_gpu(device: torch.device) -> torch.Tensor:
+    key = _dev_cache_key(device)
+    cached = _POW3_5_DESC_CACHE.get(key)
+    if cached is not None and cached.device == device:
+        return cached
+    with allow_compiler_frontend("sm120_moe_offload.pow3_desc"):
+        t = torch.tensor([81, 27, 9, 3, 1], dtype=torch.int32, device=device)
+    _POW3_5_DESC_CACHE[key] = t
     return t
 
 
@@ -2167,7 +2183,7 @@ def resolve_phase3_sub4_codec_expr(
     """Build the canonical SM 120 Phase-3 ``CodecExpr`` matching ``emit_sm120_sub4_i8_gemm_cuda``."""
     name = normalize_sub4_codec_name(sub4_codec, sub4_bits=sub4_bits)
     k_sp = int(sparse_k)
-    if name in ("trit5_sparse_outlier", "lut2b_sparse_outlier", "bitplane_ternary_sparse_outlier") and not (1 <= k_sp <= 8):
+    if name in ("trit5_sparse_outlier", "lut2b_sparse_outlier", "bitplane_ternary_sparse_outlier", "tq1_0_sparse_outlier") and not (1 <= k_sp <= 8):
         raise ValueError(f"sparse_k must be in [1, 8] for {name!r}, got {sparse_k}")
 
     if name == "lut3b":
@@ -2267,6 +2283,35 @@ def resolve_phase3_sub4_codec_expr(
             storage_packing="bitplane2",
         )
         core = SparseOutlierSplit(k_outliers=k_sp, block_size=64, outlier=ATOM_INT8, bulk=bulk_bp2)
+    elif name == "tq1_0":
+        core = MixedRadixPack(
+            ATOM_INT2,
+            row_pack=1,
+            col_pack=2,
+            base_a=1,
+            base_w=16,
+            k_window=64,
+            q_a_max=1,
+            q_w_max=1,
+            carry_free_mma=True,
+            scale_fmt=ScaleFmt.BLK64_FP16,
+            storage_packing="tq1_0",
+        )
+    elif name == "tq1_0_sparse_outlier":
+        bulk_tq1 = MixedRadixPack(
+            ATOM_INT2,
+            row_pack=1,
+            col_pack=2,
+            base_a=1,
+            base_w=16,
+            k_window=64,
+            q_a_max=1,
+            q_w_max=1,
+            carry_free_mma=True,
+            scale_fmt=ScaleFmt.BLK64_FP16,
+            storage_packing="tq1_0",
+        )
+        core = SparseOutlierSplit(k_outliers=k_sp, block_size=64, outlier=ATOM_INT8, bulk=bulk_tq1)
     else:
         raise ValueError(f"Unsupported sub4_codec={name!r}")
 
@@ -2302,6 +2347,8 @@ def _infer_sub4_codec_name(expr: CodecExpr) -> str:
     if isinstance(core, MixedRadixPack):
         if core.storage_packing == "trit5":
             return "trit5_mr2x2"
+        if core.storage_packing == "tq1_0":
+            return "tq1_0"
         if core.storage_packing == "swar_tans":
             return "swar_tans_mr2x2"
         if core.storage_packing == "bitplane2":
@@ -2310,6 +2357,8 @@ def _infer_sub4_codec_name(expr: CodecExpr) -> str:
     if isinstance(core, SparseOutlierSplit):
         if isinstance(core.bulk, MixedRadixPack) and core.bulk.storage_packing == "trit5":
             return "trit5_sparse_outlier"
+        if isinstance(core.bulk, MixedRadixPack) and core.bulk.storage_packing == "tq1_0":
+            return "tq1_0_sparse_outlier"
         if isinstance(core.bulk, MixedRadixPack) and core.bulk.storage_packing == "bitplane2":
             return "bitplane_ternary_sparse_outlier"
         if isinstance(core.bulk, StreamLutCode) and int(core.bulk.bits_per_index) == 2:
@@ -2378,6 +2427,33 @@ def _unpack_trit5_gpu(data_u8: torch.Tensor, n: int, nb: int) -> torch.Tensor:
     t2 = (v % 3) - 1; v = torch.div(v, 3, rounding_mode="floor")
     t3 = (v % 3) - 1; v = torch.div(v, 3, rounding_mode="floor")
     t4 = (v % 3) - 1
+    return torch.stack((t0, t1, t2, t3, t4), dim=-1).reshape(n, nb, 65)[..., :64].to(torch.int8).contiguous()
+
+
+def _pack_tq1_0_gpu(trits: torch.Tensor) -> torch.Tensor:
+    """Vectorized GPU ``TQ1_0`` 5-trit/byte packer (``[N, nb, 64]`` in ``{-1,0,+1}`` -> ``[N, nb, 13]`` uint8).
+
+    Encodes ``q = t0*81 + t1*27 + t2*9 + t3*3 + t4 in [0, 242]`` via ``b = (q * 256 + 242) // 243``.
+    """
+    n, nb, k_b = int(trits.shape[0]), int(trits.shape[1]), int(trits.shape[2])
+    if k_b != 64:
+        raise ValueError(f"_pack_tq1_0_gpu expects block size 64, got {k_b}")
+    u = (trits.to(torch.int32) + 1).clamp(0, 2)
+    u_pad = torch.nn.functional.pad(u, (0, 1), value=1)
+    p3_desc = _get_pow3_5_desc_gpu(trits.device)
+    q = (u_pad.reshape(n, nb, 13, 5) * p3_desc).sum(dim=-1)
+    packed = torch.div(q * 256 + 242, 243, rounding_mode="floor")
+    return packed.to(torch.uint8).contiguous()
+
+
+def _unpack_tq1_0_gpu(data_u8: torch.Tensor, n: int, nb: int) -> torch.Tensor:
+    """Bit-exact inverse of ``_pack_tq1_0_gpu`` via ``(x * 3) >> 8`` returning ``[N, nb, 64]`` int8 in ``{-1, 0, +1}``."""
+    x = data_u8.reshape(n, nb, 13).to(torch.int32)
+    x = x * 3; t0 = (x >> 8) - 1; x = x & 0xFF
+    x = x * 3; t1 = (x >> 8) - 1; x = x & 0xFF
+    x = x * 3; t2 = (x >> 8) - 1; x = x & 0xFF
+    x = x * 3; t3 = (x >> 8) - 1; x = x & 0xFF
+    x = x * 3; t4 = (x >> 8) - 1
     return torch.stack((t0, t1, t2, t3, t4), dim=-1).reshape(n, nb, 65)[..., :64].to(torch.int8).contiguous()
 
 
@@ -2594,6 +2670,12 @@ def describe_copacked_64x64_layout(
         sparse_k = 0
         scale_fmt = core.scale_fmt
         lut_stream_name: str | None = None
+    elif isinstance(core, MixedRadixPack) and core.storage_packing == "tq1_0":
+        bulk_kind = "tq1_0"
+        bulk_bpr = 13
+        sparse_k = 0
+        scale_fmt = core.scale_fmt
+        lut_stream_name = None
     elif isinstance(core, MixedRadixPack) and core.storage_packing == "bitplane2":
         bulk_kind = "bitplane2"
         bulk_bpr = 16
@@ -2622,6 +2704,11 @@ def describe_copacked_64x64_layout(
         sparse_k = int(core.k_outliers)
         if isinstance(core.bulk, MixedRadixPack) and core.bulk.storage_packing == "trit5":
             bulk_kind = "trit5"
+            bulk_bpr = 13
+            scale_fmt = core.bulk.scale_fmt
+            lut_stream_name = None
+        elif isinstance(core.bulk, MixedRadixPack) and core.bulk.storage_packing == "tq1_0":
+            bulk_kind = "tq1_0"
             bulk_bpr = 13
             scale_fmt = core.bulk.scale_fmt
             lut_stream_name = None
@@ -2937,7 +3024,7 @@ def pack_phase3_sub4_streams(
         out_streams: dict[str, torch.Tensor] | None = None
         out_ordered: tuple[str, ...] = ()
 
-        if isinstance(core, MixedRadixPack) and core.storage_packing in ("trit5", "swar_tans", "bitplane2"):
+        if isinstance(core, MixedRadixPack) and core.storage_packing in ("trit5", "tq1_0", "swar_tans", "bitplane2"):
             if core.scale_fmt != ScaleFmt.BLK64_FP16:
                 raise NotImplementedError(
                     f"TODO: Phase-3 GPU packer requires ScaleFmt.BLK64_FP16 for {core.storage_packing!r}, got {core.scale_fmt!r}"
@@ -2953,6 +3040,9 @@ def pack_phase3_sub4_streams(
             )
             if core.storage_packing == "trit5":
                 out_streams = {"data": _pack_trit5_gpu(trits), "scale": scale_f16}
+                out_ordered = ("data", "scale")
+            elif core.storage_packing == "tq1_0":
+                out_streams = {"data": _pack_tq1_0_gpu(trits), "scale": scale_f16}
                 out_ordered = ("data", "scale")
             elif core.storage_packing == "bitplane2":
                 out_streams = {"data": _pack_bitplane2_gpu(trits), "scale": scale_f16}
@@ -2978,7 +3068,7 @@ def pack_phase3_sub4_streams(
             block_nonzero = wb.abs().amax(dim=-1) > 0.0
             top_amax = top_val.abs().amax(dim=-1)
 
-            if isinstance(core.bulk, MixedRadixPack) and core.bulk.storage_packing in ("trit5", "bitplane2"):
+            if isinstance(core.bulk, MixedRadixPack) and core.bulk.storage_packing in ("trit5", "tq1_0", "bitplane2"):
                 if core.bulk.scale_fmt != ScaleFmt.BLK64_FP16:
                     raise NotImplementedError(
                         f"TODO: Phase-3 {core.bulk.storage_packing}_sparse_outlier requires ScaleFmt.BLK64_FP16, got {core.bulk.scale_fmt!r}"
@@ -3002,7 +3092,12 @@ def pack_phase3_sub4_streams(
                     torch.round(top_val / torch.where(bs_eff > 0.0, bs_eff, torch.ones_like(bs_eff))).clamp(-127.0, 127.0),
                     torch.zeros_like(top_val),
                 ).to(torch.int8).contiguous()
-                bulk_packed = _pack_trit5_gpu(trits) if core.bulk.storage_packing == "trit5" else _pack_bitplane2_gpu(trits)
+                if core.bulk.storage_packing == "trit5":
+                    bulk_packed = _pack_trit5_gpu(trits)
+                elif core.bulk.storage_packing == "tq1_0":
+                    bulk_packed = _pack_tq1_0_gpu(trits)
+                else:
+                    bulk_packed = _pack_bitplane2_gpu(trits)
                 out_streams = {
                     "bulk_data": bulk_packed,
                     "bulk_scale": bulk_scale_f16,
@@ -3162,10 +3257,12 @@ def dequant_phase3_sub4_streams(
     core, ortho_steps = _unwrap_ortho_chain(codec_expr)
 
     with allow_compiler_frontend("sm120_moe_offload.dequant_phase3"):
-        if isinstance(core, MixedRadixPack) and core.storage_packing in ("trit5", "swar_tans", "bitplane2"):
+        if isinstance(core, MixedRadixPack) and core.storage_packing in ("trit5", "tq1_0", "swar_tans", "bitplane2"):
             sc = streams["scale"].contiguous().view(torch.uint8).view(torch.float16).reshape(n, nb).to(torch.float32)
             if core.storage_packing == "trit5":
                 q_i8 = _unpack_trit5_gpu(streams["data"].contiguous().view(torch.uint8), n, nb)
+            elif core.storage_packing == "tq1_0":
+                q_i8 = _unpack_tq1_0_gpu(streams["data"].contiguous().view(torch.uint8), n, nb)
             elif core.storage_packing == "bitplane2":
                 q_i8 = _unpack_bitplane2_gpu(streams["data"].contiguous().view(torch.uint8), n, nb)
             else:
@@ -3182,13 +3279,14 @@ def dequant_phase3_sub4_streams(
             sc = streams["bulk_scale"].contiguous().view(torch.uint8).view(torch.float16).reshape(n, nb).to(torch.float32)
             sp_idx = streams["sp_idx"].contiguous().view(torch.uint8).reshape(n, nb, k_out).to(torch.long)
             sp_val = streams["sp_val"].contiguous().view(torch.uint8).view(torch.int8).reshape(n, nb, k_out)
-            if isinstance(core.bulk, MixedRadixPack) and core.bulk.storage_packing in ("trit5", "bitplane2"):
+            if isinstance(core.bulk, MixedRadixPack) and core.bulk.storage_packing in ("trit5", "tq1_0", "bitplane2"):
                 bulk_u8 = streams["bulk_data"].contiguous().view(torch.uint8)
-                trits = (
-                    _unpack_trit5_gpu(bulk_u8, n, nb)
-                    if core.bulk.storage_packing == "trit5"
-                    else _unpack_bitplane2_gpu(bulk_u8, n, nb)
-                )
+                if core.bulk.storage_packing == "trit5":
+                    trits = _unpack_trit5_gpu(bulk_u8, n, nb)
+                elif core.bulk.storage_packing == "tq1_0":
+                    trits = _unpack_tq1_0_gpu(bulk_u8, n, nb)
+                else:
+                    trits = _unpack_bitplane2_gpu(bulk_u8, n, nb)
                 q_i8 = (trits.to(torch.int32) * _TRIT5_SPARSE_SCALE_MUL).to(torch.int8)
             elif isinstance(core.bulk, StreamLutCode) and int(core.bulk.bits_per_index) == 2:
                 idxs = _unpack_2b_indices_gpu(streams["bulk_data"].contiguous().view(torch.uint8), n, nb)
