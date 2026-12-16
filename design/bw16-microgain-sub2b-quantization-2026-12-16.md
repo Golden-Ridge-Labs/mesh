@@ -6,14 +6,16 @@
 
 ---
 
-## 1. Executive Summary & Design Philosophy
+## 1. Executive Summary & Design Goal
 
-This document specifies our complete sub-4-bit (`1.37–2.30 bpw`) quantization architecture discovered and empirically validated on real `550.85B`-parameter `DeepSeek-V4.1-Flash-1214` silicon.
+This document specifies our current leading sub-4-bit (`1.37–2.30 bpw`) quantization architecture discovered and empirically validated on real `550.85B`-parameter `DeepSeek-V4.1-Flash-1214` silicon.
+
+Our sole design goal is maximizing the **real LLM quality × compressed size × portable decode/prefill speed** Pareto frontier across Blackwell SM 120, Apple Silicon Metal, AMD, and CPU. Multiplies, floats, LUTs, and SMEM are **not forbidden** — we will use any of them whenever they strictly improve the quality/speed/size frontier. Empirically, however, our current winning codec beat LUT, float-scale, and trellis rivals on *both* quality and hardware simplicity at the same time.
 
 The architecture cleanly splits into two halves:
 
-1. **One Minimal, Portable Runtime Codec:** A **100% parallel, zero-multiply, zero-inner-float, zero-LUT, zero-SMEM** integer lattice decoder — **Half-Bit Barnes-Wall `BW_16` (`BW_16 / R_{16}^k BW_{16}`, `k ∈ {2..7}` → `2..7 B / 16W`) + `2-bit {3,4,5,7}` pure-integer shift-add micro-gain + 1 `FP16` epilogue scale per row**.
-   - Decodes in `~4.5` pure integer add/sub/shift ops per weight straight into native signed **`INT6` (`k=2,3`), `INT7` (`k=4,5`), or `INT8` (`k=6,7`, `max |7p| ≤ 112`)**.
+1. **One Minimal, Portable Runtime Codec:** A **100% parallel** integer lattice decoder — **Half-Bit Barnes-Wall `BW_16` (`BW_16 / R_{16}^k BW_{16}`, `k ∈ {2..7}` → `2..7 B / 16W`) + `2-bit {3,4,5,7}` pure-integer shift-add micro-gain + 1 `FP16` epilogue scale per row**.
+   - As an empirical bonus (not an ideological constraint), it happens to need **no multiplies, no inner-loop floats, no LUTs, and no SMEM**: it decodes in `~4.5` pure integer add/sub/shift ops per weight straight into native signed **`INT6` (`k=2,3`), `INT7` (`k=4,5`), or `INT8` (`k=6,7`, `max |7p| ≤ 112`)**.
    - Accumulates the **entire `K=5120` dot product in pure `INT32`** on native `INT8` Tensor Cores (`IMMA` / `dp4a` / Apple Metal `simdgroup_matrix<char>` / ARM `SDOT`) with **zero inner-loop float rescaling barriers** — hitting peak theoretical hardware rooflines for **both memory-bound `M=1` decode and compute-bound `M ≫ 1` prefill / DSpark MTP verification**.
    - Beat even our steelmanned `64D` serial Viterbi `1-Hash SWAR` trellis codec on *both* heavy-tailed `L39 Shared W2` (`-11.1%` KL, `+0.61 dB WIso`) and flat-spectrum `L39 Routed E295 W2` (`-4.5%` KL, `-12.4%` HiEnt-KL, `+0.24 dB WIso`) at identical `2.125 bpw`.
 2. **An Unlimited Offline AOT Mathematical Stack (`0` Extra Runtime Bits, `0` Extra Runtime FLOPs):** Exact cross-block `eb = W_r - q` 1D/2D Kronecker-LDLQ, dynamic `5×med` dual-regime massive-activation-safe Hessians (`H_bal`), architecture-exact non-Euclidean output pullbacks (`G_Fisher`, `G_Margin`, `G_{DSpark}`, `G_{q,h}^{Attn}`, SwiGLU PSD Schur-Hadamard `G_1/G_3`, real per-group `wo_a H_oa/G_oa`), zero-remap coupled 3-matrix hidden-neuron permutation water-filling (`P W1, P W3, W2 P^T`), zero-bit variance-preserving scales (`VP-Scale`), and global `550.85B` bit allocation anchored by the `1.32%` non-routed lever and OOD-floored expert policy `[O+]`.
