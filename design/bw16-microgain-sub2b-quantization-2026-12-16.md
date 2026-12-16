@@ -276,7 +276,28 @@ $$H_{\text{bal}} = (1 - w_{\text{bos}})\,H_{\text{clean}} + w_{\text{bos}}\,\fra
 
 ---
 
-## 5. Architecture-Exact Non-Euclidean Pullbacks & Zero-Cost Gauges
+## 5. Transformer Architecture Exploitation: Non-Euclidean Pullbacks, Symmetries, & Gauges
+
+### 5.0 Architectural Thesis: Why Matrix Quantization Alone Leaves Most of the Win on the Table
+A central quantitative finding of our 40-layer (`550.85B`) campaign (§7) is that **more than half of our total end-to-end KL reduction comes from exploiting the Transformer architecture itself**, not just from replacing `INT2` with a better lattice codec:
+- **Pure inner-codec jump** (`Mode A` `INT2` → `Mode B` uniform `BW_16 + 2b`, identical `2.125 bpw`): E2E KL drops `0.7948 → 0.5098` (**`-35.9%`**).
+- **Transformer-architecture exploitation** (`Mode B` uniform → `Mode C3mat`, identical `2.120 bpw`): E2E KL drops an *additional* **`-58.7%`** (`0.5098 → 0.2103`), E2E PPL drops `3.0379 → 2.3855`, and Exact-6 routing jumps `24.7% → 41.8%`.
+
+Generic weight quantizers treat each linear layer $W_\ell \in \mathbb{R}^{M \times K}$ as an isolated Euclidean matrix under $\|W - \hat{W}\|_F^2$ or 1D input error $\|(W - \hat{W})X\|_F^2$. Our design explicitly exploits **two layers of Transformer structure** — every one of them adding **zero extra runtime FLOPs or control flow**:
+
+1. **General Modern Transformer Architecture Properties (Portable Across Llama, Qwen, DeepSeek, Mistral):**
+   - **Pre-`RMSNorm` & Softmax Output Invariance (§5.1):** `RMSNorm` kills radial perturbations along $u_t$ via $J_{\text{RMS}}(h_t) = \frac{1}{r_t}(I - \frac{u_t u_t^\top}{d})$, and softmax is invariant to constant logit shifts and weighted by Fisher curvature $F(p_t) = \operatorname{diag}(p_t) - p_t p_t^\top$. Pulling this Jacobian back into `W2` steers quantization error into radial/dead-token directions (`-38.1%` KL where Euclidean `W_head^T W_head` hurt `+8.4%`).
+   - **Convex Softmax Partition-Function Variance Contraction (§5.1):** Because $\log\sum_v e^{z_v}$ is convex, MMSE/LDLQ's systematic logit variance contraction ($\Delta\operatorname{Var} < 0$) biases probabilities even on strictly unseen tokens; zero-bit per-row `VP-Scale η_v` fused into `row_scale` restores exact logit variance (`-79.7%` unseen `ΔNLL`).
+   - **Attention-Sink `<BOS>` & Delimiter Massive Activations (§4.2):** Transformers concentrate `13.5M×` power into `<BOS>`/`pos=1` attention sinks (`RMS = 9,489` at `L36`) and `281×` into mid-sequence delimiters; dynamic `5×med` filtering + `2%` unit-norm `H_bal` prevents `<0.2%` of spike tokens from hijacking `>90%` of non-RMSNormed Hessians (`W2`, `wo_a`, `wo_b`, `DSpark`).
+   - **SwiGLU Multiplicative Gate & Hidden-Neuron Permutation Symmetry (§5.5):** Inside $W_2(\operatorname{SiLU}(W_1 x) \odot W_3 x)$, any permutation $P$ cancels identically (`(P W1, P W3, W2 P^T)`), enabling zero-remap static contiguous K-slab water-filling (`[576 @ k+1 | 1152 @ k | 576 @ k-1]`) with zero permutation table and zero runtime shuffle; pulling $G_{\text{out}}$ back through the Hadamard product gives exact PSD metrics $G_1, G_3$ (`-67%` Shared / `-51%` Routed 3-matrix KL); diagonal scaling invariance `(α_j W3_j, W2_j / α_j)` equalizes heavy Shared-expert neuron spreads (`B14`).
+   - **`RMSNorm`-Commuting Orthogonal Symmetry (§5.4):** Because $\operatorname{RMSNorm}(Ux) = U\operatorname{RMSNorm}(x)$ for any $U \in O(d)$, folding `q_norm` scale $\gamma_q$ and applying random orthogonal delocalization $U_{\text{deloc}} \in O(1280)$ removes intra-block outliers at zero runtime cost.
+   - **Depth-Wise Compounding & Energy Asymmetry (§5.5, §6.1):** Early layers (`L00–L14`) are attention/shared dominated while late layers (`L18–L38`) are FFN/routed dominated (`RoutedShare` rises `10×–34×`), exploited by zero-sum `LAYER_DELTA_K` and sequential trajectory compensation (`QT-K-LDLQ`) so layer $\ell$ cancels errors inherited from layers $0..\ell-1$.
+
+2. **DeepSeek-V4.1-Specific Architectural Properties:**
+   - **`1.32%` Always-Active Backbone Lever + `500×` MoE Routing Power Law (§1.2, §6.2):** Protecting the `7.28B` always-active non-routed matrices (`MLA`, `Shared`, `KV`, `LM-Head`, `DSpark`) at `k=6/7` costs `+0.013–0.020 bpw` globally while eliminating `92%–99%` of early-layer error; OOD-floored `[O+]` allocation + Empirical-Bayes routed Hessians (`EB-H_e`) exploit the `500×` expert routing skew without starving cold/OOD experts.
+   - **`sqrtsoftplus` Top-6 Router Margin Boundary (§5.2):** Pulling back the exact pairwise Top-6 vs. Next-6 `sqrtsoftplus` margin Jacobian (`G_Margin`, `96.4%` orthogonal to `G_Fisher`) protects downstream routing decisions from quantization noise (`Exact-6` `71.6% → 87.7%` under `3×` drift).
+   - **Sparse MLA `V = K = kv` + Split `wo_a / wo_b` + Shared Multi-Layer `kv_source` (§5.4):** Exploits `V = K = kv` + inverse RoPE to build exact per-head Attention-Softmax Fisher $G_{q,h}^{\text{Attn}}$ (`12.1×` across 64 heads → `-58.5%` `AttnKL`), captures the real un-normed `[B,S,8,4096]` tensor between `wo_a` and `wo_b` (`+5.64` to `+11.71 dB`), and respects multi-layer `kv_source` (`L2, L8, L14, L20`) isotropy.
+   - **`mHC` 4-Stream Residual Highway & `DSpark mtp.0` Speculative Draft Head (§5.3):** Rademacher VJP backprop reveals Stream #3 carries `77.4%` of final logit-KL curvature and `G_{DSpark}` is `95.9%` orthogonal to `LM-Head` KL — jointly protecting both yields `+10.89 dB` `DSpark KV`.
 
 ### 5.1 `L39` & Full `129,280 × 5,120 LM-Head` (`B11, B13, B16, B24, B30`)
 1. **Exact Pre-RMSNorm Softmax Fisher (`G_Fisher`):**
@@ -431,7 +452,9 @@ For any matrix $W \in \mathbb{R}^{M \times K}$ (or static K-slab of a `PermWF` e
 
 ---
 
-## 9. Honest Novelty & Literature Comparison
+## 9. Honest Novelty, Baseline Architectural Comparison, & Open Frontier
+
+### 9.1 Novelty Taxonomy vs. Prior Literature
 
 | Tier | Contribution | Relation to Prior Published Work |
 |---|---|---|
@@ -443,6 +466,28 @@ For any matrix $W \in \mathbb{R}^{M \times K}$ (or static K-slab of a `PermWF` e
 | **Genuinely Novel (Reserve)** | Joint spin-glass dual-basis Kerdock MUB `1-Bit` (`W ≈ s(B_1 H_1 + r B_2 H_2)`) | Zero-LUT pure `±1` two-MUB interference operator (`BMMA` option). |
 | **Novel Extensions** | Trust-region `2D Kronecker-LDLQ` + batched `S L_g S^{-1}` + PSD SwiGLU `G_1/G_3`; Pre-RMSNorm `G_Fisher` + damped `+1e-2` `LM-Head` WF; safe delta-shrinkage `QT-K-LDLQ` & shrunk `H2_e`; `1.32%` lever + OOD-floored `[O+]` | Extends `KronQ`/`YAQA`, K-FAC/Fisher PTQ, `GPTAQ`/`QEP`, and `Unsloth Dynamic` with spectral trust-region stabilization, 40L telemetry, and OOD-improving priors. |
 | **Established Foundations** | `BENT_FWHT64`, 1D `LDLQ`/`GPTQ`, `RMSNorm`-commuting `O(d)` & bilinear gauges, classical water-filling | `QuIP#`/`QuaRot`/`SpinQuant`/`FlatQuant`/`GPTQ`/`ExLlamaV3`, retained where silicon proved them optimal (`BENT_FWHT64` = `97.5%` of AM-GM). |
+
+### 9.2 Transformer Architecture Exploitation: Comparison vs. `llama.cpp` & `ExLlamaV3`
+
+| Architectural Property | `llama.cpp UD-IQ2_XXS` (`~167 GB`) | `ExLlamaV3 2.25b` (`158.9 GB`) | Our `BW_16` Stack (`146.0 / 158.1 GB`) |
+|---|---|---|---|
+| **Protect `1.32%` non-routed backbone** | **Yes** (Unsloth Dynamic `Q4_K/Q6_K/Q8_0` heuristics) | **Yes** (higher bpw on `LM-Head`, attention, early tensors) | **Yes** (`k=6/7` + `FP8` `LM-Head` in `C3matEXL3` + zero-sum depth schedule) |
+| **Input activation curvature (`H`)** | Diagonal only (`imatrix` $\mathbb{E}[x_j^2]$) | Full 1D `H` (`LDLQ` Cholesky) | Full 1D `H` + **2D `G ⊗ H`** (block-Schur Kronecker-LDLQ) |
+| **Incoherence / `RMSNorm` rotation** | No | Yes (Hadamard) | Yes (`BENT_FWHT64` + `Deloc O(1280)`) |
+| **Sequential layer trajectory** | No | Yes (sequential $\hat{X}$ prop.) | Yes (regularized delta-shrinkage `QT-K-LDLQ` + safe `H_xf_mix`) |
+| **Massive-activation `H_bal` (`5×med`)** | No | No | **Yes** (`13.5M×` `<BOS>` & delimiter separation) |
+| **Pre-RMSNorm Softmax `G_Fisher` & `VP-Scale`** | No | No | **Yes** (`-38.1%` `L39` KL, `-79.7%` unseen `ΔNLL`) |
+| **Router `G_Margin`, MLA `G_{q,h}^{Attn}`, `mHC`/`DSpark` VJP** | No | No | **Yes** (joint orthogonal-subspace protection) |
+| **SwiGLU 2D `(G_1, G_3)` + zero-remap 3-matrix `PermWF`** | No | No | **Yes** (`-67%` Shared / `-51%` Routed 3-matrix KL) |
+| **Empirical-Bayes `EB-H_e` + OOD-floored `[O+]`** | No | No | **Yes** (`-11.9%` routed KL, `+0.74–1.08 dB` OOD) |
+| **Inner VQ codec** | 8D `E_8` LUT (`IQ2_XXS`) | 16-state serial `QTIP` trellis | 16D parallel `BW_16` + `2b {3,4,5,7}` (`4×4` Kronecker tile) |
+
+### 9.3 Unexploited Transformer-Architecture Frontier (Future R&D)
+Four Transformer-specific degrees of freedom remain untapped by this design and are the clearest candidates for future gains beyond `Tier-4v4`:
+1. **Multi-layer block residual cancellation:** Jointly optimizing adjacent residual blocks (e.g., `L37+L38+L39` together) so skip-connected errors cancel directly across layers rather than strictly one layer at a time.
+2. **RoPE-commuting `2×2` block-diagonal `Q ↔ K` frequency gauges & `wo_a/wo_b` `GL(1024)`:** Exploiting `SO(2)`-commuting per-pair scaling inside RoPE attention and activating `GL(1024)` (`+2.08 dB` at `2.125b`) if `wo_a/wo_b` are ever compressed below `k=6`.
+3. **Activation & shared `kv_source` KV-cache co-quantization:** Jointly optimizing `compressor.wkv` (`L2/8/14/20`) with a sub-FP16 KV-cache format (all current work keeps activations and KV in FP16/BF16).
+4. **Input-embedding ↔ `LM-Head` & `Engram` (`L1, L14`) coupling:** Exploiting shared vocabulary geometry between `embed_tokens` and `LM-Head`, and lexical residual energy injected by `Engram` tables into adjacent MoE layers.
 
 ---
 
