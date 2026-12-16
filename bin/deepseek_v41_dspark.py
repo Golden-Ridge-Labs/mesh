@@ -91,6 +91,7 @@ from mesh_compiler.sm120_jit_codegen import (
 )
 from mesh_compiler.sm120_moe_offload import (
     AotFlatExpertArchive,
+    Fwht64BasisKind,
     GpuMoESlabInfo,
     SEPARATE_STREAMS_LAYOUT_ID,
     _ALIGN_BYTES,
@@ -104,6 +105,8 @@ from mesh_compiler.sm120_moe_offload import (
     _mxfp4_layout_digest,
     _probe_sub4_slot_layout,
     decode_mxfp4_tensor,
+    extract_codec_fwht64_mask,
+    normalize_fwht64_basis,
     normalize_sub4_codec_name,
     pack_phase3_sub4_tensor,
     require_sm120_cuda,
@@ -1113,6 +1116,7 @@ class DSparkSpeculativeEngine:
         mtp_sub4_codec: str,
         mtp_sub4_sparse_k: int,
         mtp_fwht64: bool,
+        mtp_fwht64_basis: Fwht64BasisKind = "rad",
         mtp_sub4_copacked: bool = False,
         mtp_sub4_layout: str | None = None,
         use_blk64_wires: bool = False,
@@ -1159,6 +1163,7 @@ class DSparkSpeculativeEngine:
         self.mtp_sub4_codec: str = str(mtp_sub4_codec)
         self.mtp_sub4_sparse_k: int = int(mtp_sub4_sparse_k)
         self.mtp_fwht64: bool = bool(mtp_fwht64)
+        self.mtp_fwht64_basis: Fwht64BasisKind = normalize_fwht64_basis(mtp_fwht64_basis)
         self.mtp_sub4_copacked: bool = bool(mtp_sub4_copacked)
         self.mtp_sub4_layout: str | None = mtp_sub4_layout
         self.use_blk64_wires: bool = bool(use_blk64_wires and zero_bf16_wire and kv_cache_mode == "nvfp4")
@@ -2168,6 +2173,7 @@ class DSparkSpeculativeEngine:
         mtp_sub4_codec: str = "trit5_sparse_outlier",
         mtp_sub4_sparse_k: int = 2,
         mtp_fwht64: bool = True,
+        mtp_fwht64_basis: Fwht64BasisKind = "rad",
         mtp_copacked: bool | None = None,
         use_blk64_wires: bool | None = None,
         use_fusion_pass: bool | None = None,
@@ -2262,19 +2268,21 @@ class DSparkSpeculativeEngine:
             norm_codec_name = str(mtp_sub4_codec)
             fp4_lut_gpu: torch.Tensor | None = None
             fwht64_mat_gpu: torch.Tensor | None = None
+            eff_mtp_fwht64_basis = normalize_fwht64_basis(mtp_fwht64_basis)
             if mtp_weight_mode == "sm120_sub4":
                 norm_codec_name = normalize_sub4_codec_name(mtp_sub4_codec, sub4_bits=2)
                 sub4_codec_expr = resolve_phase3_sub4_codec_expr(
                     norm_codec_name,
                     sub4_bits=2,
                     use_fwht64=bool(mtp_fwht64),
+                    fwht64_basis=eff_mtp_fwht64_basis,
                     sparse_k=int(mtp_sub4_sparse_k),
                 )
                 with torch.cuda.device(dev):
                     fp4_lut_gpu = torch.tensor(_FP4_E2M1_LUT_VALS, dtype=torch.float32, device=dev)
                     if mtp_fwht64:
                         fwht64_mat_gpu = _get_fwht64_matrix(
-                            dev, int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64, inverse=False
+                            dev, extract_codec_fwht64_mask(sub4_codec_expr), inverse=False
                         )
                     sub4_layout = _probe_sub4_slot_layout(
                         mxfp4_layout,
@@ -2552,6 +2560,7 @@ class DSparkSpeculativeEngine:
             mtp_sub4_codec=norm_codec_name,
             mtp_sub4_sparse_k=mtp_sub4_sparse_k,
             mtp_fwht64=mtp_fwht64,
+            mtp_fwht64_basis=eff_mtp_fwht64_basis,
             mtp_sub4_copacked=bool(sub4_layout.copacked if sub4_layout is not None else False),
             mtp_sub4_layout=(sub4_layout.layout_id if sub4_layout is not None else None),
             use_blk64_wires=eff_blk64,

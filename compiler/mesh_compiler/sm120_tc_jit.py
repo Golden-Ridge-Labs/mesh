@@ -5820,6 +5820,14 @@ def emit_sm120_mxfp8_fused_dual_gemm_cuda(
     )
 
 
+def _fwht64_kernel_tag(eff_fwht64: bool, eff_rad_mask: int) -> str:
+    if not eff_fwht64:
+        return ""
+    def_mask = int(RAD_FWHT64_BASIS.rad_sign_mask) & 0xFFFFFFFFFFFFFFFF
+    m = int(eff_rad_mask) & 0xFFFFFFFFFFFFFFFF
+    return "_fwht64" if m == def_mask else f"_fwht64_m{m & 0xFFFF:04x}"
+
+
 def _peel_sub4_wire_codec(
     weight_codec: CodecExpr,
     *,
@@ -7135,10 +7143,7 @@ def emit_sm120_sub4_i8_gemm_cuda(
     launch_threads = 256 if eff_tma_ws else threads
     has_a_blk_sc = eff_fwht64 or (act_mode == "blk64_i8")
 
-    fwht_tag = ""
-    if eff_fwht64:
-        def_mask = int(RAD_FWHT64_BASIS.rad_sign_mask) & 0xFFFFFFFFFFFFFFFF
-        fwht_tag = "_fwht64" if eff_rad_mask == def_mask else f"_fwht64_m{eff_rad_mask & 0xFFFF:04x}"
+    fwht_tag = _fwht64_kernel_tag(eff_fwht64, eff_rad_mask)
     cop_tag = "_copack" if copacked else ""
     tma_tag = "_tmaws" if eff_tma_ws else ""
     act_tag = "" if act_mode == "i8" else f"_a{act_mode}"
@@ -9452,7 +9457,7 @@ def emit_sm120_moe_fused_w13_swiglu_cuda(
         has_a_blk_sc = eff_fwht64 or is_act_blk64
         cop_tag = "_copack" if copacked else ""
         tma_tag = "_tmaws" if eff_tma_ws else ""
-        codec_label = f"sub4_{weight_codec.label()}" + ("_fwht64" if eff_fwht64 else "") + cop_tag + tma_tag
+        codec_label = f"sub4_{weight_codec.label()}" + _fwht64_kernel_tag(eff_fwht64, eff_rad_mask) + cop_tag + tma_tag
         row_v4 = ebk // 16
         smem_a_v4 = ebm * row_v4
         smem_b_v4 = ebn * row_v4
@@ -10701,7 +10706,7 @@ def emit_sm120_moe_grouped_w13_swiglu_cuda(
         has_a_blk_sc = eff_fwht64 or is_act_blk64
         cop_tag = "_copack" if copacked else ""
         tma_tag = "_tmaws" if eff_tma_ws else ""
-        codec_label = f"sub4_{weight_codec.label()}" + ("_fwht64" if eff_fwht64 else "") + cop_tag + tma_tag
+        codec_label = f"sub4_{weight_codec.label()}" + _fwht64_kernel_tag(eff_fwht64, eff_rad_mask) + cop_tag + tma_tag
         row_v4 = ebk // 16
         smem_a_v4 = row_v4  # single-row broadcast sA!
         smem_b_v4 = ebn * row_v4
@@ -11691,7 +11696,7 @@ def emit_sm120_moe_grouped_w2_reduce_cuda(
         has_a_blk_sc = eff_fwht64 or is_act_blk64
         cop_tag = "_copack" if copacked else ""
         tma_tag = "_tmaws" if eff_tma_ws else ""
-        codec_label = f"sub4_{weight_codec.label()}" + ("_fwht64" if eff_fwht64 else "") + cop_tag + tma_tag
+        codec_label = f"sub4_{weight_codec.label()}" + _fwht64_kernel_tag(eff_fwht64, eff_rad_mask) + cop_tag + tma_tag
         row_v4 = ebk // 16
         smem_a_v4 = row_v4
         smem_b_v4 = ebn * row_v4

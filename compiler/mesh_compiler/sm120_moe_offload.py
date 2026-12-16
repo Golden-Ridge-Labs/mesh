@@ -32,7 +32,7 @@ from typing import Any, Literal
 import torch
 
 from .abi_schema import STREAM_I8_LEVELS, ScaleFmt
-from .basis_gauge_types import IDENTITY_BASIS, OrthoKind, RAD_FWHT64_BASIS
+from .basis_gauge_types import BENT_FWHT64_BASIS, BENT_SIGN_MASK64, IDENTITY_BASIS, OrthoBasis, OrthoKind, RAD_FWHT64_BASIS
 from .codec_algebra import (
     ATOM_INT2,
     ATOM_INT8,
@@ -65,10 +65,18 @@ Sub4CodecKind = Literal[
 ]
 Layer0ProtectMode = Literal["mxfp4_native", "lut3b", "same"]
 Sub4LayoutId = Literal["copacked_64x64_v1", "separate_streams_v1"]
+Fwht64BasisKind = Literal["rad", "bent"]
+SalienceW2ModeKind = Literal["expert_shrunk", "layer_mean"]
 
 COPACKED_64X64_LAYOUT_ID: str = "copacked_64x64_v1"
 SEPARATE_STREAMS_LAYOUT_ID: str = "separate_streams_v1"
 _VALID_SUB4_LAYOUT_IDS: tuple[str, ...] = (COPACKED_64X64_LAYOUT_ID, SEPARATE_STREAMS_LAYOUT_ID)
+_VALID_FWHT64_BASES: tuple[str, ...] = ("rad", "bent")
+_VALID_SALIENCE_W2_MODES: tuple[str, ...] = ("expert_shrunk", "layer_mean")
+DEFAULT_SALIENCE_POWER: float = 0.5
+DEFAULT_SALIENCE_CLAMP: tuple[float, float] = (0.5, 2.0)
+DEFAULT_SALIENCE_W2_MODE: SalienceW2ModeKind = "expert_shrunk"
+DEFAULT_SALIENCE_W2_PRIOR_TOKENS: float = 256.0
 
 _VALID_SUB4_CODECS: tuple[str, ...] = (
     "lut3b",
@@ -2097,21 +2105,72 @@ def _get_stream_lut_gpu(
     return res
 
 
+def normalize_fwht64_basis(fwht64_basis: str | None) -> Fwht64BasisKind:
+    key = "rad" if fwht64_basis is None else str(fwht64_basis).strip().lower()
+    if key not in _VALID_FWHT64_BASES:
+        raise ValueError(f"Unsupported fwht64_basis={fwht64_basis!r}; expected one of {_VALID_FWHT64_BASES}")
+    return key  # type: ignore[return-value]
+
+
+def resolve_fwht64_basis(fwht64_basis: str | None = "rad") -> OrthoBasis:
+    return BENT_FWHT64_BASIS if normalize_fwht64_basis(fwht64_basis) == "bent" else RAD_FWHT64_BASIS
+
+
+def extract_codec_fwht64_mask(expr: CodecExpr) -> int:
+    _, ortho_steps = _unwrap_ortho_chain(expr)
+    return (int(ortho_steps[0][0]) & _MASK64) if ortho_steps else 0
+
+
+def normalize_salience_w2_mode(w2_mode: str | None) -> SalienceW2ModeKind:
+    key = DEFAULT_SALIENCE_W2_MODE if w2_mode is None else str(w2_mode).strip().lower()
+    if key not in _VALID_SALIENCE_W2_MODES:
+        raise ValueError(f"Unsupported salience w2_mode={w2_mode!r}; expected one of {_VALID_SALIENCE_W2_MODES}")
+    return key  # type: ignore[return-value]
+
+
+def parse_salience_clamp(
+    raw: str | Sequence[float] | None,
+) -> tuple[float, float]:
+    if raw is None:
+        return DEFAULT_SALIENCE_CLAMP
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        if len(parts) != 2:
+            raise ValueError(f"salience_clamp string must be 'min,max', got {raw!r}")
+        v_min, v_max = float(parts[0]), float(parts[1])
+    else:
+        vals = list(raw)
+        if len(vals) != 2:
+            raise ValueError(f"salience_clamp must have 2 elements (min, max), got {raw!r}")
+        v_min, v_max = float(vals[0]), float(vals[1])
+    if not (math.isfinite(v_min) and math.isfinite(v_max) and 0.0 < v_min <= v_max):
+        raise ValueError(f"salience_clamp requires 0 < min <= max finite, got {(v_min, v_max)!r}")
+    return (v_min, v_max)
+
+
 def _prepare_salience_blk64(
     salience_d: torch.Tensor | None,
     n: int,
     nb: int,
     device: torch.device,
+    *,
+    salience_power: float = DEFAULT_SALIENCE_POWER,
+    salience_clamp: tuple[float, float] = DEFAULT_SALIENCE_CLAMP,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Validate and reshape post-transform RMS activation salience ``d_j`` to ``(1|N, nb, 64)``.
 
-    Returns ``(d_blk, v_blk)`` where ``d_blk >= 1e-6`` and ``v_blk = d_blk^2 / mean(d_blk^2)``
-    normalized per 64-element block, or ``(None, None)`` when ``salience_d is None``.
+    Returns ``(d_blk, v_blk)`` where ``d_blk >= 1e-6``, ``v_raw = d_blk^(2 * salience_power)``,
+    normalized per 64-element block, clamped to ``salience_clamp``, and re-normalized so
+    ``mean(v_blk) == 1.0``, or ``(None, None)`` when ``salience_d is None``.
     """
     if salience_d is None:
         return None, None
     if not isinstance(salience_d, torch.Tensor):
         raise TypeError(f"salience_d must be a torch.Tensor or None, got {type(salience_d).__name__}")
+    sp = float(salience_power)
+    if not (math.isfinite(sp) and sp >= 0.0):
+        raise ValueError(f"salience_power must be finite and >= 0, got {salience_power!r}")
+    v_min, v_max = parse_salience_clamp(salience_clamp)
     k = nb * 64
     sh = tuple(int(s) for s in salience_d.shape)
     if sh == (k,):
@@ -2128,8 +2187,18 @@ def _prepare_salience_blk64(
             f"expected {(k,)}, {(nb, 64)}, {(n, k)}, or {(n, nb, 64)}"
         )
     d_blk = d_raw.detach().to(device=device, dtype=torch.float32).clamp_min(1e-6)
-    v_raw = (d_blk * d_blk).clamp_min(1e-12)
-    v_blk = v_raw / v_raw.mean(dim=-1, keepdim=True).clamp_min(1e-12)
+    exp_v = 2.0 * sp
+    if exp_v == 0.0:
+        v_raw = torch.ones_like(d_blk)
+    elif exp_v == 1.0:
+        v_raw = d_blk
+    elif exp_v == 2.0:
+        v_raw = (d_blk * d_blk).clamp_min(1e-12)
+    else:
+        v_raw = d_blk.pow(exp_v).clamp_min(1e-12)
+    v_norm = v_raw / v_raw.mean(dim=-1, keepdim=True).clamp_min(1e-12)
+    v_clamped = v_norm.clamp(v_min, v_max)
+    v_blk = v_clamped / v_clamped.mean(dim=-1, keepdim=True).clamp_min(1e-12)
     return d_blk, v_blk
 
 
@@ -2178,10 +2247,12 @@ def resolve_phase3_sub4_codec_expr(
     *,
     sub4_bits: int = 2,
     use_fwht64: bool = True,
+    fwht64_basis: Fwht64BasisKind = "rad",
     sparse_k: int = 2,
 ) -> CodecExpr:
     """Build the canonical SM 120 Phase-3 ``CodecExpr`` matching ``emit_sm120_sub4_i8_gemm_cuda``."""
     name = normalize_sub4_codec_name(sub4_codec, sub4_bits=sub4_bits)
+    basis_kind = normalize_fwht64_basis(fwht64_basis)
     k_sp = int(sparse_k)
     if name in ("trit5_sparse_outlier", "lut2b_sparse_outlier", "bitplane_ternary_sparse_outlier", "tq1_0_sparse_outlier") and not (1 <= k_sp <= 8):
         raise ValueError(f"sparse_k must be in [1, 8] for {name!r}, got {sparse_k}")
@@ -2316,7 +2387,7 @@ def resolve_phase3_sub4_codec_expr(
         raise ValueError(f"Unsupported sub4_codec={name!r}")
 
     if use_fwht64:
-        return OrthoWrap(RAD_FWHT64_BASIS, core)
+        return OrthoWrap(resolve_fwht64_basis(basis_kind), core)
     return core
 
 
@@ -2966,6 +3037,84 @@ def _assemble_aligned_streams_u8(
     return buf, tuple(offsets)
 
 
+def _select_sparse_outliers_ternary_blk64(
+    wb: torch.Tensor,
+    k_out: int,
+    v_blk: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Iterative greedy weighted residual-reduction sparse outlier selector for ternary bulk."""
+    n, nb, _ = wb.shape
+    v_w = v_blk.expand_as(wb)
+    is_bulk = torch.ones((n, nb, 64), dtype=torch.bool, device=wb.device)
+    picked: list[torch.Tensor] = []
+    for _ in range(k_out):
+        bulk_w_cur = torch.where(is_bulk, wb, torch.zeros_like(wb))
+        _, sc_cur = _fit_ternary_blk64(bulk_w_cur, valid_mask=is_bulk, salience_v=v_blk)
+        sc_u = sc_cur.unsqueeze(-1)
+        q_cur = torch.where(
+            sc_u > 0.0,
+            torch.where(wb >= 0.5 * sc_u, sc_u, torch.where(wb <= -0.5 * sc_u, -sc_u, torch.zeros_like(wb))),
+            torch.zeros_like(wb),
+        )
+        err = v_w * (wb - q_cur).pow(2)
+        err = torch.where(is_bulk, err, torch.full_like(err, -1.0))
+        idx_1 = err.argmax(dim=-1, keepdim=True)
+        picked.append(idx_1)
+        is_bulk.scatter_(dim=-1, index=idx_1, value=False)
+    top_idx = torch.cat(picked, dim=-1)
+    top_val = torch.gather(wb, dim=-1, index=top_idx)
+    return top_idx, top_val, is_bulk
+
+
+def _fit_lut2b_sparse_scale_blk64(
+    wb: torch.Tensor,
+    is_bulk: torch.Tensor,
+    v_w: torch.Tensor,
+    lut_f32: torch.Tensor,
+    mids_f32: torch.Tensor,
+    max_lvl: float,
+    *,
+    n_iters: int = 3,
+) -> torch.Tensor:
+    v_bulk = torch.where(is_bulk, v_w, torch.zeros_like(v_w))
+    v_bulk_sum = v_bulk.sum(dim=-1).clamp_min(1e-12)
+    bulk_rms = ((v_bulk * wb.pow(2)).sum(dim=-1) / v_bulk_sum).sqrt()
+    sc_unit = (bulk_rms * (1.5104 / max_lvl)).clamp_min(1e-7)
+    for _ in range(n_iters):
+        q_all = lut_f32[torch.bucketize(wb / sc_unit.unsqueeze(-1), mids_f32)]
+        den = (v_bulk * q_all.pow(2)).sum(dim=-1)
+        num = (v_bulk * wb * q_all).sum(dim=-1)
+        sc_unit = torch.where((den > 0.0) & (num > 0.0), num / den.clamp_min(1e-18), sc_unit).clamp_min(1e-7)
+    return sc_unit
+
+
+def _select_sparse_outliers_lut2b_blk64(
+    wb: torch.Tensor,
+    k_out: int,
+    v_blk: torch.Tensor,
+    lut_f32: torch.Tensor,
+    mids_f32: torch.Tensor,
+    max_lvl: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Iterative greedy weighted residual-reduction sparse outlier selector for lut2b bulk."""
+    n, nb, _ = wb.shape
+    v_w = v_blk.expand_as(wb)
+    is_bulk = torch.ones((n, nb, 64), dtype=torch.bool, device=wb.device)
+    picked: list[torch.Tensor] = []
+    for _ in range(k_out):
+        sc_unit = _fit_lut2b_sparse_scale_blk64(wb, is_bulk, v_w, lut_f32, mids_f32, max_lvl, n_iters=3)
+        sc_u = sc_unit.unsqueeze(-1)
+        q_cur = lut_f32[torch.bucketize(wb / sc_u, mids_f32)] * sc_u
+        err = v_w * (wb - q_cur).pow(2)
+        err = torch.where(is_bulk, err, torch.full_like(err, -1.0))
+        idx_1 = err.argmax(dim=-1, keepdim=True)
+        picked.append(idx_1)
+        is_bulk.scatter_(dim=-1, index=idx_1, value=False)
+    top_idx = torch.cat(picked, dim=-1)
+    top_val = torch.gather(wb, dim=-1, index=top_idx)
+    return top_idx, top_val, is_bulk
+
+
 def pack_phase3_sub4_streams(
     w_f32: torch.Tensor,
     codec_expr: CodecExpr,
@@ -2973,15 +3122,20 @@ def pack_phase3_sub4_streams(
     fwht64_mat: torch.Tensor | None = None,
     copacked: bool = False,
     salience_d: torch.Tensor | None = None,
+    salience_power: float = DEFAULT_SALIENCE_POWER,
+    salience_clamp: tuple[float, float] = DEFAULT_SALIENCE_CLAMP,
 ) -> tuple[dict[str, torch.Tensor], tuple[str, ...]]:
     """Fast GPU packer for all SM 120 Phase-3 sub-4-bit codecs returning ``(stream_dict, ordered_names)``.
 
     Optional ``salience_d`` supplies positive post-transform RMS activation magnitudes
     ``d_j = sqrt(E[x_tilde_j^2])`` (shape ``[K]``, ``[nb, 64]``, ``[N, K]``, or ``[N, nb, 64]``)
     in the post-transform basis (post-``FWHT64`` when ``codec_expr`` carries ``OrthoWrap``):
-      - Sparse outlier selection scores each weight by ``|W_blk| * d_blk`` (``|W_blk|`` when ``None``).
-      - Ternary codecs (``trit5*``, ``bitplane_ternary*``, ``swar_tans_mr2x2``) solve the globally
-        optimal closed-form weighted objective ``min sum_j v_j (r_j - alpha q_j)^2`` with ``v_j = d_j^2``.
+      - Per-block weights ``v_j`` are formed via ``d_j^(2 * salience_power)``, normalized, clamped
+        to ``salience_clamp``, and re-normalized to unit mean.
+      - Sparse outlier selection uses iterative greedy weighted residual reduction
+        ``err_j = v_j * (w_j - q_bulk_j)^2`` (preserving exact ``|w_j|`` top-k when ``salience_d=None``).
+      - Ternary codecs (``trit5*``, ``bitplane_ternary*``, ``tq1_0*``, ``swar_tans_mr2x2``) solve
+        the globally optimal closed-form weighted objective ``min sum_j v_j (r_j - alpha q_j)^2``.
       - Fixed-codebook LUT codecs (``lut2b_sparse_outlier``, ``lut2b``, ``lut3b``) solve weighted
         least-squares scales ``alpha* = sum(v r q) / sum(v q^2)`` over 3 Lloyd-Max iterations.
 
@@ -2998,7 +3152,7 @@ def pack_phase3_sub4_streams(
         ``bulk_scale [N, nb] f16``, ``sp_idx [N, nb, k] u8``, ``sp_val [N, nb, k] i8`` (overwrite).
 
     When ``copacked=True``, emits pinned K-tile-major ``copacked_64x64_v1`` (``("copack",)`` for
-    ``trit5*`` / ``bitplane_ternary*``, ``("copack", "bulk_lut")`` for ``lut2b_sparse_outlier``,
+    ``trit5*`` / ``bitplane_ternary*`` / ``tq1_0*``, ``("copack", "bulk_lut")`` for ``lut2b_sparse_outlier``,
     ``("copack", "lut")`` for ``lut3b``/``lut2b``) with zero intra-tile padding and exact
     ``2.375 bpw`` for ``trit5_sparse_outlier(k=2)`` / ``2.75 bpw`` for ``bitplane_ternary_sparse_outlier(k=2)``.
     """
@@ -3015,12 +3169,20 @@ def pack_phase3_sub4_streams(
     with allow_compiler_frontend("sm120_moe_offload.pack_phase3_sub4"):
         w_work = w_f32.detach().to(torch.float32).contiguous()
         for idx_o, (rad_mask, tr_inv) in enumerate(ortho_steps):
-            use_mat = fwht64_mat if (idx_o == 0 and not tr_inv and rad_mask == (int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64)) else None
+            cached_m = _FWHT64_MAT_CACHE.get((_dev_cache_key(w_work.device), rad_mask & _MASK64, bool(tr_inv)))
+            use_mat = fwht64_mat if (idx_o == 0 and fwht64_mat is not None and fwht64_mat is cached_m) else None
             w_work = fwht64_rademacher_gpu(w_work, rad_sign_mask=rad_mask, inverse=tr_inv, mat=use_mat)
 
         f16_max = float(torch.finfo(torch.float16).max)
         wb = w_work.reshape(n, nb, 64)
-        d_blk, v_blk = _prepare_salience_blk64(salience_d, n, nb, wb.device)
+        _, v_blk = _prepare_salience_blk64(
+            salience_d,
+            n,
+            nb,
+            wb.device,
+            salience_power=salience_power,
+            salience_clamp=salience_clamp,
+        )
         out_streams: dict[str, torch.Tensor] | None = None
         out_ordered: tuple[str, ...] = ()
 
@@ -3060,19 +3222,21 @@ def pack_phase3_sub4_streams(
             and core.outlier.kind == ATOM_INT8.kind
         ):
             k_out = int(core.k_outliers)
-            outlier_score = (wb.abs() * d_blk) if d_blk is not None else wb.abs()
-            top_idx = torch.topk(outlier_score, k=k_out, dim=-1, largest=True, sorted=True).indices
-            top_val = torch.gather(wb, dim=-1, index=top_idx)
-            is_bulk = torch.ones((n, nb, 64), dtype=torch.bool, device=wb.device)
-            is_bulk.scatter_(dim=-1, index=top_idx, value=False)
             block_nonzero = wb.abs().amax(dim=-1) > 0.0
-            top_amax = top_val.abs().amax(dim=-1)
 
             if isinstance(core.bulk, MixedRadixPack) and core.bulk.storage_packing in ("trit5", "tq1_0", "bitplane2"):
                 if core.bulk.scale_fmt != ScaleFmt.BLK64_FP16:
                     raise NotImplementedError(
                         f"TODO: Phase-3 {core.bulk.storage_packing}_sparse_outlier requires ScaleFmt.BLK64_FP16, got {core.bulk.scale_fmt!r}"
                     )
+                if v_blk is not None:
+                    top_idx, top_val, is_bulk = _select_sparse_outliers_ternary_blk64(wb, k_out, v_blk)
+                else:
+                    top_idx = torch.topk(wb.abs(), k=k_out, dim=-1, largest=True, sorted=True).indices
+                    top_val = torch.gather(wb, dim=-1, index=top_idx)
+                    is_bulk = torch.ones((n, nb, 64), dtype=torch.bool, device=wb.device)
+                    is_bulk.scatter_(dim=-1, index=top_idx, value=False)
+                top_amax = top_val.abs().amax(dim=-1)
                 bulk_w = wb.clone().scatter_(dim=-1, index=top_idx, value=0.0)
                 _, sc_bulk_f32 = _fit_ternary_blk64(bulk_w, valid_mask=is_bulk, salience_v=v_blk)
                 unit_sc = torch.maximum(sc_bulk_f32 / float(_TRIT5_SPARSE_SCALE_MUL), top_amax / 127.0)
@@ -3108,17 +3272,19 @@ def pack_phase3_sub4_streams(
 
             elif isinstance(core.bulk, StreamLutCode) and int(core.bulk.bits_per_index) == 2 and core.bulk.scale_fmt == ScaleFmt.BLK64_FP16:
                 lut_i8, lut_f32, mids_f32 = _get_lut2b_sparse_gpu(wb.device)
-                v_w = v_blk.expand_as(wb) if v_blk is not None else torch.ones_like(wb)
-                v_bulk = torch.where(is_bulk, v_w, torch.zeros_like(v_w))
-                v_bulk_sum = v_bulk.sum(dim=-1).clamp_min(1e-12)
-                bulk_rms = ((v_bulk * wb.pow(2)).sum(dim=-1) / v_bulk_sum).sqrt()
                 max_lvl = float(max(abs(x) for x in _LUT2B_SPARSE_LEVELS))
-                sc_unit = (bulk_rms * (1.5104 / max_lvl)).clamp_min(1e-7)
-                for _ in range(3):
-                    q_all = lut_f32[torch.bucketize(wb / sc_unit.unsqueeze(-1), mids_f32)]
-                    den = (v_bulk * q_all.pow(2)).sum(dim=-1)
-                    num = (v_bulk * wb * q_all).sum(dim=-1)
-                    sc_unit = torch.where((den > 0.0) & (num > 0.0), num / den.clamp_min(1e-18), sc_unit).clamp_min(1e-7)
+                v_w = v_blk.expand_as(wb) if v_blk is not None else torch.ones_like(wb)
+                if v_blk is not None:
+                    top_idx, top_val, is_bulk = _select_sparse_outliers_lut2b_blk64(
+                        wb, k_out, v_blk, lut_f32, mids_f32, max_lvl
+                    )
+                else:
+                    top_idx = torch.topk(wb.abs(), k=k_out, dim=-1, largest=True, sorted=True).indices
+                    top_val = torch.gather(wb, dim=-1, index=top_idx)
+                    is_bulk = torch.ones((n, nb, 64), dtype=torch.bool, device=wb.device)
+                    is_bulk.scatter_(dim=-1, index=top_idx, value=False)
+                top_amax = top_val.abs().amax(dim=-1)
+                sc_unit = _fit_lut2b_sparse_scale_blk64(wb, is_bulk, v_w, lut_f32, mids_f32, max_lvl, n_iters=3)
                 sc_unit = torch.maximum(sc_unit, top_amax / 127.0)
                 bulk_scale_f16 = torch.where(
                     block_nonzero, sc_unit.clamp(1e-7, f16_max), torch.zeros_like(sc_unit)
@@ -3218,6 +3384,8 @@ def pack_phase3_sub4_tensor(
     fwht64_mat: torch.Tensor | None = None,
     copacked: bool | None = None,
     salience_d: torch.Tensor | None = None,
+    salience_power: float = DEFAULT_SALIENCE_POWER,
+    salience_clamp: tuple[float, float] = DEFAULT_SALIENCE_CLAMP,
 ) -> tuple[torch.Tensor, tuple[tuple[str, int, int], ...]]:
     """Pack a 2D weight matrix into a 256B-aligned SM 120 Phase-3 sub-4-bit blob + stream offsets.
 
@@ -3236,6 +3404,8 @@ def pack_phase3_sub4_tensor(
             fwht64_mat=fwht64_mat,
             copacked=eff_copacked,
             salience_d=salience_d,
+            salience_power=salience_power,
+            salience_clamp=salience_clamp,
         )
         return _assemble_aligned_streams_u8(streams, ordered, align_bytes=align_bytes, device=w_f32.device)
 
@@ -3308,7 +3478,8 @@ def dequant_phase3_sub4_streams(
         w_hat = w_rot
         for rad_mask, tr_inv in reversed(ortho_steps):
             inv_flag = not tr_inv
-            use_mat = fwht64_mat if (inv_flag and rad_mask == (int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64)) else None
+            cached_m = _FWHT64_MAT_CACHE.get((_dev_cache_key(w_hat.device), rad_mask & _MASK64, bool(inv_flag)))
+            use_mat = fwht64_mat if (fwht64_mat is not None and fwht64_mat is cached_m) else None
             w_hat = fwht64_rademacher_gpu(w_hat, rad_sign_mask=rad_mask, inverse=inv_flag, mat=use_mat)
         return w_hat.contiguous()
 
@@ -3320,6 +3491,8 @@ def measure_phase3_sub4_snr(
     align_bytes: int = _ALIGN_BYTES,
     copacked: bool | None = None,
     salience_d: torch.Tensor | None = None,
+    salience_power: float = DEFAULT_SALIENCE_POWER,
+    salience_clamp: tuple[float, float] = DEFAULT_SALIENCE_CLAMP,
 ) -> dict[str, float]:
     """Pack and bit-exact-dequantize ``w_f32`` with ``codec_expr``, returning realized_bpe, snr_db, rel_rmse, and pack_ms."""
     with allow_compiler_frontend("sm120_moe_offload.measure_phase3_snr"):
@@ -3334,6 +3507,8 @@ def measure_phase3_sub4_snr(
             align_bytes=align_bytes,
             copacked=copacked,
             salience_d=salience_d,
+            salience_power=salience_power,
+            salience_clamp=salience_clamp,
         )
         if wf.device.type == "cuda":
             torch.cuda.synchronize(wf.device)
@@ -3380,6 +3555,10 @@ class MoESalienceTable:
         w13_d: torch.Tensor,
         w2_d: torch.Tensor,
         metadata: Mapping[str, str],
+        w2_count: torch.Tensor | None = None,
+        w2_layer_mean_d: torch.Tensor | None = None,
+        w2_mode: SalienceW2ModeKind = DEFAULT_SALIENCE_W2_MODE,
+        w2_prior_tokens: float = DEFAULT_SALIENCE_W2_PRIOR_TOKENS,
     ) -> None:
         self.path: Path = path
         self.sha256: str = sha256
@@ -3387,12 +3566,30 @@ class MoESalienceTable:
         self.rad_mask: int = int(rad_mask) & _MASK64
         self.w13_d: torch.Tensor = w13_d
         self.w2_d: torch.Tensor = w2_d
+        self.w2_count: torch.Tensor | None = w2_count
+        self.w2_layer_mean_d: torch.Tensor | None = w2_layer_mean_d
         self.metadata: dict[str, str] = dict(metadata)
         self.num_layers: int = int(w13_d.shape[0])
         self.hidden_dim: int = int(w13_d.shape[1])
         self.num_experts: int = int(w2_d.shape[1])
         self.inter_dim: int = int(w2_d.shape[2])
+        self.w2_mode: SalienceW2ModeKind = normalize_salience_w2_mode(w2_mode)
+        prior_req = float(w2_prior_tokens)
+        if not (math.isfinite(prior_req) and prior_req >= 0.0):
+            raise ValueError(f"w2_prior_tokens must be finite and >= 0, got {w2_prior_tokens!r}")
+        raw_stored_prior = self.metadata.get("prior_tokens")
+        if raw_stored_prior is not None and str(raw_stored_prior).strip():
+            stored_prior = float(str(raw_stored_prior).strip())
+        else:
+            stored_prior = 0.0
+        self.stored_prior_tokens: float = max(0.0, stored_prior)
+        self.w2_prior_tokens: float = prior_req
+        if self.w2_mode == "layer_mean" and self.w2_layer_mean_d is None:
+            raise ValueError(
+                f"Salience file {self.path} has no 'w2_layer_mean_d' tensor required for w2_mode='layer_mean'"
+            )
         self._w13_dev_cache: dict[tuple[int, int], torch.Tensor] = {}
+        self._w2_layer_mean_dev_cache: dict[tuple[int, int], torch.Tensor] = {}
         self._lock = threading.Lock()
 
     def validate_layers(self, layers: Sequence[int]) -> None:
@@ -3418,12 +3615,40 @@ class MoESalienceTable:
             self._w13_dev_cache[key] = t
         return t
 
+    def _get_layer_w2_mean_d(self, li: int, device: torch.device) -> torch.Tensor:
+        assert self.w2_layer_mean_d is not None
+        key = (li, _dev_cache_key(device))
+        with self._lock:
+            cached = self._w2_layer_mean_dev_cache.get(key)
+            if cached is not None and cached.device == device:
+                return cached
+        with allow_compiler_frontend("sm120_moe_offload.salience_w2_mean"):
+            t = self.w2_layer_mean_d[li].to(device=device, dtype=torch.float32).contiguous()
+        with self._lock:
+            self._w2_layer_mean_dev_cache[key] = t
+        return t
+
     def get_layer_w2_d(self, layer: int, device: torch.device) -> torch.Tensor:
         li = int(layer)
         if not (0 <= li < self.num_layers):
             raise IndexError(f"Salience layer {li} out of range [0, {self.num_layers})")
+        if self.w2_mode == "layer_mean":
+            mu = self._get_layer_w2_mean_d(li, device)
+            return mu.unsqueeze(0).expand(self.num_experts, self.inter_dim)
         with allow_compiler_frontend("sm120_moe_offload.salience_w2_layer"):
-            return self.w2_d[li].to(device=device, dtype=torch.float32).contiguous()
+            d0 = self.w2_d[li].to(device=device, dtype=torch.float32)
+            if (
+                self.w2_prior_tokens > self.stored_prior_tokens
+                and self.w2_count is not None
+                and self.w2_layer_mean_d is not None
+            ):
+                mu = self._get_layer_w2_mean_d(li, device).unsqueeze(0)
+                c = self.w2_count[li].to(device=device, dtype=torch.float32).clamp_min(0.0).unsqueeze(-1)
+                p0 = self.stored_prior_tokens
+                p1 = self.w2_prior_tokens
+                v_new = ((c + p0) * (d0 * d0) + (p1 - p0) * (mu * mu)) / (c + p1).clamp_min(1.0)
+                return torch.sqrt(v_new.clamp_min(1e-12)).contiguous()
+            return d0.contiguous()
 
     def get_expert_w2_d(self, layer: int, expert_id: int, device: torch.device) -> torch.Tensor:
         li, ei = int(layer), int(expert_id)
@@ -3431,12 +3656,27 @@ class MoESalienceTable:
             raise IndexError(f"Salience layer {li} out of range [0, {self.num_layers})")
         if not (0 <= ei < self.num_experts):
             raise IndexError(f"Salience expert {ei} out of range [0, {self.num_experts})")
+        if self.w2_mode == "layer_mean":
+            return self._get_layer_w2_mean_d(li, device)
         with allow_compiler_frontend("sm120_moe_offload.salience_w2_expert"):
-            return self.w2_d[li, ei].to(device=device, dtype=torch.float32).contiguous()
+            d0 = self.w2_d[li, ei].to(device=device, dtype=torch.float32)
+            if (
+                self.w2_prior_tokens > self.stored_prior_tokens
+                and self.w2_count is not None
+                and self.w2_layer_mean_d is not None
+            ):
+                mu = self._get_layer_w2_mean_d(li, device)
+                c = max(0.0, float(self.w2_count[li, ei].item()))
+                p0 = self.stored_prior_tokens
+                p1 = self.w2_prior_tokens
+                v_new = ((c + p0) * (d0 * d0) + (p1 - p0) * (mu * mu)) / max(1.0, c + p1)
+                return torch.sqrt(v_new.clamp_min(1e-12)).contiguous()
+            return d0.contiguous()
 
     def clear_device_cache(self) -> None:
         with self._lock:
             self._w13_dev_cache.clear()
+            self._w2_layer_mean_dev_cache.clear()
 
 
 def load_moe_salience_table(
@@ -3448,6 +3688,8 @@ def load_moe_salience_table(
     expected_inter_dim: int | None = None,
     expected_num_experts: int | None = None,
     expected_layers: Sequence[int] | None = None,
+    w2_mode: SalienceW2ModeKind = DEFAULT_SALIENCE_W2_MODE,
+    w2_prior_tokens: float = DEFAULT_SALIENCE_W2_PRIOR_TOKENS,
 ) -> MoESalienceTable:
     """Load and strictly validate an offline MoE salience safetensors file (zero silent fallbacks)."""
     from safetensors import safe_open
@@ -3501,6 +3743,8 @@ def load_moe_salience_table(
         with allow_compiler_frontend("sm120_moe_offload.load_salience"):
             w13_raw = sf.get_tensor("w13_d")
             w2_raw = sf.get_tensor("w2_d")
+            w2_count_raw = sf.get_tensor("w2_count") if "w2_count" in keys else None
+            w2_mean_raw = sf.get_tensor("w2_layer_mean_d") if "w2_layer_mean_d" in keys else None
 
     if w13_raw.ndim != 2:
         raise ValueError(f"Salience tensor 'w13_d' in {p} must be 2D [L, H], got {tuple(w13_raw.shape)}")
@@ -3529,6 +3773,8 @@ def load_moe_salience_table(
             f"Salience num_experts mismatch in {p}: file has {n_exp}, expected {int(expected_num_experts)}"
         )
 
+    w2_count_keep: torch.Tensor | None = None
+    w2_mean_keep: torch.Tensor | None = None
     with allow_compiler_frontend("sm120_moe_offload.validate_salience"):
         w13_f32 = w13_raw.to(dtype=torch.float32).contiguous()
         if not bool(torch.isfinite(w13_f32).all().item()):
@@ -3550,6 +3796,30 @@ def load_moe_salience_table(
         if not bool((w2_keep.amax(dim=-1) > 0.0).all().item()):
             raise ValueError(f"Salience tensor 'w2_d' in {p} contains an all-zero expert")
 
+        if w2_count_raw is not None:
+            if tuple(int(s) for s in w2_count_raw.shape) != (n_layers, n_exp):
+                raise ValueError(
+                    f"Salience tensor 'w2_count' in {p} must have shape {(n_layers, n_exp)}, "
+                    f"got {tuple(w2_count_raw.shape)}"
+                )
+            w2_count_keep = w2_count_raw.to(dtype=torch.int64).contiguous()
+            if bool((w2_count_keep < 0).any().item()):
+                raise ValueError(f"Salience tensor 'w2_count' in {p} contains negative counts")
+
+        if w2_mean_raw is not None:
+            if tuple(int(s) for s in w2_mean_raw.shape) != (n_layers, i_dim):
+                raise ValueError(
+                    f"Salience tensor 'w2_layer_mean_d' in {p} must have shape {(n_layers, i_dim)}, "
+                    f"got {tuple(w2_mean_raw.shape)}"
+                )
+            w2_mean_keep = w2_mean_raw.to(dtype=torch.float32).contiguous()
+            if not bool(torch.isfinite(w2_mean_keep).all().item()):
+                raise ValueError(f"Salience tensor 'w2_layer_mean_d' in {p} contains non-finite values")
+            if bool((w2_mean_keep < 0.0).any().item()):
+                raise ValueError(f"Salience tensor 'w2_layer_mean_d' in {p} contains negative values")
+            if not bool((w2_mean_keep.amax(dim=-1) > 0.0).all().item()):
+                raise ValueError(f"Salience tensor 'w2_layer_mean_d' in {p} contains an all-zero layer")
+
     tbl = MoESalienceTable(
         path=p,
         sha256=sha256_hex,
@@ -3558,6 +3828,10 @@ def load_moe_salience_table(
         w13_d=w13_f32,
         w2_d=w2_keep,
         metadata=meta,
+        w2_count=w2_count_keep,
+        w2_layer_mean_d=w2_mean_keep,
+        w2_mode=w2_mode,
+        w2_prior_tokens=w2_prior_tokens,
     )
     if expected_layers is not None:
         tbl.validate_layers(expected_layers)
@@ -3807,11 +4081,12 @@ def _probe_sub4_slot_layout(
         }
     layout_id = COPACKED_64X64_LAYOUT_ID if eff_copacked else SEPARATE_STREAMS_LAYOUT_ID
 
+    rad_mask = extract_codec_fwht64_mask(expr)
     eff_mat = (
         fwht64_mat
         if fwht64_mat is not None
         else (
-            _get_fwht64_matrix(dev, int(RAD_FWHT64_BASIS.rad_sign_mask), inverse=False)
+            _get_fwht64_matrix(dev, rad_mask, inverse=False)
             if uses_fwht64
             else None
         )
@@ -5153,12 +5428,17 @@ class Safetensors1214MoECache:
         sub4_codec: Sub4CodecKind | None = None,
         sub4_codec_expr: CodecExpr | None = None,
         use_fwht64: bool = True,
+        fwht64_basis: Fwht64BasisKind = "rad",
         layer0_mode: Layer0ProtectMode | None = None,
         layer0_protect_bits: int | None = None,
         protected_layers: Sequence[int] = (0,),
         sub4_sparse_k: int = 2,
         copacked: bool | None = None,
         salience_path: str | Path | None = None,
+        salience_power: float = DEFAULT_SALIENCE_POWER,
+        salience_clamp: tuple[float, float] = DEFAULT_SALIENCE_CLAMP,
+        salience_w2_mode: SalienceW2ModeKind = DEFAULT_SALIENCE_W2_MODE,
+        salience_w2_prior_tokens: float = DEFAULT_SALIENCE_W2_PRIOR_TOKENS,
         io_backend: MoEIoBackendKind = "io_uring",
         aot_cache_dir: str | Path | None = None,
         min_vram_slots: int = 1,
@@ -5202,6 +5482,8 @@ class Safetensors1214MoECache:
             self._sub4_layout: _Sub4SlotLayout | None = None
             self._sub4_codec_name: str | None = None
             self._uses_fwht64: bool = False
+            self._fwht64_basis: Fwht64BasisKind = normalize_fwht64_basis(fwht64_basis)
+            self._fwht64_rad_mask: int = 0
             self._copacked_req: bool | None = copacked
             self._sub4_copacked: bool = False
             self._sub4_layout_id: str | None = None
@@ -5215,6 +5497,10 @@ class Safetensors1214MoECache:
             self._protected_layer_set: frozenset[int] = frozenset()
             self._protected_codec_expr: CodecExpr | None = None
             self._salience: MoESalienceTable | None = None
+            self._salience_power: float = float(salience_power)
+            self._salience_clamp: tuple[float, float] = parse_salience_clamp(salience_clamp)
+            self._salience_w2_mode: SalienceW2ModeKind = normalize_salience_w2_mode(salience_w2_mode)
+            self._salience_w2_prior_tokens: float = float(salience_w2_prior_tokens)
 
             if self.weight_mode == "sm120_sub4":
                 if sub4_codec_expr is not None:
@@ -5225,36 +5511,38 @@ class Safetensors1214MoECache:
                         else _infer_sub4_codec_name(expr)
                     )
                     eff_fwht64 = bool(expr.has_hadamard_basis)
+                    eff_rad_mask = extract_codec_fwht64_mask(expr) if eff_fwht64 else 0
+                    if eff_fwht64 and eff_rad_mask == (int(BENT_SIGN_MASK64) & _MASK64):
+                        self._fwht64_basis = "bent"
                 else:
                     codec_name = normalize_sub4_codec_name(sub4_codec, sub4_bits=sub4_bits)
                     expr = resolve_phase3_sub4_codec_expr(
                         codec_name,
                         sub4_bits=sub4_bits,
                         use_fwht64=bool(use_fwht64),
+                        fwht64_basis=self._fwht64_basis,
                         sparse_k=int(sub4_sparse_k),
                     )
                     eff_fwht64 = bool(use_fwht64)
+                    eff_rad_mask = extract_codec_fwht64_mask(expr) if eff_fwht64 else 0
                 self._sub4_codec_name = codec_name
                 self._uses_fwht64 = eff_fwht64
+                self._fwht64_rad_mask = eff_rad_mask
                 if eff_fwht64:
                     self._fwht64_mat_gpu = _get_fwht64_matrix(
-                        self.device, int(RAD_FWHT64_BASIS.rad_sign_mask), inverse=False
+                        self.device, eff_rad_mask, inverse=False
                     )
                 if salience_path is not None:
-                    _, ortho_steps = _unwrap_ortho_chain(expr)
-                    exp_rad_mask = (
-                        int(ortho_steps[0][0]) & _MASK64
-                        if (eff_fwht64 and ortho_steps)
-                        else (int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64 if eff_fwht64 else 0)
-                    )
                     self._salience = load_moe_salience_table(
                         salience_path,
                         expected_fwht64=eff_fwht64,
-                        expected_rad_mask=exp_rad_mask,
+                        expected_rad_mask=eff_rad_mask,
                         expected_hidden_dim=self._mxfp4_layout.w1_shape[1],
                         expected_inter_dim=self._mxfp4_layout.w2_shape[1],
                         expected_num_experts=self._index.num_experts,
                         expected_layers=self._index.layers,
+                        w2_mode=self._salience_w2_mode,
+                        w2_prior_tokens=self._salience_w2_prior_tokens,
                     )
                 self._sub4_layout = self._probe_sub4_layout(
                     expr, codec_name=codec_name, uses_fwht64=eff_fwht64, copacked=copacked
@@ -5272,7 +5560,11 @@ class Safetensors1214MoECache:
                     self._protected_layer_set = frozenset(active_prot)
                     if eff_layer0_mode == "lut3b":
                         self._protected_codec_expr = resolve_phase3_sub4_codec_expr(
-                            "lut3b", sub4_bits=3, use_fwht64=eff_fwht64, sparse_k=int(sub4_sparse_k)
+                            "lut3b",
+                            sub4_bits=3,
+                            use_fwht64=eff_fwht64,
+                            fwht64_basis=self._fwht64_basis,
+                            sparse_k=int(sub4_sparse_k),
                         )
             else:
                 self._slot_bytes = self._mxfp4_layout.slot_bytes
@@ -5356,11 +5648,16 @@ class Safetensors1214MoECache:
                     sub4_codec=child_sub4_codec,
                     sub4_codec_expr=child_sub4_expr,
                     use_fwht64=self._uses_fwht64,
+                    fwht64_basis=self._fwht64_basis,
                     layer0_mode="same",
                     protected_layers=(),
                     sub4_sparse_k=int(sub4_sparse_k),
                     copacked=copacked,
                     salience_path=(salience_path if child_wm == "sm120_sub4" else None),
+                    salience_power=self._salience_power,
+                    salience_clamp=self._salience_clamp,
+                    salience_w2_mode=self._salience_w2_mode,
+                    salience_w2_prior_tokens=self._salience_w2_prior_tokens,
                     io_backend=io_backend,
                     aot_cache_dir=aot_cache_dir,
                     min_vram_slots=min(min_slots_i, prot_exps),
@@ -5490,9 +5787,20 @@ class Safetensors1214MoECache:
                 elif self.weight_mode == "sm120_sub4":
                     assert self._sub4_layout is not None
                     codec_tag = re.sub(r"[^a-zA-Z0-9_.-]+", "_", self._sub4_layout.sub4_codec_name or "custom")
-                    fwht_tag = "fwht64" if self._sub4_layout.uses_fwht64 else "nofwht"
+                    fwht_tag = (
+                        f"fwht64_{self._fwht64_basis}"
+                        if (self._sub4_layout.uses_fwht64 and self._fwht64_basis != "rad")
+                        else ("fwht64" if self._sub4_layout.uses_fwht64 else "nofwht")
+                    )
                     lay_tag = "copack64" if self._sub4_layout.copacked else "sep"
-                    sal_tag = f"_sal_{self._salience.sha256[:12]}" if self._salience is not None else ""
+                    if self._salience is not None:
+                        sal_cfg = (
+                            f"p{self._salience_power:g}_c{self._salience_clamp[0]:g}-{self._salience_clamp[1]:g}"
+                            f"_{self._salience_w2_mode}_pr{self._salience_w2_prior_tokens:g}"
+                        )
+                        sal_tag = f"_sal_{self._salience.sha256[:12]}_{sal_cfg}"
+                    else:
+                        sal_tag = ""
                     self._aot_dir = (
                         aot_root / f"sub4_{codec_tag}_{fwht_tag}_{lay_tag}_{self._sub4_layout.codec_digest_hex[:16]}{sal_tag}"
                     )
@@ -5734,12 +6042,17 @@ class Safetensors1214MoECache:
         sub4_codec: Sub4CodecKind | None = None,
         sub4_codec_expr: CodecExpr | None = None,
         use_fwht64: bool = True,
+        fwht64_basis: Fwht64BasisKind = "rad",
         layer0_mode: Layer0ProtectMode | None = None,
         layer0_protect_bits: int | None = None,
         protected_layers: Sequence[int] = (0,),
         sub4_sparse_k: int = 2,
         copacked: bool | None = None,
         salience_path: str | Path | None = None,
+        salience_power: float = DEFAULT_SALIENCE_POWER,
+        salience_clamp: tuple[float, float] = DEFAULT_SALIENCE_CLAMP,
+        salience_w2_mode: SalienceW2ModeKind = DEFAULT_SALIENCE_W2_MODE,
+        salience_w2_prior_tokens: float = DEFAULT_SALIENCE_W2_PRIOR_TOKENS,
         io_backend: MoEIoBackendKind = "io_uring",
         aot_cache_dir: str | Path | None = None,
         min_vram_slots: int = 1,
@@ -5760,12 +6073,17 @@ class Safetensors1214MoECache:
             sub4_codec=sub4_codec,
             sub4_codec_expr=sub4_codec_expr,
             use_fwht64=use_fwht64,
+            fwht64_basis=fwht64_basis,
             layer0_mode=layer0_mode,
             layer0_protect_bits=layer0_protect_bits,
             protected_layers=protected_layers,
             sub4_sparse_k=sub4_sparse_k,
             copacked=copacked,
             salience_path=salience_path,
+            salience_power=salience_power,
+            salience_clamp=salience_clamp,
+            salience_w2_mode=salience_w2_mode,
+            salience_w2_prior_tokens=salience_w2_prior_tokens,
             io_backend=io_backend,
             aot_cache_dir=aot_cache_dir,
             min_vram_slots=min_vram_slots,
@@ -5853,6 +6171,14 @@ class Safetensors1214MoECache:
     @property
     def uses_fwht64(self) -> bool:
         return self._uses_fwht64
+
+    @property
+    def fwht64_basis(self) -> Fwht64BasisKind:
+        return self._fwht64_basis
+
+    @property
+    def fwht64_rad_mask(self) -> int:
+        return self._fwht64_rad_mask
 
     @property
     def sub4_copacked(self) -> bool:
@@ -6504,6 +6830,8 @@ class Safetensors1214MoECache:
                             fwht64_mat=self._fwht64_mat_gpu,
                             copacked=slay.copacked,
                             salience_d=sal_d,
+                            salience_power=self._salience_power,
+                            salience_clamp=self._salience_clamp,
                         )
                         del w_f32
                         exp_nb = slay.proj_nbytes[proj_nm]
@@ -6968,6 +7296,8 @@ class Safetensors1214MoECache:
                     fwht64_mat=self._fwht64_mat_gpu,
                     copacked=slay.copacked,
                     salience_d=sal_d,
+                    salience_power=self._salience_power,
+                    salience_clamp=self._salience_clamp,
                 )
                 del w_f32
                 exp_nb = slay.proj_nbytes[proj_nm]
@@ -7576,9 +7906,14 @@ __all__ = [
     "COPACKED_64X64_LAYOUT_ID",
     "Copacked64x64TileLayout",
     "DEFAULT_AOT_CACHE_DIR",
+    "DEFAULT_SALIENCE_CLAMP",
+    "DEFAULT_SALIENCE_POWER",
+    "DEFAULT_SALIENCE_W2_MODE",
+    "DEFAULT_SALIENCE_W2_PRIOR_TOKENS",
     "ExpertByteSpan",
     "ExpertMxfp4Views",
     "ExpertSub4Views",
+    "Fwht64BasisKind",
     "GpuMoERoutingResult",
     "GpuMoESlabInfo",
     "GroupedProjStreamSpec",
@@ -7594,6 +7929,7 @@ __all__ = [
     "SM120MoEOffloader",
     "Safetensors1214MoECache",
     "Safetensors1214MoECacheStats",
+    "SalienceW2ModeKind",
     "Sub4CodecKind",
     "Sub4LayoutId",
     "VramExpertCache",
@@ -7602,18 +7938,23 @@ __all__ = [
     "decode_mxfp4_tensor",
     "dequant_phase3_sub4_streams",
     "describe_copacked_64x64_layout",
+    "extract_codec_fwht64_mask",
     "fwht64_rademacher_gpu",
     "load_aot_manifest",
     "load_moe_salience_table",
     "measure_phase3_sub4_snr",
+    "normalize_fwht64_basis",
+    "normalize_salience_w2_mode",
     "normalize_sub4_codec_name",
     "pack_aot_flat_layer_header",
     "pack_phase3_sub4_streams",
     "pack_phase3_sub4_tensor",
     "parse_moe_param_name",
+    "parse_salience_clamp",
     "read_aot_expert_bytes",
     "remap_tile_tasks",
     "require_sm120_cuda",
+    "resolve_fwht64_basis",
     "resolve_phase3_sub4_codec_expr",
     "uncopack_phase3_streams_64x64",
 ]

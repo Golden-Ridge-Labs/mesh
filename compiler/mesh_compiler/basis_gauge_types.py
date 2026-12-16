@@ -88,6 +88,8 @@ class OrthoBasis:
 
 IDENTITY_BASIS = OrthoBasis()
 RAD_FWHT64_BASIS = OrthoBasis(OrthoKind.RADEMACHER_FWHT, -1, 64, 0, None, RAD_SIGN_MASK64, 0.125)
+BENT_SIGN_MASK64: int = 0x8777788878887888
+BENT_FWHT64_BASIS = OrthoBasis(OrthoKind.RADEMACHER_FWHT, -1, 64, 0, None, BENT_SIGN_MASK64, 0.125)
 
 _MONOID_ALIASES = {**MONOID_ALIASES, **{kind.value: kind for kind in MonoidKind}}
 _GAIN_MODE_ALIASES: dict[str, ScanGainMode] = {
@@ -848,7 +850,7 @@ def verify_solved_sync_edges(sync_edges: Sequence[SyncEdge], op_ids: Sequence[st
         seen.add(key)
 
 __all__ = [
-    "AlgebraicFrame", "BasisGaugeCheckReport", "BasisGaugeTypeError", "BasisType",
+    "AlgebraicFrame", "BENT_FWHT64_BASIS", "BENT_SIGN_MASK64", "BasisGaugeCheckReport", "BasisGaugeTypeError", "BasisType",
     "CollectiveAxisPayload", "DiagGauge", "DiagInvGauge", "DiagonalGaugePayload",
     "ENodePayload", "ErrorBudget", "ErrorCertificate", "FWHT64_BASIS_TYPE", "FWHT64_FRAME",
     "FoldMonoidPayload", "Fwht64Basis", "GaugeType", "GenericENodePayload",

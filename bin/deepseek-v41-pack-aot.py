@@ -42,11 +42,17 @@ from mesh_compiler.eager_guard import allow_compiler_frontend
 from mesh_compiler.sm120_moe_offload import (
     COPACKED_64X64_LAYOUT_ID,
     DEFAULT_AOT_CACHE_DIR,
+    DEFAULT_SALIENCE_CLAMP,
+    DEFAULT_SALIENCE_POWER,
+    DEFAULT_SALIENCE_W2_MODE,
+    DEFAULT_SALIENCE_W2_PRIOR_TOKENS,
+    Fwht64BasisKind,
     Layer0ProtectMode,
     MoEIoBackendKind,
     MoESalienceTable,
     MoEWeightMode,
     SEPARATE_STREAMS_LAYOUT_ID,
+    SalienceW2ModeKind,
     Sub4CodecKind,
     _ALIGN_BYTES,
     _AOT_FLAT_FORMAT,
@@ -62,7 +68,9 @@ from mesh_compiler.sm120_moe_offload import (
     _Mxfp4SlotLayout,
     _Safetensors1214ExpertIndex,
     _Sub4SlotLayout,
+    _VALID_FWHT64_BASES,
     _VALID_LAYER0_MODES,
+    _VALID_SALIENCE_W2_MODES,
     _VALID_SUB4_CODECS,
     _align_up,
     _alloc_pinned_u8,
@@ -71,12 +79,17 @@ from mesh_compiler.sm120_moe_offload import (
     _probe_sub4_slot_layout,
     _validate_aot_flat_header_fd,
     decode_mxfp4_tensor,
+    extract_codec_fwht64_mask,
     load_aot_manifest,
     load_moe_salience_table,
+    normalize_fwht64_basis,
+    normalize_salience_w2_mode,
     normalize_sub4_codec_name,
     pack_aot_flat_layer_header,
     pack_phase3_sub4_tensor,
+    parse_salience_clamp,
     require_sm120_cuda,
+    resolve_fwht64_basis,
     resolve_phase3_sub4_codec_expr,
 )
 
@@ -290,6 +303,8 @@ def _pack_single_layer_on_device(
     batch_experts: int,
     verify_sample: int,
     salience_table: MoESalienceTable | None = None,
+    salience_power: float = DEFAULT_SALIENCE_POWER,
+    salience_clamp: tuple[float, float] = DEFAULT_SALIENCE_CLAMP,
 ) -> tuple[dict[str, Any], dict[str, float]]:
     """Pack one full layer (384 main or 128 MTP experts) with double-buffered async read/GPU/write."""
     t0 = time.perf_counter()
@@ -430,7 +445,7 @@ def _pack_single_layer_on_device(
                     pack_stream = torch.cuda.Stream(device=device)
                     fp4_lut_gpu = torch.tensor(_FP4_E2M1_LUT_VALS, dtype=torch.float32, device=device)
                     fwht_mat_gpu = (
-                        _get_fwht64_matrix(device, int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64, inverse=False)
+                        _get_fwht64_matrix(device, extract_codec_fwht64_mask(slay.codec_expr), inverse=False)
                         if slay.uses_fwht64
                         else None
                     )
@@ -506,6 +521,8 @@ def _pack_single_layer_on_device(
                                     fwht64_mat=fwht_mat_gpu,
                                     copacked=slay.copacked,
                                     salience_d=sal_d,
+                                    salience_power=salience_power,
+                                    salience_clamp=salience_clamp,
                                 )
                                 del w_f32
                                 exp_nb = slay.proj_nbytes[proj_nm]
@@ -567,6 +584,8 @@ def _pack_single_layer_on_device(
             data_offset=data_offset,
             sample_eids=sample_eids,
             salience_table=salience_table,
+            salience_power=salience_power,
+            salience_clamp=salience_clamp,
         )
 
     entry = _build_layer_manifest_entry(
@@ -611,13 +630,15 @@ def _verify_packed_samples(
     data_offset: int,
     sample_eids: Sequence[int],
     salience_table: MoESalienceTable | None = None,
+    salience_power: float = DEFAULT_SALIENCE_POWER,
+    salience_clamp: tuple[float, float] = DEFAULT_SALIENCE_CLAMP,
 ) -> None:
     mlay = index.mxfp4_layout
     host_in = _alloc_pinned_u8(mlay.slot_bytes)
     with torch.cuda.device(device), allow_compiler_frontend("deepseek_v41_pack_aot.verify"):
         fp4_lut = torch.tensor(_FP4_E2M1_LUT_VALS, dtype=torch.float32, device=device)
         fwht_mat = (
-            _get_fwht64_matrix(device, int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64, inverse=False)
+            _get_fwht64_matrix(device, extract_codec_fwht64_mask(sub4_layout.codec_expr), inverse=False)
             if (sub4_layout is not None and sub4_layout.uses_fwht64)
             else None
         )
@@ -658,6 +679,8 @@ def _verify_packed_samples(
                             fwht64_mat=fwht_mat,
                             copacked=sub4_layout.copacked,
                             salience_d=sal_d,
+                            salience_power=salience_power,
+                            salience_clamp=salience_clamp,
                         )
                         poff = sub4_layout.proj_offsets[proj_nm]
                         pnb = sub4_layout.proj_nbytes[proj_nm]
@@ -718,6 +741,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Disable FWHT64 orthogonal rotation.",
     )
     p.add_argument(
+        "--fwht64-basis",
+        type=str,
+        choices=list(_VALID_FWHT64_BASES),
+        default="rad",
+        help="FWHT64 sign mask basis when --fwht64 is enabled: 'rad' (legacy) or 'bent' (flat Walsh spectrum) (default: rad).",
+    )
+    p.add_argument(
         "--salience-path",
         type=Path,
         default=None,
@@ -725,6 +755,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Optional offline salience (imatrix) safetensors file produced by deepseek-v41-collect-salience.py; "
             "validates fwht64 & rad_mask metadata against packing flags and records salience_sha256 in manifest.json."
         ),
+    )
+    p.add_argument(
+        "--salience-power",
+        type=float,
+        default=DEFAULT_SALIENCE_POWER,
+        help=f"Damping exponent for salience weights v = d^(2*power) (default: {DEFAULT_SALIENCE_POWER:g}).",
+    )
+    p.add_argument(
+        "--salience-clamp",
+        type=str,
+        default=f"{DEFAULT_SALIENCE_CLAMP[0]:g},{DEFAULT_SALIENCE_CLAMP[1]:g}",
+        help=f"Per-64-block normalized salience weight clamp 'min,max' (default: {DEFAULT_SALIENCE_CLAMP[0]:g},{DEFAULT_SALIENCE_CLAMP[1]:g}).",
+    )
+    p.add_argument(
+        "--salience-w2-mode",
+        type=str,
+        choices=list(_VALID_SALIENCE_W2_MODES),
+        default=DEFAULT_SALIENCE_W2_MODE,
+        help=f"w2 salience pooling mode: 'expert_shrunk' or 'layer_mean' (default: {DEFAULT_SALIENCE_W2_MODE}).",
+    )
+    p.add_argument(
+        "--salience-w2-prior-tokens",
+        type=float,
+        default=DEFAULT_SALIENCE_W2_PRIOR_TOKENS,
+        help=f"Load-time Bayesian shrinkage prior tokens for w2 in expert_shrunk mode (default: {DEFAULT_SALIENCE_W2_PRIOR_TOKENS:g}).",
     )
     p.add_argument(
         "--copacked",
@@ -824,6 +879,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise ValueError(f"Unsupported --layer0-mode {layer0_mode!r}")
     sparse_k = int(args.sub4_sparse_k)
     use_fwht64 = bool(args.fwht64)
+    fwht64_basis: Fwht64BasisKind = normalize_fwht64_basis(args.fwht64_basis)
+    salience_power = float(args.salience_power)
+    salience_clamp = parse_salience_clamp(args.salience_clamp)
+    salience_w2_mode: SalienceW2ModeKind = normalize_salience_w2_mode(args.salience_w2_mode)
+    salience_w2_prior_tokens = float(args.salience_w2_prior_tokens)
     target_layers = _parse_int_spec(args.layers)
     protected_layers = tuple(sorted(_parse_int_spec(args.protected_layers, allow_empty=True)))
     protected_set = frozenset(protected_layers) if layer0_mode != "same" else frozenset()
@@ -850,9 +910,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         mlay = main_index.mxfp4_layout
         mxfp4_dig, mxfp4_dig_hex = _mxfp4_layout_digest(mlay)
 
+        exp_rad_mask = (int(resolve_fwht64_basis(fwht64_basis).rad_sign_mask) & _MASK64) if use_fwht64 else 0
         salience_table: MoESalienceTable | None = None
         if args.salience_path is not None:
-            exp_rad_mask = (int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64) if use_fwht64 else 0
             salience_table = load_moe_salience_table(
                 args.salience_path,
                 expected_fwht64=use_fwht64,
@@ -861,6 +921,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_inter_dim=mlay.w2_shape[1],
                 expected_num_experts=main_index.num_experts,
                 expected_layers=target_layers,
+                w2_mode=salience_w2_mode,
+                w2_prior_tokens=salience_w2_prior_tokens,
             )
         cur_salience_sha256 = salience_table.sha256 if salience_table is not None else None
 
@@ -868,6 +930,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sub4_expr = resolve_phase3_sub4_codec_expr(
             codec_name,
             use_fwht64=use_fwht64,
+            fwht64_basis=fwht64_basis,
             sparse_k=sparse_k,
         )
         sub4_layout = _probe_sub4_slot_layout(
@@ -885,6 +948,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "lut3b",
                 sub4_bits=3,
                 use_fwht64=use_fwht64,
+                fwht64_basis=fwht64_basis,
                 sparse_k=sparse_k,
             )
             prot_sub4_layout = _probe_sub4_slot_layout(
@@ -1110,8 +1174,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             "sub4_codec": codec_name,
             "sub4_sparse_k": sparse_k if "sparse" in codec_name else 0,
             "fwht64": use_fwht64,
+            "fwht64_basis": fwht64_basis if use_fwht64 else "none",
+            "fwht64_rad_mask": f"0x{exp_rad_mask:016x}",
             "salience_path": (str(salience_table.path) if salience_table is not None else None),
             "salience_sha256": cur_salience_sha256,
+            "salience_power": (salience_power if salience_table is not None else None),
+            "salience_clamp": (list(salience_clamp) if salience_table is not None else None),
+            "salience_w2_mode": (salience_w2_mode if salience_table is not None else None),
+            "salience_w2_prior_tokens": (salience_w2_prior_tokens if salience_table is not None else None),
             "layer0_mode": layer0_mode,
             "protected_layers": list(protected_layers),
             "num_layers_total": 40,
@@ -1176,6 +1246,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         batch_experts=int(args.batch_experts),
                         verify_sample=int(args.verify_sample),
                         salience_table=salience_table,
+                        salience_power=salience_power,
+                        salience_clamp=salience_clamp,
                     )
                     tag = f"layer_{lid:02d}" if kind == _AOT_FLAT_KIND_MAIN else f"mtp_{lid:02d}"
                     with manifest_lock:

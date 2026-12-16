@@ -46,6 +46,7 @@ from typing import Any, Literal
 import torch
 
 from .abi_schema import STREAM_I8_LEVELS, ScaleFmt
+from .basis_gauge_types import BENT_SIGN_MASK64
 from .codec_algebra import (
     ATOM_INT8,
     RAD_FWHT64_BASIS,
@@ -59,13 +60,20 @@ from .codec_types import ExecCodomain
 from .eager_guard import allow_compiler_frontend
 from .sm120_moe_offload import (
     AotFlatExpertArchive,
+    DEFAULT_SALIENCE_CLAMP,
+    DEFAULT_SALIENCE_POWER,
+    DEFAULT_SALIENCE_W2_MODE,
+    DEFAULT_SALIENCE_W2_PRIOR_TOKENS,
     ExpertMxfp4Views,
     ExpertSub4Views,
+    Fwht64BasisKind,
     GpuMoERoutingResult,
     GpuMoESlabInfo,
     MoEIoBackendKind,
+    MoESalienceTable,
     MoEWeightMode,
     Mxfp4WeightDtypeKind,
+    SalienceW2ModeKind,
     _ALIGN_BYTES,
     _AOT_SUB4_HEADER_STRUCT,
     _AOT_SUB4_MAGIC,
@@ -73,6 +81,7 @@ from .sm120_moe_offload import (
     _E8M0_DTYPE,
     _EXPERT_1214_PROJS,
     _FP4_E2M1_LUT_VALS,
+    _MASK64,
     _MoEIoUringBackend,
     _MoEPreadBackend,
     _Mxfp4SlotLayout,
@@ -87,8 +96,13 @@ from .sm120_moe_offload import (
     _probe_sub4_slot_layout,
     _resolve_mxfp4_weight_torch_dtype,
     decode_mxfp4_tensor,
+    extract_codec_fwht64_mask,
+    load_moe_salience_table,
+    normalize_fwht64_basis,
+    normalize_salience_w2_mode,
     normalize_sub4_codec_name,
     pack_phase3_sub4_tensor,
+    parse_salience_clamp,
     require_sm120_cuda,
     resolve_phase3_sub4_codec_expr,
 )
@@ -2328,6 +2342,7 @@ def _resolve_remote_sub4_codec(
     *,
     sub4_bits: int = 3,
     use_fwht64: bool = False,
+    fwht64_basis: Fwht64BasisKind = "rad",
     sparse_k: int = 2,
     sub4_codec_expr: CodecExpr | None = None,
 ) -> tuple[str, CodecExpr]:
@@ -2338,6 +2353,7 @@ def _resolve_remote_sub4_codec(
         name,
         sub4_bits=sub4_bits,
         use_fwht64=bool(use_fwht64),
+        fwht64_basis=normalize_fwht64_basis(fwht64_basis),
         sparse_k=int(sparse_k),
     )
     return name, resolved
@@ -2354,8 +2370,17 @@ def _pack_remote_sub4_tensor(
     align_bytes: int = _ALIGN_BYTES,
     fwht64_mat: torch.Tensor | None = None,
     copacked: bool | None = None,
+    salience_d: torch.Tensor | None = None,
+    salience_power: float = DEFAULT_SALIENCE_POWER,
+    salience_clamp: tuple[float, float] = DEFAULT_SALIENCE_CLAMP,
 ) -> tuple[torch.Tensor, tuple[tuple[str, int, int], ...]]:
-    kw: dict[str, Any] = {"align_bytes": align_bytes, "fwht64_mat": fwht64_mat}
+    kw: dict[str, Any] = {
+        "align_bytes": align_bytes,
+        "fwht64_mat": fwht64_mat,
+        "salience_d": salience_d,
+        "salience_power": salience_power,
+        "salience_clamp": salience_clamp,
+    }
     if copacked is not None and _PACK_SUB4_HAS_COPACKED:
         kw["copacked"] = bool(copacked)
     return pack_phase3_sub4_tensor(w_f32, codec_expr, **kw)
@@ -2387,11 +2412,17 @@ class RemoteSafetensorsMoECache:
         sub4_bits: int = 3,
         sub4_codec: Sub4CodecKind | None = None,
         use_fwht64: bool = False,
+        fwht64_basis: Fwht64BasisKind = "rad",
         layer0_mode: Layer0ModeKind = "same",
         protected_layers: Sequence[int] = (0,),
         sub4_sparse_k: int = 2,
         sub4_codec_expr: CodecExpr | None = None,
         copacked: bool | None = None,
+        salience_path: str | Path | None = None,
+        salience_power: float = DEFAULT_SALIENCE_POWER,
+        salience_clamp: tuple[float, float] = DEFAULT_SALIENCE_CLAMP,
+        salience_w2_mode: SalienceW2ModeKind = DEFAULT_SALIENCE_W2_MODE,
+        salience_w2_prior_tokens: float = DEFAULT_SALIENCE_W2_PRIOR_TOKENS,
         aot_cache_dir: str | Path | None = None,
         min_vram_slots: int = 1,
         mxfp4_weight_dtype: Mxfp4WeightDtypeKind = "uint8",
@@ -2415,6 +2446,8 @@ class RemoteSafetensorsMoECache:
         self._is_protected_subpool: bool = bool(_is_protected_subpool)
         self._sub4_codec_name: str | None = None
         self._uses_fwht64: bool = bool(use_fwht64) if weight_mode == "sm120_sub4" else False
+        self._fwht64_basis: Fwht64BasisKind = normalize_fwht64_basis(fwht64_basis)
+        self._fwht64_rad_mask: int = 0
         self._copacked_req: bool | None = copacked
         self._sub4_copacked: bool = False
         self._sub4_layout_id: str | None = None
@@ -2425,6 +2458,11 @@ class RemoteSafetensorsMoECache:
         self._fwht64_mat_gpu: torch.Tensor | None = None
         self._local_flat_aot: AotFlatExpertArchive | None = None
         self._remote_aot_layers: set[int] = set()
+        self._salience: MoESalienceTable | None = None
+        self._salience_power: float = float(salience_power)
+        self._salience_clamp: tuple[float, float] = parse_salience_clamp(salience_clamp)
+        self._salience_w2_mode: SalienceW2ModeKind = normalize_salience_w2_mode(salience_w2_mode)
+        self._salience_w2_prior_tokens: float = float(salience_w2_prior_tokens)
 
         sec_addr = (str(secondary_host), int(secondary_port)) if secondary_host else None
         self._client = _DualRailWeightClient(
@@ -2469,14 +2507,33 @@ class RemoteSafetensorsMoECache:
                     sub4_codec,
                     sub4_bits=sub4_bits,
                     use_fwht64=use_fwht64,
+                    fwht64_basis=self._fwht64_basis,
                     sparse_k=sub4_sparse_k,
                     sub4_codec_expr=sub4_codec_expr,
                 )
                 self._sub4_codec_name = cname
                 self._uses_fwht64 = isinstance(expr, OrthoWrap) or bool(use_fwht64)
+                eff_rad_mask = extract_codec_fwht64_mask(expr) if self._uses_fwht64 else 0
+                if self._uses_fwht64 and eff_rad_mask == 0 and not isinstance(expr, OrthoWrap):
+                    eff_rad_mask = int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64
+                if self._uses_fwht64 and eff_rad_mask == (int(BENT_SIGN_MASK64) & _MASK64):
+                    self._fwht64_basis = "bent"
+                self._fwht64_rad_mask = eff_rad_mask
                 if self._uses_fwht64:
                     self._fwht64_mat_gpu = _get_fwht64_matrix(
-                        self.device, int(RAD_FWHT64_BASIS.rad_sign_mask), inverse=False
+                        self.device, eff_rad_mask, inverse=False
+                    )
+                if salience_path is not None:
+                    self._salience = load_moe_salience_table(
+                        salience_path,
+                        expected_fwht64=self._uses_fwht64,
+                        expected_rad_mask=eff_rad_mask,
+                        expected_hidden_dim=self._mxfp4_layout.w1_shape[1],
+                        expected_inter_dim=self._mxfp4_layout.w2_shape[1],
+                        expected_num_experts=self._num_experts,
+                        expected_layers=self._layers,
+                        w2_mode=self._salience_w2_mode,
+                        w2_prior_tokens=self._salience_w2_prior_tokens,
                     )
                 probe_kw: dict[str, Any] = {
                     "codec_name": cname,
@@ -2532,9 +2589,15 @@ class RemoteSafetensorsMoECache:
                         sub4_bits=3,
                         sub4_codec="lut3b" if prot_mode == "sm120_sub4" else None,
                         use_fwht64=self._uses_fwht64 if prot_mode == "sm120_sub4" else False,
+                        fwht64_basis=self._fwht64_basis,
                         layer0_mode="same",
                         protected_layers=(),
                         copacked=copacked if prot_mode == "sm120_sub4" else None,
+                        salience_path=(salience_path if prot_mode == "sm120_sub4" else None),
+                        salience_power=self._salience_power,
+                        salience_clamp=self._salience_clamp,
+                        salience_w2_mode=self._salience_w2_mode,
+                        salience_w2_prior_tokens=self._salience_w2_prior_tokens,
                         aot_cache_dir=aot_cache_dir,
                         min_vram_slots=min_vram_slots,
                         mxfp4_weight_dtype=mxfp4_weight_dtype,
@@ -2913,6 +2976,23 @@ class RemoteSafetensorsMoECache:
     @property
     def uses_fwht64(self) -> bool:
         return self._uses_fwht64
+
+    @property
+    def fwht64_basis(self) -> Fwht64BasisKind:
+        return self._fwht64_basis
+
+    @property
+    def fwht64_rad_mask(self) -> int:
+        return self._fwht64_rad_mask
+
+    def _salience_for_proj(self, layer: int, expert_id: int, proj_nm: str) -> torch.Tensor | None:
+        if self._salience is None:
+            return None
+        if proj_nm in ("w1", "w3"):
+            return self._salience.get_layer_w13_d(layer, self.device)
+        if proj_nm == "w2":
+            return self._salience.get_expert_w2_d(layer, expert_id, self.device)
+        raise ValueError(f"Unknown projection {proj_nm!r} for salience lookup")
 
     @property
     def is_copacked(self) -> bool:
@@ -3403,12 +3483,16 @@ class RemoteSafetensorsMoECache:
                         s_gpu = self._mxfp4_host_stage[s_off : s_off + s_nb].view(s_sh).to(device=self.device, non_blocking=False)
                         w_f32 = decode_mxfp4_tensor(w_gpu, s_gpu, out_dtype=torch.float32, lut_f32=self._fp4_lut_gpu)
                         del w_gpu, s_gpu
+                        sal_d = self._salience_for_proj(layer, ei, proj_nm)
                         blob, s_offs = _pack_remote_sub4_tensor(
                             w_f32,
                             slay.codec_expr,
                             align_bytes=_ALIGN_BYTES,
                             fwht64_mat=self._fwht64_mat_gpu,
                             copacked=self._copacked_req,
+                            salience_d=sal_d,
+                            salience_power=self._salience_power,
+                            salience_clamp=self._salience_clamp,
                         )
                         del w_f32
                         exp_nb = slay.proj_nbytes[proj_nm]
@@ -3485,12 +3569,16 @@ class RemoteSafetensorsMoECache:
                 s_gpu = self._mxfp4_host_stage[s_off : s_off + s_nb].view(s_sh).to(device=self.device, non_blocking=False)
                 w_f32 = decode_mxfp4_tensor(w_gpu, s_gpu, out_dtype=torch.float32, lut_f32=self._fp4_lut_gpu)
                 del w_gpu, s_gpu
+                sal_d = self._salience_for_proj(layer, eid, proj_nm)
                 blob, s_offs = _pack_remote_sub4_tensor(
                     w_f32,
                     slay.codec_expr,
                     align_bytes=_ALIGN_BYTES,
                     fwht64_mat=self._fwht64_mat_gpu,
                     copacked=self._copacked_req,
+                    salience_d=sal_d,
+                    salience_power=self._salience_power,
+                    salience_clamp=self._salience_clamp,
                 )
                 del w_f32
                 exp_nb = slay.proj_nbytes[proj_nm]
@@ -4313,6 +4401,9 @@ class RemoteSafetensorsMoECache:
             self._mxfp4_host_stage = None
             self._fp4_lut_gpu = None
             self._fwht64_mat_gpu = None
+            if self._salience is not None:
+                self._salience.clear_device_cache()
+                self._salience = None
             self._expert_to_slot_gpu = None
             self._expert_to_slot_gpu_ptr = 0
             self._routing_idx_pin = None
