@@ -395,6 +395,8 @@ _ALL_SUB4_CODECS: tuple[str, ...] = (
     "lut2b_sparse_outlier",
     "bitplane_ternary_sparse_outlier",
     "bitplane_ternary",
+    "tq1_0_sparse_outlier",
+    "tq1_0",
 )
 _PHASE3_ROTATED_CODECS: tuple[str, ...] = (
     "trit5_mr2x2",
@@ -403,6 +405,8 @@ _PHASE3_ROTATED_CODECS: tuple[str, ...] = (
     "lut2b_sparse_outlier",
     "bitplane_ternary_sparse_outlier",
     "bitplane_ternary",
+    "tq1_0_sparse_outlier",
+    "tq1_0",
 )
 
 _EMIT_MXFP8_PARAMS = inspect.signature(emit_sm120_mxfp8_gemm_cuda).parameters
@@ -2679,6 +2683,8 @@ class DeepSeekV41FlashEp4Coordinator:
                         dspark_extra_reserve_bytes = int(4.5 * (1024 ** 3))
                     elif eff_dspark_codec in ("bitplane_ternary_sparse_outlier", "lut2b_sparse_outlier", "lut3b"):
                         dspark_extra_reserve_bytes = int(3.5 * (1024 ** 3))
+                    elif eff_dspark_codec in ("trit5_sparse_outlier", "tq1_0_sparse_outlier", "tq1_0", "trit5_mr2x2", "bitplane_ternary", "swar_tans_mr2x2", "lut2b"):
+                        dspark_extra_reserve_bytes = int(2.5 * (1024 ** 3))
                     else:
                         dspark_extra_reserve_bytes = int(2.5 * (1024 ** 3))
 

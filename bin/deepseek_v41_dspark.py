@@ -8,7 +8,8 @@ Implements the exact 3-layer DSpark MTP draft model (``mtp.0..2``, ``dspark_bloc
 ``dspark_num_experts_per_tok=3``, ``dspark_markov_rank=256``, ``dspark_noise_token_id=128799``)
 and lossless greedy/stochastic speculative verification on our compiled SM 120 zero-float-dequant
 stack:
-- VRAM-resident Sub-4 (default ``trit5_sparse_outlier``, ``k=2``, ``FWHT64``, ``2.375 bpw`` ->
+- VRAM-resident Sub-4 (default ``trit5_sparse_outlier``, or zero-LUT ``tq1_0_sparse_outlier`` /
+  ``tq1_0`` at exact ``2.375`` / ``1.875 bpw`` with ``k=2``, ``FWHT64`` ->
   ~3.75 GiB total VRAM for all 384 MTP experts, ZERO PCIe streaming during draft; loads directly
   from flat AOT ``mtp_00..02.bin`` via ``AotFlatExpertArchive.read_aot_mtp_expert_bytes`` when
   present, or packs on GPU from checkpoint safetensors).

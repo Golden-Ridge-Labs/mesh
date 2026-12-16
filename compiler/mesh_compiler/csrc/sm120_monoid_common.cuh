@@ -1321,6 +1321,128 @@ __device__ __forceinline__ int8_t sm120_bitplane2_elem(
 }
 
 // ============================================================================
+// TQ1_0 Zero-LUT Packed 5-Trit/Byte ((x * 3) >> 8) SWAR Register Decode
+// Row layout (13 B per 64 weights, exact trit5 footprint):
+//   q = t0*81 + t1*27 + t2*9 + t3*3 + t4 in [0, 242], b = (q*256 + 242) / 243.
+// Zero shared-memory LUT, zero ld.shared, zero I2F / F2I.
+// ============================================================================
+
+__device__ __forceinline__ uint32_t sm120_tq1_0_trits4_to_i8x4(
+    uint32_t q4, int32_t w_mul) {
+    if (w_mul == 16) {
+        return ((q4 << 4U) + 0x70707070U) ^ 0x80808080U;
+    }
+    return (q4 + 0x7F7F7F7FU) ^ 0x80808080U;
+}
+
+__device__ __forceinline__ void sm120_tq1_0_decode_pair_trits(
+    uint32_t b0, uint32_t b1,
+    uint32_t& lo0, uint32_t& h0,
+    uint32_t& lo1, uint32_t& h1) {
+    uint32_t u = (b0 & 0xFFU) | ((b1 & 0xFFU) << 16U);
+    u = u + (u << 1U);
+    const uint32_t r0 = u;
+    u &= 0x00FF00FFU; u = u + (u << 1U);
+    const uint32_t r1 = u;
+    u &= 0x00FF00FFU; u = u + (u << 1U);
+    const uint32_t r2 = u;
+    u &= 0x00FF00FFU; u = u + (u << 1U);
+    const uint32_t r3 = u;
+    u &= 0x00FF00FFU; u = u + (u << 1U);
+    const uint32_t r4 = u;
+    const uint32_t p01 = __byte_perm(r0, r1, 0x7351U);
+    const uint32_t p23 = __byte_perm(r2, r3, 0x7351U);
+    lo0 = __byte_perm(p01, p23, 0x5410U);
+    lo1 = __byte_perm(p01, p23, 0x7632U);
+    h0 = (r4 >> 8U) & 0xFFU;
+    h1 = r4 >> 24U;
+}
+
+__device__ __forceinline__ void sm120_tq1_0_decode_half0(
+    const uint8_t* row13, int32_t w_mul, uint32_t w[8]) {
+    uint32_t l0, h0, l1, h1, l2, h2, l3, h3, l4, h4, l5, h5;
+    sm120_tq1_0_decode_pair_trits(
+        static_cast<uint32_t>(row13[0]), static_cast<uint32_t>(row13[1]), l0, h0, l1, h1);
+    sm120_tq1_0_decode_pair_trits(
+        static_cast<uint32_t>(row13[2]), static_cast<uint32_t>(row13[3]), l2, h2, l3, h3);
+    sm120_tq1_0_decode_pair_trits(
+        static_cast<uint32_t>(row13[4]), static_cast<uint32_t>(row13[5]), l4, h4, l5, h5);
+    uint32_t x6 = static_cast<uint32_t>(row13[6]);
+    x6 = x6 + (x6 << 1U);
+    const uint32_t t60 = x6 >> 8U;
+    x6 &= 0xFFU;
+    x6 = x6 + (x6 << 1U);
+    const uint32_t l6 = t60 | ((x6 >> 8U) << 8U);
+    w[0] = sm120_tq1_0_trits4_to_i8x4(l0, w_mul);
+    w[1] = sm120_tq1_0_trits4_to_i8x4(__byte_perm(h0, l1, 0x6540U), w_mul);
+    w[2] = sm120_tq1_0_trits4_to_i8x4(__byte_perm(__byte_perm(l1, h1, 0x0043U), l2, 0x5410U), w_mul);
+    w[3] = sm120_tq1_0_trits4_to_i8x4(__byte_perm(__byte_perm(l2, h2, 0x0432U), l3, 0x4210U), w_mul);
+    w[4] = sm120_tq1_0_trits4_to_i8x4(__byte_perm(l3, h3, 0x4321U), w_mul);
+    w[5] = sm120_tq1_0_trits4_to_i8x4(l4, w_mul);
+    w[6] = sm120_tq1_0_trits4_to_i8x4(__byte_perm(h4, l5, 0x6540U), w_mul);
+    w[7] = sm120_tq1_0_trits4_to_i8x4(__byte_perm(__byte_perm(l5, h5, 0x0043U), l6, 0x5410U), w_mul);
+}
+
+__device__ __forceinline__ void sm120_tq1_0_decode_half1(
+    const uint8_t* row13, int32_t w_mul, uint32_t w[8]) {
+    uint32_t l6, h6, l7, h7, l8, h8, l9, h9, l10, h10, l11, h11;
+    sm120_tq1_0_decode_pair_trits(
+        static_cast<uint32_t>(row13[6]), static_cast<uint32_t>(row13[7]), l6, h6, l7, h7);
+    sm120_tq1_0_decode_pair_trits(
+        static_cast<uint32_t>(row13[8]), static_cast<uint32_t>(row13[9]), l8, h8, l9, h9);
+    sm120_tq1_0_decode_pair_trits(
+        static_cast<uint32_t>(row13[10]), static_cast<uint32_t>(row13[11]), l10, h10, l11, h11);
+    uint32_t x12 = static_cast<uint32_t>(row13[12]);
+    x12 = x12 + (x12 << 1U); const uint32_t s0 = x12 >> 8U; x12 &= 0xFFU;
+    x12 = x12 + (x12 << 1U); const uint32_t s1 = x12 >> 8U; x12 &= 0xFFU;
+    x12 = x12 + (x12 << 1U); const uint32_t s2 = x12 >> 8U; x12 &= 0xFFU;
+    x12 = x12 + (x12 << 1U); const uint32_t s3 = x12 >> 8U;
+    const uint32_t l12 = s0 | (s1 << 8U) | (s2 << 16U) | (s3 << 24U);
+    w[0] = sm120_tq1_0_trits4_to_i8x4(__byte_perm(__byte_perm(l6, h6, 0x0432U), l7, 0x4210U), w_mul);
+    w[1] = sm120_tq1_0_trits4_to_i8x4(__byte_perm(l7, h7, 0x4321U), w_mul);
+    w[2] = sm120_tq1_0_trits4_to_i8x4(l8, w_mul);
+    w[3] = sm120_tq1_0_trits4_to_i8x4(__byte_perm(h8, l9, 0x6540U), w_mul);
+    w[4] = sm120_tq1_0_trits4_to_i8x4(__byte_perm(__byte_perm(l9, h9, 0x0043U), l10, 0x5410U), w_mul);
+    w[5] = sm120_tq1_0_trits4_to_i8x4(__byte_perm(__byte_perm(l10, h10, 0x0432U), l11, 0x4210U), w_mul);
+    w[6] = sm120_tq1_0_trits4_to_i8x4(__byte_perm(l11, h11, 0x4321U), w_mul);
+    w[7] = sm120_tq1_0_trits4_to_i8x4(l12, w_mul);
+}
+
+__device__ __forceinline__ void sm120_tq1_0_decode_half(
+    const uint8_t* row13, int half, int32_t w_mul, uint32_t w[8]) {
+    if (half == 0) {
+        sm120_tq1_0_decode_half0(row13, w_mul, w);
+    } else {
+        sm120_tq1_0_decode_half1(row13, w_mul, w);
+    }
+}
+
+__device__ __forceinline__ uint32_t sm120_tq1_0_decode_k4(
+    const uint8_t* row13, uint32_t k0, int32_t w_mul) {
+    const uint32_t g = (k0 * 205U) >> 10U;
+    const uint32_t rem = k0 - g * 5U;
+    const uint32_t b0 = static_cast<uint32_t>(row13[g]);
+    const uint32_t b1 = (rem >= 2U) ? static_cast<uint32_t>(row13[g + 1U]) : 128U;
+    uint32_t lo_a, h_a, lo_b, h_b;
+    sm120_tq1_0_decode_pair_trits(b0, b1, lo_a, h_a, lo_b, h_b);
+    (void)h_b;
+    const uint32_t hi_a = h_a | (lo_b << 8U);
+    const uint32_t q4 = (rem == 4U) ? hi_a : __funnelshift_r(lo_a, hi_a, rem << 3U);
+    return sm120_tq1_0_trits4_to_i8x4(q4, w_mul);
+}
+
+__device__ __forceinline__ int8_t sm120_tq1_0_elem(
+    const uint8_t* row13, uint32_t k, int32_t w_mul) {
+    const uint32_t g = (k * 205U) >> 10U;
+    const uint32_t p = k - g * 5U;
+    const uint32_t b = static_cast<uint32_t>(row13[g]);
+    const uint32_t p3 = (p == 4U) ? 81U : (__byte_perm(0x1B090301U, 0U, p) & 0xFFU);
+    const uint32_t xp = (b * p3) & 0xFFU;
+    const int32_t t = static_cast<int32_t>((xp * 3U) >> 8U) - 1;
+    return static_cast<int8_t>(t * w_mul);
+}
+
+// ============================================================================
 // Pass #4: Blackwell SM 120a TMA (cp.async.bulk) + mbarrier + Warp Specialization
 // ============================================================================
 

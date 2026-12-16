@@ -471,6 +471,16 @@ class _LowerBuilder:
                     scale,
                 ])
                 return sv
+            if sp_mode == "tq1_0":
+                self.add_input(BufferSpec(dn, BufferDtype.U8, StreamRole.PAYLOAD, 13 * cp, row_pack_stride=cp))
+                self.add_input(BufferSpec(rb, BufferDtype.F32, StreamRole.SCALE if scale_k else StreamRole.ROW_SCALE, 4 * (1 + int(expr.unsigned_intra_block and not residual_block_k))))
+                scale = ScaleApplyOp(sv, dv, rb, ScaleEncoding.F32, scale_k) if scale_k else ScaleApplyOp(sv, dv, None, ScaleEncoding.NONE, 64, rb, GlobalScaleMode.ROW_F32)
+                self.ops.extend([
+                    LoadBitsOp(rv, dn, 8, Packing.ZERO, 64, signed=False, stratum=pfx.rstrip("_")),
+                    DequantAtomOp(dv, rv, MicroAtom.MIXED_RADIX_I8, None, 0, 0, ExecCodomain.I8, rans_words_buf=dn, mr_col_pack=cp, mr_base_w=bw, swar_storage_packing="tq1_0"),
+                    scale,
+                ])
+                return sv
             if sp_mode == "bitplane2":
                 self.add_input(BufferSpec(dn, BufferDtype.U8, StreamRole.PAYLOAD, 16 * cp, row_pack_stride=cp))
                 self.add_input(BufferSpec(rb, BufferDtype.F32, StreamRole.SCALE if scale_k else StreamRole.ROW_SCALE, 4 * (1 + int(expr.unsigned_intra_block and not residual_block_k))))
@@ -629,7 +639,7 @@ class _LowerBuilder:
             return qo
         if isinstance(expr, MixedRadixPack):
             if expr.storage_packing != "direct":
-                raise NotImplementedError(f"TODO: GPU RadixPackOp encode for storage_packing={expr.storage_packing!r}; use AOT pack_trit5_bytes / pack_bitplane2_bytes / pack_swar_tans_block")
+                raise NotImplementedError(f"TODO: GPU RadixPackOp encode for storage_packing={expr.storage_packing!r}; use AOT pack_trit5_bytes / pack_tq1_0_bytes / pack_bitplane2_bytes / pack_swar_tans_block")
             ob, ro = f"{pfx}data", self.next_ssa("rpack")
             if not expr.carry_free_mma:
                 cb = int(expr.hw_w_bits)
@@ -3240,6 +3250,89 @@ def unpack_bitplane2_bytes(data: bytes | bytearray, n_elems: int) -> tuple[int, 
     return tuple(res)
 
 
+def make_tq1_0_codec(
+    *,
+    scale_fmt: ScaleFmt = ScaleFmt.BLK64_FP16,
+    sparse_k: int = 0,
+    use_fwht64: bool = False,
+    rad_sign_mask: int | None = None,
+    base_w: int = 16,
+) -> CodecExpr:
+    """Build a canonical model-agnostic zero-LUT ``TQ1_0`` packed 5-trit/byte ``CodecExpr`` (``storage_packing='tq1_0'``)."""
+    k_sp = int(sparse_k)
+    if k_sp < 0 or k_sp > 8:
+        raise ValueError(f"make_tq1_0_codec requires 0 <= sparse_k <= 8, got {sparse_k}")
+    from .basis_gauge_types import OrthoBasis
+    from .codec_algebra import ATOM_INT2, ATOM_INT8
+
+    bulk: CodecExpr = MixedRadixPack(
+        ATOM_INT2,
+        row_pack=1,
+        col_pack=2,
+        base_a=1,
+        base_w=int(base_w),
+        k_window=64,
+        q_a_max=1,
+        q_w_max=1,
+        carry_free_mma=True,
+        scale_fmt=scale_fmt,
+        storage_packing="tq1_0",
+    )
+    core: CodecExpr = (
+        SparseOutlierSplit(k_outliers=k_sp, block_size=64, outlier=ATOM_INT8, bulk=bulk)
+        if k_sp > 0
+        else bulk
+    )
+    if use_fwht64:
+        basis = (
+            RAD_FWHT64_BASIS
+            if rad_sign_mask is None
+            else OrthoBasis(
+                kind=OrthoKind.RADEMACHER_FWHT,
+                axis=-1,
+                block_size=64,
+                block_origin=0,
+                rad_sign_mask=int(rad_sign_mask) & _MASK64,
+                norm_factor=RAD_FWHT64_BASIS.norm_factor,
+            )
+        )
+        return OrthoWrap(basis, core)
+    return core
+
+
+def pack_tq1_0_bytes(trits: Sequence[int]) -> bytes:
+    """Pack signed ternary weights ``w_i in {-1, 0, +1}`` at 5 trits/byte via ``TQ1_0`` bijection ``(q*256+242)//243``."""
+    out = bytearray()
+    n = len(trits)
+    for i in range(0, n, 5):
+        q = 0
+        for j in range(5):
+            w = int(trits[i + j]) if (i + j) < n else 0
+            if w not in (-1, 0, 1):
+                raise ValueError(f"pack_tq1_0_bytes expects ternary values in {{-1, 0, +1}}, got {w}")
+            q = q * 3 + (w + 1)
+        out.append((q * 256 + 242) // 243)
+    return bytes(out)
+
+
+def unpack_tq1_0_bytes(data: bytes | bytearray, n_elems: int) -> tuple[int, ...]:
+    """Unpack ``TQ1_0`` packed 5-trit/byte payload back to signed ternary ``{-1, 0, +1}`` via ``(x * 3) >> 8``."""
+    res: list[int] = []
+    for b in data:
+        if len(res) >= n_elems:
+            break
+        x = int(b) & 0xFF
+        for _ in range(5):
+            if len(res) >= n_elems:
+                break
+            x *= 3
+            res.append((x >> 8) - 1)
+            x &= 0xFF
+    if len(res) < n_elems:
+        raise ValueError(f"Truncated tq1_0 buffer: decoded {len(res)} < {n_elems}")
+    return tuple(res)
+
+
 @lru_cache(maxsize=64)
 def build_swar_tans_table(
     freqs: tuple[int, int, int] = (8, 16, 8),
@@ -3537,6 +3630,55 @@ def emit_swar_bitplane2_to_mr2x2_cuda(
         "    const uint32_t n1 = (r1_u32[2u + word_sel] >> sh) & 0xFu;",
         "    const uint32_t u0_4x = 0x01010101u + ((p0 * 0x00204081u) & 0x01010101u) - ((n0 * 0x00204081u) & 0x01010101u);",
         "    const uint32_t u1_4x = 0x01010101u + ((p1 * 0x00204081u) & 0x01010101u) - ((n1 * 0x00204081u) & 0x01010101u);",
+        *_emit_swar_mr2x2_pack_stmts("u0_4x", "u1_4x", "mr4", bw, "pk"),
+        "    return mr4;",
+        "}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def emit_swar_tq1_0_to_mr2x2_cuda(
+    fn_name: str,
+    *,
+    base_w: int = 16,
+) -> str:
+    """Emit zero-LUT SM 120 ``TQ1_0`` (``13 B/row``, ``(x * 3) >> 8`` SWAR) -> pre-packed mr2x2 INT8x4 register decoder."""
+    bw = int(base_w)
+    if bw < 3 or bw > 64:
+        raise ValueError(f"emit_swar_tq1_0_to_mr2x2_cuda requires 3 <= base_w <= 64, got {bw}")
+    m5, sh5, _, _, _ = _barrett_div_params(5, 63)
+
+    def _pair_stmts(tag: str, b0_e: str, b1_e: str, lo0_v: str, hi0_v: str) -> list[str]:
+        return [
+            f"    uint32_t {tag}_u = ({b0_e}) | (({b1_e}) << 16u);",
+            f"    {tag}_u = {tag}_u + ({tag}_u << 1u); const uint32_t {tag}_r0 = {tag}_u;",
+            f"    {tag}_u &= 0x00FF00FFu; {tag}_u = {tag}_u + ({tag}_u << 1u); const uint32_t {tag}_r1 = {tag}_u;",
+            f"    {tag}_u &= 0x00FF00FFu; {tag}_u = {tag}_u + ({tag}_u << 1u); const uint32_t {tag}_r2 = {tag}_u;",
+            f"    {tag}_u &= 0x00FF00FFu; {tag}_u = {tag}_u + ({tag}_u << 1u); const uint32_t {tag}_r3 = {tag}_u;",
+            f"    {tag}_u &= 0x00FF00FFu; {tag}_u = {tag}_u + ({tag}_u << 1u); const uint32_t {tag}_r4 = {tag}_u;",
+            f"    const uint32_t {tag}_p01 = __byte_perm({tag}_r0, {tag}_r1, 0x7351u);",
+            f"    const uint32_t {tag}_p23 = __byte_perm({tag}_r2, {tag}_r3, 0x7351u);",
+            f"    const uint32_t {lo0_v} = __byte_perm({tag}_p01, {tag}_p23, 0x5410u);",
+            f"    const uint32_t {tag}_lob = __byte_perm({tag}_p01, {tag}_p23, 0x7632u);",
+            f"    const uint32_t {hi0_v} = (({tag}_r4 >> 8u) & 0xFFu) | ({tag}_lob << 8u);",
+        ]
+
+    lines = [
+        f"// SM120 zero-LUT SWAR tq1_0->mr2x2 (base_w={bw}, 0B SMEM LUT, 0 divmod)",
+        f"__device__ __forceinline__ uint32_t {fn_name}(",
+        "    const uint8_t* __restrict__ r0_tq1,",
+        "    const uint8_t* __restrict__ r1_tq1,",
+        "    uint32_t k4_idx) {",
+        "    const uint32_t k0 = k4_idx << 2u;",
+        f"    const uint32_t g = (k0 * {m5}u) >> {sh5}u, rem = k0 - g * 5u;",
+        "    const uint32_t b00 = static_cast<uint32_t>(r0_tq1[g]);",
+        "    const uint32_t b01 = (rem >= 2u) ? static_cast<uint32_t>(r0_tq1[g + 1u]) : 128u;",
+        "    const uint32_t b10 = static_cast<uint32_t>(r1_tq1[g]);",
+        "    const uint32_t b11 = (rem >= 2u) ? static_cast<uint32_t>(r1_tq1[g + 1u]) : 128u;",
+        *_pair_stmts("t0", "b00", "b01", "lo0", "hi0"),
+        *_pair_stmts("t1", "b10", "b11", "lo1", "hi1"),
+        "    const uint32_t u0_4x = (rem == 4u) ? hi0 : __funnelshift_r(lo0, hi0, rem << 3u);",
+        "    const uint32_t u1_4x = (rem == 4u) ? hi1 : __funnelshift_r(lo1, hi1, rem << 3u);",
         *_emit_swar_mr2x2_pack_stmts("u0_4x", "u1_4x", "mr4", bw, "pk"),
         "    return mr4;",
         "}",
@@ -3950,6 +4092,39 @@ class CudaBackend:
                     f"    const uint32_t {q}_e10 = {q}_t5lut[{q}_r1[{q}_g]], {q}_e11 = ({q}_r >= 2u) ? {q}_t5lut[{q}_r1[{q}_g + 1u]] : 0u;\n"
                     f"    const uint32_t {q}_lo0 = {q}_e00 & 0x03030303u, {q}_hi0 = ({q}_e00 >> 28u) | (({q}_e01 & 0x03030303u) << 8u);\n"
                     f"    const uint32_t {q}_lo1 = {q}_e10 & 0x03030303u, {q}_hi1 = ({q}_e10 >> 28u) | (({q}_e11 & 0x03030303u) << 8u);\n"
+                    f"    const uint32_t {q}_u0 = ({q}_r == 4u) ? {q}_hi0 : __funnelshift_r({q}_lo0, {q}_hi0, {q}_r << 3u);\n"
+                    f"    const uint32_t {q}_u1 = ({q}_r == 4u) ? {q}_hi1 : __funnelshift_r({q}_lo1, {q}_hi1, {q}_r << 3u);"
+                )
+                out.extend(_emit_swar_mr2x2_pack_stmts(f"{q}_u0", f"{q}_u1", f"{q}_mr4", bw, f"{q}_pk"))
+                out.append(
+                    f"    const uint32_t {q}_sh = (lane & 1u) << 4u;\n"
+                    f"    int8_t {va} = static_cast<int8_t>(({q}_mr4 >> {q}_sh) & 0xFFu), {vb} = static_cast<int8_t>(({q}_mr4 >> ({q}_sh + 8u)) & 0xFFu);"
+                )
+            elif ak == MicroAtom.MIXED_RADIX_I8 and op.swar_storage_packing == "tq1_0" and op.rans_words_buf:
+                bw = int(op.mr_base_w)
+                m5, sh5, _, _, _ = _barrett_div_params(5, 63)
+                out.append(f"    (void){sa}; (void){sb};")
+                out.append(
+                    f"    const uint8_t* {q}_r0 = {op.rans_words_buf};\n"
+                    f"    const uint8_t* {q}_r1 = {op.rans_words_buf} + 13u;\n"
+                    f"    const uint32_t {q}_k0 = (lane & ~1u) << 1u;\n"
+                    f"    const uint32_t {q}_g = ({q}_k0 * {m5}u) >> {sh5}u, {q}_r = {q}_k0 - {q}_g * 5u;\n"
+                    f"    uint32_t {q}_w0 = static_cast<uint32_t>({q}_r0[{q}_g]) | ((({q}_r >= 2u) ? static_cast<uint32_t>({q}_r0[{q}_g + 1u]) : 128u) << 16u);\n"
+                    f"    {q}_w0 = {q}_w0 + ({q}_w0 << 1u); const uint32_t {q}_a0 = {q}_w0;\n"
+                    f"    {q}_w0 &= 0x00FF00FFu; {q}_w0 = {q}_w0 + ({q}_w0 << 1u); const uint32_t {q}_a1 = {q}_w0;\n"
+                    f"    {q}_w0 &= 0x00FF00FFu; {q}_w0 = {q}_w0 + ({q}_w0 << 1u); const uint32_t {q}_a2 = {q}_w0;\n"
+                    f"    {q}_w0 &= 0x00FF00FFu; {q}_w0 = {q}_w0 + ({q}_w0 << 1u); const uint32_t {q}_a3 = {q}_w0;\n"
+                    f"    {q}_w0 &= 0x00FF00FFu; {q}_w0 = {q}_w0 + ({q}_w0 << 1u); const uint32_t {q}_a4 = {q}_w0;\n"
+                    f"    const uint32_t {q}_ap01 = __byte_perm({q}_a0, {q}_a1, 0x7351u), {q}_ap23 = __byte_perm({q}_a2, {q}_a3, 0x7351u);\n"
+                    f"    const uint32_t {q}_lo0 = __byte_perm({q}_ap01, {q}_ap23, 0x5410u), {q}_hi0 = (({q}_a4 >> 8u) & 0xFFu) | (__byte_perm({q}_ap01, {q}_ap23, 0x7632u) << 8u);\n"
+                    f"    uint32_t {q}_w1 = static_cast<uint32_t>({q}_r1[{q}_g]) | ((({q}_r >= 2u) ? static_cast<uint32_t>({q}_r1[{q}_g + 1u]) : 128u) << 16u);\n"
+                    f"    {q}_w1 = {q}_w1 + ({q}_w1 << 1u); const uint32_t {q}_b0 = {q}_w1;\n"
+                    f"    {q}_w1 &= 0x00FF00FFu; {q}_w1 = {q}_w1 + ({q}_w1 << 1u); const uint32_t {q}_b1 = {q}_w1;\n"
+                    f"    {q}_w1 &= 0x00FF00FFu; {q}_w1 = {q}_w1 + ({q}_w1 << 1u); const uint32_t {q}_b2 = {q}_w1;\n"
+                    f"    {q}_w1 &= 0x00FF00FFu; {q}_w1 = {q}_w1 + ({q}_w1 << 1u); const uint32_t {q}_b3 = {q}_w1;\n"
+                    f"    {q}_w1 &= 0x00FF00FFu; {q}_w1 = {q}_w1 + ({q}_w1 << 1u); const uint32_t {q}_b4 = {q}_w1;\n"
+                    f"    const uint32_t {q}_bp01 = __byte_perm({q}_b0, {q}_b1, 0x7351u), {q}_bp23 = __byte_perm({q}_b2, {q}_b3, 0x7351u);\n"
+                    f"    const uint32_t {q}_lo1 = __byte_perm({q}_bp01, {q}_bp23, 0x5410u), {q}_hi1 = (({q}_b4 >> 8u) & 0xFFu) | (__byte_perm({q}_bp01, {q}_bp23, 0x7632u) << 8u);\n"
                     f"    const uint32_t {q}_u0 = ({q}_r == 4u) ? {q}_hi0 : __funnelshift_r({q}_lo0, {q}_hi0, {q}_r << 3u);\n"
                     f"    const uint32_t {q}_u1 = ({q}_r == 4u) ? {q}_hi1 : __funnelshift_r({q}_lo1, {q}_hi1, {q}_r << 3u);"
                 )
@@ -5041,6 +5216,8 @@ def _micro_decode_alu_ops(micro: CodecMicroProgram) -> float:
         elif isinstance(op, DequantAtomOp) and op.atom_kind != MicroAtom.ZERO:
             if op.atom_kind == MicroAtom.MIXED_RADIX_I8 and op.swar_storage_packing == "bitplane2":
                 ops_c += 0.35
+            elif op.atom_kind == MicroAtom.MIXED_RADIX_I8 and op.swar_storage_packing == "tq1_0":
+                ops_c += 0.55
             elif op.atom_kind == MicroAtom.MIXED_RADIX_I8 and op.swar_storage_packing == "trit5":
                 ops_c += 0.6
             elif op.atom_kind == MicroAtom.MIXED_RADIX_I8 and op.swar_storage_packing == "swar_tans":
@@ -6028,6 +6205,14 @@ class Sm120CopackedTileSpec:
     def stream_keys(self) -> tuple[str, ...]:
         return ("copack", self.lut_stream_name) if self.lut_stream_name else ("copack",)
 
+    @property
+    def lut_smem_bytes(self) -> int:
+        if self.bulk_kind == "trit5":
+            return SM120_TRIT5_LUT_SMEM_BYTES
+        if self.bulk_kind == "swar_tans":
+            return 128
+        return 0
+
 
 def describe_sm120_copacked_tile(
     weight_codec: CodecExpr,
@@ -6106,6 +6291,13 @@ def describe_sm120_copacked_tile(
         scale_fmt = cur.scale_fmt
         w_mul = 16 if sparse_k > 0 else 1
         lut_entries = 243
+    elif isinstance(cur, MixedRadixPack) and cur.storage_packing == "tq1_0":
+        bulk_kind = "tq1_0"
+        bulk_bpr = 13
+        scale_fmt = cur.scale_fmt
+        w_mul = 16 if sparse_k > 0 else 1
+        lut_stream_name = None
+        lut_entries = 0
     elif isinstance(cur, MixedRadixPack) and cur.storage_packing == "bitplane2":
         bulk_kind = "bitplane2"
         bulk_bpr = 16
@@ -6249,6 +6441,18 @@ def plan_sm120_sub4_decode_cost(
                 lds_ops_per_32w=0,
                 reason="zero_lut_bitplane2_lop3_dp4a(0B_smem,0_bank_conflicts)",
             )
+        if op.atom_kind == MicroAtom.MIXED_RADIX_I8 and op.swar_storage_packing == "tq1_0":
+            # 32 weights = 7 packed TQ1_0 bytes (13 B/64w = exact trit5 footprint), pure uint16x2 SWAR (x*3)>>8:
+            # 0 B SMEM LUT, 0 LUT LDS ops, 0 bank conflicts.
+            tq1_cyc = _sm120_dual_pipe_cycles(0.0, 12.0)
+            return Sm120Sub4DecodePlan(
+                bulk_kind="tq1_0",
+                strategy="tq1_0_swar_mul3_dp4a",
+                lut_smem_bytes=0,
+                alu_cycles_per_32w=tq1_cyc,
+                lds_ops_per_32w=0,
+                reason="zero_lut_tq1_0_swar_mul3_dp4a(0B_smem,0_bank_conflicts,13B_row)",
+            )
         if op.atom_kind == MicroAtom.MIXED_RADIX_I8 and op.swar_storage_packing == "trit5":
             # 32 weights = 7 packed trit5 bytes:
             # - Shared-memory LUT (972 B = 976 B aligned): 7 LDS.32 + 9 PRMT + 7 LOP3 = ~16 INT ops (~0.25 cyc/warp-slot)
@@ -6376,6 +6580,15 @@ def plan_sm120_cta_lut_preload(
     if has_bitplane2:
         features.append("zero_lut_bitplane2")
 
+    has_tq1_0 = any(
+        isinstance(op, DequantAtomOp)
+        and op.atom_kind == MicroAtom.MIXED_RADIX_I8
+        and op.swar_storage_packing == "tq1_0"
+        for op in micro.ops
+    )
+    if has_tq1_0:
+        features.append("zero_lut_tq1_0")
+
     has_trit5 = any(
         isinstance(op, DequantAtomOp)
         and op.atom_kind == MicroAtom.MIXED_RADIX_I8
@@ -6412,9 +6625,9 @@ __all__ = [
     "compute_apple_nax_sram_layout", "describe_sm120_copacked_tile", "describe_transducer_footprint",
     "emit_codec_air_ssa", "emit_codec_cuda", "emit_codec_page_pack_cuda", "emit_codec_page_unpack_cuda",
     "emit_dyadic_rescale_cuda", "emit_page_cuda", "emit_swar_bitplane2_to_mr2x2_cuda", "emit_swar_tans_to_mr2x2_cuda",
-    "emit_swar_trit5_to_mr2x2_cuda", "emit_waterfilling_dispatch_air_ssa", "emit_waterfilling_dispatch_cuda",
+    "emit_swar_tq1_0_to_mr2x2_cuda", "emit_swar_trit5_to_mr2x2_cuda", "emit_waterfilling_dispatch_air_ssa", "emit_waterfilling_dispatch_cuda",
     "lift_domain_to_codec_expr", "lower_codec_expr", "lower_codec_to_transducer", "make_bitplane_ternary_codec",
-    "pack_bitplane2_bytes", "pack_swar_tans_block", "pack_trit5_bytes", "pack_waterfilling_breakpoint_table",
+    "make_tq1_0_codec", "pack_bitplane2_bytes", "pack_swar_tans_block", "pack_tq1_0_bytes", "pack_trit5_bytes", "pack_waterfilling_breakpoint_table",
     "plan_sm120_cta_lut_preload", "plan_sm120_sub4_decode_cost", "resolve_cuda_codomain", "select_cuda_alu_mode",
-    "unpack_bitplane2_bytes", "unpack_swar_tans_block", "unpack_trit5_bytes",
+    "unpack_bitplane2_bytes", "unpack_swar_tans_block", "unpack_tq1_0_bytes", "unpack_trit5_bytes",
 ]

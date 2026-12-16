@@ -152,6 +152,8 @@ Sub4CodecName = Literal[
     "lut2b_sparse_outlier",
     "bitplane_ternary_sparse_outlier",
     "bitplane_ternary",
+    "tq1_0_sparse_outlier",
+    "tq1_0",
 ]
 Layer0Mode = Literal["mxfp4_native", "lut3b", "same"]
 
@@ -163,6 +165,8 @@ _PHASE3_ROTATED_CODECS: frozenset[str] = frozenset(
         "lut2b_sparse_outlier",
         "bitplane_ternary_sparse_outlier",
         "bitplane_ternary",
+        "tq1_0_sparse_outlier",
+        "tq1_0",
     }
 )
 _ALL_SUB4_CODECS: tuple[str, ...] = (
@@ -174,6 +178,8 @@ _ALL_SUB4_CODECS: tuple[str, ...] = (
     "lut2b_sparse_outlier",
     "bitplane_ternary_sparse_outlier",
     "bitplane_ternary",
+    "tq1_0_sparse_outlier",
+    "tq1_0",
 )
 
 _EMIT_MXFP8_PARAMS = inspect.signature(emit_sm120_mxfp8_gemm_cuda).parameters

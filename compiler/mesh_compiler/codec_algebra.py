@@ -630,9 +630,9 @@ class MixedRadixPack(_MicroIRMixin):
             raise ValueError(f"lane_radices length {len(self.lane_radices)} != col_pack {self.col_pack}")
         if int(self.phase_bits) not in (1, 2, 3, 4):
             raise ValueError(f"MixedRadixPack phase_bits must be in {{1,2,3,4}}, got {self.phase_bits}")
-        if self.storage_packing not in ("direct", "trit5", "swar_tans", "bitplane2"):
-            raise ValueError(f"MixedRadixPack storage_packing must be 'direct', 'trit5', 'swar_tans', or 'bitplane2', got {self.storage_packing!r}")
-        if self.storage_packing in ("trit5", "swar_tans", "bitplane2"):
+        if self.storage_packing not in ("direct", "trit5", "tq1_0", "swar_tans", "bitplane2"):
+            raise ValueError(f"MixedRadixPack storage_packing must be 'direct', 'trit5', 'tq1_0', 'swar_tans', or 'bitplane2', got {self.storage_packing!r}")
+        if self.storage_packing in ("trit5", "tq1_0", "swar_tans", "bitplane2"):
             if not self.carry_free_mma or int(self.col_pack) != 2 or int(self.q_w_max) != 1:
                 raise ValueError(f"SWAR storage_packing={self.storage_packing!r} requires carry_free_mma=True, col_pack=2, q_w_max=1; got {self}")
             if int(self.base_w) < 3 or int(self.base_w) > 64:
@@ -1221,7 +1221,7 @@ def _bpe_of(expr: CodecExpr, bulk: bool, width: int | None = None, rows: int | N
     if isinstance(expr, (StreamLutCode, LogRangeCode)): return expr.effective_rate_bpe
     if isinstance(expr, MixedRadixPack):
         if expr.storage_packing != "direct":
-            if expr.storage_packing == "trit5":
+            if expr.storage_packing in ("trit5", "tq1_0"):
                 data_bpe = (13.0 * 8.0 / 64.0) if (not width or (width % 64) == 0) else (8.0 * math.ceil(width / 5) / width)
             elif expr.storage_packing == "swar_tans":
                 data_bpe = 1.75
@@ -1660,6 +1660,9 @@ def codec_expr_structure(expr: CodecExpr) -> CodecStructure:
         if expr.storage_packing == "trit5":
             unp = ((HwOperand.I8, 1.5), (HwOperand.BF16, 3.0))
             return replace(b, bpe_payload=effective_bpe(expr), unpack_ops_by_operand=unp, sram_lut_bytes=1024, supports_had_passthrough=True, macs_per_hw_op=m, acc_guard_k=gk, active_fraction=af)
+        if expr.storage_packing == "tq1_0":
+            unp = ((HwOperand.I8, 0.9), (HwOperand.BF16, 2.4))
+            return replace(b, bpe_payload=effective_bpe(expr), unpack_ops_by_operand=unp, sram_lut_bytes=0, supports_had_passthrough=True, macs_per_hw_op=m, acc_guard_k=gk, active_fraction=af)
         if expr.storage_packing == "swar_tans":
             unp = ((HwOperand.I8, 2.2), (HwOperand.BF16, 3.8))
             return replace(b, bpe_payload=effective_bpe(expr), unpack_ops_by_operand=unp, sram_lut_bytes=128, supports_had_passthrough=True, macs_per_hw_op=m, acc_guard_k=gk, active_fraction=af)
