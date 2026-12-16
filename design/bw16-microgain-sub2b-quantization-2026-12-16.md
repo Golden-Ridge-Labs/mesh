@@ -21,9 +21,9 @@ Every design choice in this document follows from the exact structure of the `55
 
 | Parameter Family | Count (`B`) | Share of Total | Architectural Role & Compression Physics |
 |---|---:|---:|---|
-| **Routed MoE (`39 × 384 × 3` matrices)** | `543.58B` | `98.68%` | `dim=5120`, `moe_inter_dim=2304`, Top-6 `sqrtsoftplus` routing, `swiglu_limit=10.0` (`gate ≤ 10`, `up ∈ [-10, 10]`). Dominates total byte size; `500×` routing power law across `14,976` experts. |
+| **Routed MoE (`40 × 384 × 3` matrices)** | `543.58B` | `98.68%` | `dim=5120`, `moe_inter_dim=2304`, Top-6 `sqrtsoftplus` routing, `swiglu_limit=10.0` (`gate ≤ 10`, `up ∈ [-10, 10]`). Dominates total byte size; `500×` routing power law across all `15,360` experts (`40` MoE layers). |
 | **MLA Attention (`40` layers)** | `5.00B` | `0.91%` | Always active (`100%` of tokens). `wq_a [1280, 5120]`, `q_norm = RMSNorm(1280)`, `wq_b [32768, 1280]` (`64` heads × `512`, `V = K = kv` with inverse RoPE + `attn_sink`), `indexer.wq_b`, `wo_a [8, 1024, 4096]`, `wo_b [5120, 8192]` (zero norm between `wo_a` and `wo_b`!). |
-| **Shared Experts (`39`) + Dense `L0`** | `1.42B` | `0.26%` | Always active (`100%` of tokens). Heavy `G_Fisher` neuron spread (`p99/p10 = 8.92×`, `W1/W3 p95/p05 = 237.5× / 180×`); carries up to `77%–83%` of output energy at `L15` and `L39`. |
+| **Shared Experts (`40` layers)** | `1.42B` | `0.26%` | Always active (`100%` of tokens, `1` shared SwiGLU expert per layer). Heavy `G_Fisher` neuron spread (`p99/p10 = 8.92×`, `W1/W3 p95/p05 = 237.5× / 180×`); carries up to `77%–83%` of output energy at `L15` and `L39`. |
 | **`LM-Head` (`129,280 × 5,120`)** | `0.66B` | `0.12%` | Always active (`100%` of tokens). Directly feeds `129,280`-way softmax; top-8k vocab rows carry `97.6%` of Fisher curvature. |
 | **Shared KV Sources (`L2, L8, L14, L20`)** | `0.12B` | `0.02%` | `kv_source_layers = [2, 8, 14, 20]` (each shared across `6–20` downstream layers; `L20` has `compress_ratio=1` and serves all 20 layers `L20..L39`!). `index_source_layers = [2,8,14,20,24,28,32,36]`. |
 | **`DSpark mtp.0` (`5,120 × 15,360` + head)** | `0.08B` | `0.01%` | Multi-token speculative draft head reading `dspark_target_layer_ids = [37, 38, 39]`. |
@@ -44,35 +44,36 @@ We therefore standardized on a strict 4-tier ladder with **zero test-set leakage
    - Exact `129,280`-vocab next-token $\mathrm{KL}(p_{\text{ref}} \parallel p_q)$, high-entropy `HiEnt-KL`, `PPL`, and strictly unseen-in-train target `UnseenΔNLL` (`42.4%` of `validation` targets never appear in `train`!) on `L37–L39` + `LM-Head`.
    - Exact `sqrtsoftplus` Top-6 & Exact-6 Router Agreement (`%`) and real `sparse_attn(q_hat, kv)` output SNR / `AttnKL` / Indexer Top-64 Recall.
 4. **Tier 4 — Full 40-Layer (`550.85B`, ALL `15,360` Experts) Compounding End-to-End Evaluation:**
-   - Every single dense, MLA, Shared, KV, `LM-Head`, `DSpark`, and all 384 routed experts/layer quantized simultaneously and rolled end-to-end across all 40 layers.
+   - Every single MLA, Shared, KV, `LM-Head`, `DSpark`, and all `40 × 384 = 15,360` routed experts quantized simultaneously and rolled end-to-end across all 40 layers.
 
 ---
 
-## 2. Mathematical Thesis: Four Structural Laws of Sub-2.15 bpw Transformer Compression
+## 2. Core Principles: Mathematical Theorems & Empirical Findings
 
-Through 7+ autonomous R&D rounds, 41 verified breakthroughs (`B1–B41`), and 33 causally diagnosed refutations on real `DeepSeek-V4.1-Flash` silicon, four fundamental mathematical laws emerged that govern every layer of our design.
+Through 7+ autonomous R&D rounds, 41 verified findings (`B1–B41`), and 33 causally diagnosed refutations on real `DeepSeek-V4.1-Flash` silicon, four structural principles emerged that govern every layer of our design. Below we explicitly distinguish **proved mathematical theorems** (exact algebraic identities) from **empirical findings** (verified across our tested `DeepSeek-V4.1-Flash` configurations, not universal impossibility proofs over all conceivable representations).
 
-### Law 1 — The Universal Full-Capacity Law
-> **Theorem (Empirical Law, `R2-A2 / R2-B / R2-D2 / R4-C`):** At `~2.0–2.15 bpw`, `DeepSeek-V4.1-Flash` utilizes **100% of its matrix rank, independent per-expert capacity, and all `2,304` SwiGLU neurons**. Any representation that trades capacity (rank, width, or independent expert storage) for higher precision on a subset of dimensions fails real `129,280`-vocab KL by `2.6×–60×`.
+### Principle 1 (Empirical) — Capacity Preservation Over Tested Low-Rank / Superposition / Pruning Families
+> **Empirical Finding (`R2-A2 / R2-B / R2-D2 / R4-C`):** Across every reduced-capacity representation we tested at `~2.0–2.15 bpw` on `DeepSeek-V4.1-Flash` (SVD low-rank, composite `1-bit + INT4` low-rank, cross-expert superposition/expanders, and SwiGLU width pruning), trading matrix rank, independent per-expert storage, or SwiGLU width for higher precision on a subset of dimensions degraded real `129,280`-vocab KL by `2.6×–60×`.
 
-Four independent Tier-3 KL falsifications establish this law:
+Four independent Tier-3 KL ablations support this design principle:
 1. **Low-Rank / Binary-Ternary-INT4 Spectral Factorization (`R2-A2`):** Even *FP32 Oracle* bi-weighted SVD at `r=768` gave `KL = 0.003077` (`Shared`) / `0.006089` (`E295`) vs full-rank `G_Fisher` `0.001226 / 0.001288` (`2.5×–4.7×` worse). On `LM-Head`, `r=1280 INT8 (2.19b)` blew up to `KL = 2.1417, PPL = 20.33, UnseenΔNLL = +4.10` (`60×` worse) and `r=2560 INT4 (2.38b)` to `KL = 0.7612` (`20×` worse).
 2. **Composite Full-Rank `1-Bit` Backbone + `INT4` Low-Rank Core (`ALT-1b+LR`, `R4-C`):** Spending `~1.0 bpw` on an `INT4` rank-$r$ factor ($r/K \approx 18\%\text{–}20\%$) traps the remaining `80%` full-rank subspace at `1-bit` (`~2.5 dB` SNR), losing `2.9×–5.0×` on `LM-Head` (`0.1571` vs `0.0317`), `5.2×` on `Shared` (`0.00289` vs `0.00055`), and `2.6×` on `E295` (`0.00343` vs `0.00132`).
 3. **Full-Rank Cross-Expert Superposed Memory Folding (`FOAS` & `d=2` `1-Bit` Expander, `R2-B`):** Even though `G_Fisher` puts `98.8%` of curvature into `top2560` (`50%` of rows), overwriting the remaining `1.2%` tail with another expert's uncorrelated weights injects `~2.4%` collision noise — **`10×` larger than independent `2 bpw` error (`~0.22%`)**! Even in FP32, `F=2` anti-aligned `FOAS` got `InCone-KL = 0.004656` (`4.3×` worse than independent native `INT2` `0.001085`), and `d=2` `1-bit` expanders got `0.00889–0.01021` (`8.2×` worse).
 4. **SwiGLU Functional Width Collapse (`M_active < 2304` @ `INT3/INT4`, `R2-D2`):** Profiling real `DeepSeek` experts revealed **`0–1 / 2304` dead neurons** (`>90%` inactive). Pruning `2304 → 1536 @ INT3` (`2.083b`) or `1152 @ INT4` (`2.062b`) degraded held-out KL by `+25.6% / +29.9%` on `Shared` and `+11.1% / +29.8%` on `E295` (even FP32 Oracle `M=1536` loses `0.003941`).
 
-**Design Consequence:** Every competitive sub-2.15 bpw codec MUST be **100% full-rank**, store **independent per-expert weights**, and preserve **all `2,304` SwiGLU neurons**.
+**Design Consequence:** Within this architecture family, our codec stays **100% full-rank**, stores **independent per-expert weights**, and preserves **all `2,304` SwiGLU neurons**.
 
 ---
 
-### Law 2 — Cholesky-Feedback Duality & High-Dim Schur Concentration Theorem
-> **Theorem (`R3-A`, `R3-A2`, `R3-C`):** Let $W \in \mathbb{R}^{M \times K}$ be quantized with uniform-rate 1D LDLQ under input covariance $H \succ 0$ and orthogonal input gauge $Q \in O(K)$ ($H_Q = Q^\top H Q = L_Q L_Q^\top$, diagonals $d_k^2 = (L_Q)_{kk}^2$). Then:
+### Principle 2 — Cholesky-Feedback Duality (Theorem) & High-Dim Schur Concentration (Empirical)
+> **Theorem (Exact Algebraic Duality):** Let $W \in \mathbb{R}^{M \times K}$ be quantized with uniform-rate 1D LDLQ under input covariance $H \succ 0$ and orthogonal input gauge $Q \in O(K)$ ($H_Q = Q^\top H Q = L_Q L_Q^\top$, diagonals $d_k^2 = (L_Q)_{kk}^2$). Then:
 > 1. The product of Cholesky diagonals is orthogonally invariant: $\prod_{k=1}^K d_k^2 = \det(H)$.
 > 2. Uniform-rate LDLQ expected quadratic error scales as $\frac{1}{K}\sum_{k=1}^K d_k^2 \ge \det(H)^{1/K} = \operatorname{GM}(\Lambda(H))$ (AM-GM inequality).
 > 3. **Worst-case maximum:** Choosing $Q = U$ (the eigenvectors of $H$) diagonalizes $Q^\top H Q = \Lambda$, setting $d_k^2 = \lambda_k$, zeroing all off-diagonals of $L_u$, destroying LDLQ error feedback, and achieving the **maximum** $\frac{1}{K}\sum d_k^2 = \operatorname{AM}(\Lambda)$.
-> 4. **High-Dim Schur Concentration:** At $K \in [1280, 5120]$, block-64 `BENT_FWHT64` already achieves `97.5%` of the entire AM-GM gap (`+6.53 / +6.70 dB`), leaving only `+0.17 dB` to exact `GM`. Forcing the remaining `+0.17 dB` via an exact constructive $O(K^2)$ Givens Equal-Cholesky-Diagonal rotation (`Q_ECD`, verified diagonal `rel_err = 1.22e-11`) inflates feedback $\|L_u - I\|_F/\sqrt{K}$ by **`+71%`** (`1.12 → 1.92`) and weight-column variation `W_cv` by **`6×`** (`0.033 → 0.184`), degrading held-out KL across every tested layer.
+>
+> **Empirical Finding (High-Dim Schur Concentration, `R3-A / R3-A2 / R3-C`):** At $K \in [1280, 5120]$, block-64 `BENT_FWHT64` already achieves `97.5%` of the entire AM-GM gap (`+6.53 / +6.70 dB`), leaving only `+0.17 dB` to exact `GM`. Forcing the remaining `+0.17 dB` via an exact constructive $O(K^2)$ Givens Equal-Cholesky-Diagonal rotation (`Q_ECD`, verified diagonal `rel_err = 1.22e-11`) inflates feedback $\|L_u - I\|_F/\sqrt{K}$ by **`+71%`** (`1.12 → 1.92`) and weight-column variation `W_cv` by **`6×`** (`0.033 → 0.184`), degrading held-out KL across every tested layer.
 
-**Quantitative Proof on Real `LM-Head` $H_u \in \mathbb{R}^{5120 \times 5120}$ (`R3-A2`, $\rho = 0.10$, exact `GM = 0.23543`):**
+**Quantitative Evidence on Real `LM-Head` $H_u \in \mathbb{R}^{5120 \times 5120}$ (`R3-A2`, $\rho = 0.10$, exact `GM = 0.23543`):**
 
 | Input Column Gauge $Q \in O(5120)$ | `d2_tr` (gap vs GM) | Held-Out `d2_va_OOS` | `||L_u - I||/√K` | `W_cv` | Uniform `LM-Head` Val KL | `L39 Shared W1+W3` Val KL (`Iso`) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -90,7 +91,7 @@ Four independent Tier-3 KL falsifications establish this law:
 
 ---
 
-### Law 3 — Non-Euclidean Orthogonal-Subspace Geometry
+### Principle 3 (Empirical) — Non-Euclidean Orthogonal-Subspace Geometry
 Real Transformer residual streams are **not** isotropic and do **not** have a single dominant subspace. Probing all 40 layers of `DeepSeek-V4.1-Flash` revealed **four nearly orthogonal, ultra-concentrated non-Euclidean curvature manifolds** embedded inside $\mathbb{R}^{5120}$:
 
 | Curvature Manifold | Spectral Concentration | `AM/GM` Gain | Measured Subspace Overlap |
@@ -106,9 +107,9 @@ Real Transformer residual streams are **not** isotropic and do **not** have a si
 
 ---
 
-### Law 4 — Mandatory Voronoi Radial Clamping & Spectral Trust-Region Stability
-1. **Voronoi Modulo-Wrap Cascade Law (`R4-A2`):** In any Voronoi quotient lattice $\Lambda / M_k \Lambda$, even `5.6%–24.4%` boundary overflows wrap points to the opposite Voronoi face (`-x` for `+x`), triggering runaway sign-flipped feedback cascades inside exact LDLQ (`E_8: KL 0.01778`, `BW_16: 0.01429`, `Leech: 0.00739`, `WIso 0.68–2.47 dB`). Offline radial clamping into $V(M_k \Lambda)$ drops KL **`11×–29×`** (`BW_16: 0.01429 → 0.000552`) with **zero hardware decoder change**.
-2. **Spectral Trust-Region Law (`B5`, `R4-D`):** Whenever an output metric has `AM/GM > 10 dB`, raw unregularized 2D Kronecker-LDLQ overfits the top spikes and destroys nullspace `WIso` (`7.84 → 6.22 dB`, degrading held-out val KL `0.000275 → 0.000295`). Clamping top-128 eigenvalues + power damping `(min(λ, λ_128) + 0.40)^0.60` is mandatory on every 2D pullback.
+### Principle 4 (Empirical) — Mandatory Voronoi Radial Clamping & Spectral Trust-Region Stability
+1. **Voronoi Modulo-Wrap Cascade (`R4-A2`):** In any Voronoi quotient lattice $\Lambda / M_k \Lambda$, even `5.6%–24.4%` boundary overflows wrap points to the opposite Voronoi face (`-x` for `+x`), triggering runaway sign-flipped feedback cascades inside exact LDLQ (`E_8: KL 0.01778`, `BW_16: 0.01429`, `Leech: 0.00739`, `WIso 0.68–2.47 dB`). Offline radial clamping into $V(M_k \Lambda)$ drops KL **`11×–29×`** (`BW_16: 0.01429 → 0.000552`) with **zero hardware decoder change**.
+2. **Spectral Trust-Region Damping (`B5`, `R4-D`):** Whenever an output metric has `AM/GM > 10 dB`, raw unregularized 2D Kronecker-LDLQ overfits the top spikes and destroys nullspace `WIso` (`7.84 → 6.22 dB`, degrading held-out val KL `0.000275 → 0.000295`). Clamping top-128 eigenvalues + power damping `(min(λ, λ_128) + 0.40)^0.60` is mandatory on every 2D pullback.
 
 ---
 
@@ -156,7 +157,14 @@ $$R_{16} = I_8 \otimes \begin{pmatrix} 1 & -1 \\ 1 & 1 \end{pmatrix}, \qquad (R_
    - If $m_1 = 0$, then $c_{2j} = c_{2j+1} \in \{0,1\}$, so $(R_{16} c)_{2j} = 0$ and $(R_{16} c)_{2j+1} = 2 c_{2j} \in \{0, 2\}$; since $\sum c_{2j} \in \{0, 4, 8\}$ is even, $R_{16} c \in 2 D_{16} \subset \Lambda_{16}$.
    - If $m_1 = 1$, then $c_{2j} + c_{2j+1} = 1$ and $c_{2j} - c_{2j+1} = (-1)^{1 - c_{2j}} \in \{\pm 1\}$; thus $(R_{16} c) \equiv \mathbf{1} \pmod 2$ (which is $c^{(1)} \in \mathrm{RM}(1,4)$), and $\frac{1}{2}(R_{16} c - \mathbf{1})$ has $(2j)$-th entry $c_{2j} - 1 \in \{0, -1\}$ and $(2j+1)$-th entry $0$, whose sum $-\sum (1 - c_{2j}) \in \{0, -4, -8\}$ is always even $\implies R_{16} c \in 2 D_{16} + \mathbf{1} \subset \Lambda_{16}$. $\blacksquare$
 
-Setting $M_k = R_{16}^k$ gives:
+**Sublattice Equivalence ($R_{16}^2 = 2 J_{16} \neq 2 I_{16}$, but $R_{16}^2 \Lambda_{16} = 2 \Lambda_{16}$):**
+As matrices, $R_{16}^2 = I_8 \otimes \begin{pmatrix}0 & -2\\ 2 & 0\end{pmatrix} = 2 J_{16} \neq 2 I_{16}$, where $J_{16} = I_8 \otimes \begin{pmatrix}0 & -1\\ 1 & 0\end{pmatrix} \in SO(16)$. However, **$J_{16}$ is an exact lattice automorphism of $\Lambda_{16}$** ($J_{16} \Lambda_{16} = \Lambda_{16}$):
+1. On $2 D_{16}$, $(2z_{2j}, 2z_{2j+1}) \mapsto (-2z_{2j+1}, 2z_{2j})$ changes the half-sum by $-2\sum z_{2j+1} \equiv 0 \pmod 2$, so $J_{16}(2 D_{16}) = 2 D_{16}$.
+2. On $\mathrm{RM}(1,4)$, swapping coordinates $(2j \leftrightarrow 2j+1)$ flips bit $i_0$ of the affine Boolean function, mapping any $c \in \mathrm{RM}(1,4)$ to another codeword $c' \in \mathrm{RM}(1,4)$. Negating the even lanes adds $-2(c'_0, 0, c'_2, 0, \dots)$, whose half-sum $-\sum_{j=0}^7 c'_{2j} \in \{0, -4, -8\}$ (every affine function on the 8-point hyperplane $i_0 = 0$ has even weight) is always even, hence $J_{16} c \in c' + 2 D_{16} \subset \Lambda_{16}$.
+3. Since $J_{16} \in O(16)$ and $J_{16} \Lambda_{16} \subset \Lambda_{16}$, we have $J_{16} \Lambda_{16} = \Lambda_{16}$, and therefore **as sublattices**:
+$$R_{16}^{2m} \Lambda_{16} = 2^m J_{16}^m \Lambda_{16} = 2^m \Lambda_{16}, \qquad R_{16}^{2m+1} \Lambda_{16} = 2^m R_{16} J_{16}^m \Lambda_{16} = 2^m R_{16} \Lambda_{16}$$
+
+Defining the canonical zero-rotation shaping operators $M_{2m} = 2^m I_{16}$ and $M_{2m+1} = 2^m R_{16}$ therefore generates the **exact same sublattice** $M_k \Lambda_{16} = R_{16}^k \Lambda_{16}$ at every half-bit level $k$, with simple shift-add inverses:
 - **Even $k = 2m$:** $M_{2m} = 2^m I_{16}$, $M_{2m}^{-1} p = 2^{-m} p$.
 - **Odd $k = 2m+1$:** $M_{2m+1} = 2^m R_{16}$, $(M_{2m+1}^{-1} p)_{2j} = 2^{-(m+1)}(p_{2j} + p_{2j+1})$, $(M_{2m+1}^{-1} p)_{2j+1} = 2^{-(m+1)}(-p_{2j} + p_{2j+1})$.
 
@@ -294,7 +302,7 @@ Generic weight quantizers treat each linear layer $W_\ell \in \mathbb{R}^{M \tim
    - **Depth-Wise Compounding & Energy Asymmetry (§5.5, §6.1):** Early layers (`L00–L14`) are attention/shared dominated while late layers (`L18–L38`) are FFN/routed dominated (`RoutedShare` rises `10×–34×`), exploited by zero-sum `LAYER_DELTA_K` and sequential trajectory compensation (`QT-K-LDLQ`) so layer $\ell$ cancels errors inherited from layers $0..\ell-1$.
 
 2. **DeepSeek-V4.1-Specific Architectural Properties:**
-   - **`1.32%` Always-Active Backbone Lever + `500×` MoE Routing Power Law (§1.2, §6.2):** Protecting the `7.28B` always-active non-routed matrices (`MLA`, `Shared`, `KV`, `LM-Head`, `DSpark`) at `k=6/7` costs `+0.013–0.020 bpw` globally while eliminating `92%–99%` of early-layer error; OOD-floored `[O+]` allocation + Empirical-Bayes routed Hessians (`EB-H_e`) exploit the `500×` expert routing skew without starving cold/OOD experts.
+   - **`1.32%` Always-Active Backbone Lever + `500×` MoE Routing Power Law (§1.2, §6.2):** Protecting the `7.28B` always-active non-routed matrices (`MLA`, `Shared`, `KV`, `LM-Head`, `DSpark`) at `k=6/7` costs `+0.013–0.020 bpw` globally while eliminating `92%–99%` of early-layer error; OOD-floored `[O+]` allocation + Empirical-Bayes routed Hessians (`EB-H_e`) exploit the `500×` expert routing skew across all `15,360` experts without starving cold/OOD experts.
    - **`sqrtsoftplus` Top-6 Router Margin Boundary (§5.2):** Pulling back the exact pairwise Top-6 vs. Next-6 `sqrtsoftplus` margin Jacobian (`G_Margin`, `96.4%` orthogonal to `G_Fisher`) protects downstream routing decisions from quantization noise (`Exact-6` `71.6% → 87.7%` under `3×` drift).
    - **Sparse MLA `V = K = kv` + Split `wo_a / wo_b` + Shared Multi-Layer `kv_source` (§5.4):** Exploits `V = K = kv` + inverse RoPE to build exact per-head Attention-Softmax Fisher $G_{q,h}^{\text{Attn}}$ (`12.1×` across 64 heads → `-58.5%` `AttnKL`), captures the real un-normed `[B,S,8,4096]` tensor between `wo_a` and `wo_b` (`+5.64` to `+11.71 dB`), and respects multi-layer `kv_source` (`L2, L8, L14, L20`) isotropy.
    - **`mHC` 4-Stream Residual Highway & `DSpark mtp.0` Speculative Draft Head (§5.3):** Rademacher VJP backprop reveals Stream #3 carries `77.4%` of final logit-KL curvature and `G_{DSpark}` is `95.9%` orthogonal to `LM-Head` KL — jointly protecting both yields `+10.89 dB` `DSpark KV`.
@@ -342,7 +350,7 @@ Drawing Rademacher probes $\xi_t \sim \{\pm 1\}^{128}$ and setting $v_t = \sqrt{
 
 ### 5.4 `MLA` Attention — `Deloc O(1280)` + `G_{q,h}^{Attn}` + Real Per-Group `wo_a` (`B12, B20, B25, B33, B35`)
 1. **Query Path (`wq_a, wq_b [64H], indexer.wq_b`):**
-   - Fold `q_norm.weight` $\gamma_q$ (`max/med = 2.7×`) into `(wq_b, indexer.wq_b)` and apply exact `RMSNorm`-commuting random orthogonal delocalization $U_{\text{deloc}} \in O(1280)$ (`comm_err = 3.05e-5`, `0` runtime FLOPs). Folding $\gamma_q$ alone *hurt* `-1.05 dB`; random `O(1280)` rescued `+2.09 dB`; Eigen `O(1280)` lost under exact `eb = W_r - q` by Law 2!
+   - Fold `q_norm.weight` $\gamma_q$ (`max/med = 2.7×`) into `(wq_b, indexer.wq_b)` and apply exact `RMSNorm`-commuting random orthogonal delocalization $U_{\text{deloc}} \in O(1280)$ (`comm_err = 3.05e-5`, `0` runtime FLOPs). Folding $\gamma_q$ alone *hurt* `-1.05 dB`; random `O(1280)` rescued `+2.09 dB`; Eigen `O(1280)` lost under exact `eb = W_r - q` by Principle 2!
    - Exploiting `sparse_attn`'s exact `V = K = kv` + inverse-RoPE structure yields the exact PSD per-head Softmax-Attention Fisher covariance $C_{t,h} = \sum_j p_j kv_j kv_j^\top - o_{t,h} o_{t,h}^\top$ (`max/min = 12.1×` across heads, intra-head `+7.91 dB`), quantized with 64-head Fisher WF + `2D G_{q,h}^{Attn}` + zero-bit per-head `VP-Scale α_h*`:
      - Exact-LDLQ `INT2` Raw (`2.125b`): `AttnO 21.71`, `PostWO 19.43 dB`, `AttnKL 0.00405`, `IdxTop64 94.62%`.
      - B20 `INT2/3` (`2.123b`): `AttnO 22.67`, `PostWO 19.97 dB`, `AttnKL 0.00332 (-18.0%)`, `IdxTop64 94.96%`.
@@ -429,11 +437,13 @@ A line-by-line audit of `Tier-4v3` discovered that 5 verified breakthroughs had 
 4. `MoE W1/W3` (`Shared` & `Routed`) ran 1D instead of `B31` `2D Schur-Hadamard (G_1, G_3)`.
 5. Calibration used `6,144` tokens (rank-deficient for `H_ob 8192×8192`) instead of `16,384` tokens + `B8 EB-H_e` + `H_xf_mix` (plus 3 precision fixes: `G_out`-weighted `PermWF` importance, `+1e-2` `LM-Head` floor, and `top_idx_tr` before `0b-RtrAlign`).
 
-All 5+3 fixes are now wired and running (`Tier-4v4`) on the exact **`wikitext2_4096_ref` (`test`, `2×2048 = 4,096` tok, `Ref FP PPL = 1.5976`, bit-exact `verify_fp` `max_abs = 0.000e+00`)** benchmark against `llama.cpp UD-IQ2_XXS` (`~167 GB`, `KL = 0.1277`, `PPL = 1.7421`, Router `87.21%`) and `ExLlamaV3 2.25 bpw` (`158.93 GB`, `KL = 0.1322`, `PPL = 1.7578`, Router `88.96%`), including exact matched-size `C3matEXL3` (`158.14 GB < 158.93 GB EXL3`).
+All 5+3 fixes are wired into **`Tier-4v4`** (*currently in progress*; final table to be appended upon completion) on the exact **`wikitext2_4096_ref` (`test`, `2×2048 = 4,096` tok, `Ref FP PPL = 1.5976`, bit-exact `verify_fp` `max_abs = 0.000e+00`)** benchmark against `llama.cpp UD-IQ2_XXS` (`~167 GB`, `KL = 0.1277`, `PPL = 1.7421`, Router `87.21%`) and `ExLlamaV3 2.25 bpw` (`158.93 GB`, `KL = 0.1322`, `PPL = 1.7578`, Router `88.96%`), including exact matched-size `C3matEXL3` (`158.14 GB < 158.93 GB EXL3`). Note that `Tier-4v4` uses `fast_triton_outer=True` (`[D7]` + 2D Schur) on `k=6/7` Shared/MLA except `L39 Shared W2` and 1D on Routed `W1` (2D `G_3` active on all `15,360` Routed `W3` and 2D `G_out` on all `15,360` Routed `W2`) for ~2.5h eval turnaround.
 
 ---
 
 ## 8. Hardware Portability & Theoretical Roofline Specification
+
+*(Scope note: All KL/PPL/routing results in §§2–7 are measured on real `DeepSeek-V4.1-Flash-1214` weights using simulated dequantized `BW_16 + 2b` weights on RTX 5090 GPUs; this section specifies the packed runtime format and theoretical decode/prefill roofline for compiler implementation — native runtime kernel throughput has not yet been benchmarked.)*
 
 ### 8.1 Packed Memory Layout & Static K-Slab Geometry
 For any matrix $W \in \mathbb{R}^{M \times K}$ (or static K-slab of a `PermWF` expert `[576 @ k+1 | 1152 @ k | 576 @ k-1]`):
