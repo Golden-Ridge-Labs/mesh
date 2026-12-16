@@ -112,9 +112,21 @@ from mesh_compiler.sm120_jit_codegen import (
     run_sm120_swar_rmsnorm_blk64,
 )
 from mesh_compiler.sm120_moe_offload import (
+    DEFAULT_SALIENCE_CLAMP,
+    DEFAULT_SALIENCE_POWER,
+    DEFAULT_SALIENCE_W2_MODE,
+    DEFAULT_SALIENCE_W2_PRIOR_TOKENS,
+    Fwht64BasisKind,
     GpuMoESlabInfo,
     Safetensors1214MoECache,
     Safetensors1214MoECacheStats,
+    SalienceW2ModeKind,
+    _VALID_FWHT64_BASES,
+    _VALID_SALIENCE_W2_MODES,
+    extract_codec_fwht64_mask,
+    normalize_fwht64_basis,
+    normalize_salience_w2_mode,
+    parse_salience_clamp,
     require_sm120_cuda,
 )
 import mesh_compiler.sm120_tc_jit as _sm120_tc_jit_mod
@@ -1135,9 +1147,15 @@ class DeepSeekV41Flash1214Runner:
         sub4_bits: int = 2,
         sub4_codec: Sub4CodecName | None = None,
         use_fwht64: bool | None = None,
+        fwht64_basis: Fwht64BasisKind = "rad",
         layer0_mode: Layer0Mode = "mxfp4_native",
         sub4_sparse_k: int = 2,
         sub4_copacked: bool | None = None,
+        salience_path: str | Path | None = None,
+        salience_power: float = DEFAULT_SALIENCE_POWER,
+        salience_clamp: tuple[float, float] = DEFAULT_SALIENCE_CLAMP,
+        salience_w2_mode: SalienceW2ModeKind = DEFAULT_SALIENCE_W2_MODE,
+        salience_w2_prior_tokens: float = DEFAULT_SALIENCE_W2_PRIOR_TOKENS,
         kv_cache_mode: KvCacheMode = "nvfp4",
         use_dspark: bool = False,
         dspark_weight_mode: WeightMode = "sm120_sub4",
@@ -1208,6 +1226,12 @@ class DeepSeekV41Flash1214Runner:
         else:
             self.use_fwht64 = False
             self.layer0_mode = "mxfp4_native"
+        self.fwht64_basis: Fwht64BasisKind = normalize_fwht64_basis(fwht64_basis)
+        self.salience_path: Path | None = None if salience_path is None else Path(salience_path)
+        self.salience_power: float = float(salience_power)
+        self.salience_clamp: tuple[float, float] = parse_salience_clamp(salience_clamp)
+        self.salience_w2_mode: SalienceW2ModeKind = normalize_salience_w2_mode(salience_w2_mode)
+        self.salience_w2_prior_tokens: float = float(salience_w2_prior_tokens)
         self.sub4_sparse_k = int(sub4_sparse_k)
         self._sub4_copacked_req: bool | None = sub4_copacked
         self.sub4_copacked: bool = False
@@ -1349,10 +1373,17 @@ class DeepSeekV41Flash1214Runner:
                     if self.weight_mode == "sm120_sub4":
                         open_kwargs["sub4_codec"] = self.resolved_sub4_codec
                         open_kwargs["use_fwht64"] = self.use_fwht64
+                        open_kwargs["fwht64_basis"] = self.fwht64_basis
                         open_kwargs["layer0_mode"] = self.layer0_mode if dev_protected else "same"
                         open_kwargs["protected_layers"] = dev_protected
                         open_kwargs["sub4_sparse_k"] = self.sub4_sparse_k
                         open_kwargs["copacked"] = self._sub4_copacked_req
+                        if self.salience_path is not None:
+                            open_kwargs["salience_path"] = self.salience_path
+                            open_kwargs["salience_power"] = self.salience_power
+                            open_kwargs["salience_clamp"] = self.salience_clamp
+                            open_kwargs["salience_w2_mode"] = self.salience_w2_mode
+                            open_kwargs["salience_w2_prior_tokens"] = self.salience_w2_prior_tokens
                     cache = Safetensors1214MoECache.open(self.checkpoint_dir, **open_kwargs)
                     self.moe_caches[dev] = cache
                     if self.weight_mode == "sm120_sub4" and self.sub4_layout_id is None:
@@ -1391,6 +1422,8 @@ class DeepSeekV41Flash1214Runner:
                         ds_extra["use_fusion_pass"] = self.use_fusion_pass
                     if "use_tma_ws" in ds_fc_params:
                         ds_extra["use_tma_ws"] = self.use_tma_ws
+                    if "mtp_fwht64_basis" in ds_fc_params:
+                        ds_extra["mtp_fwht64_basis"] = self.fwht64_basis
 
                     self.dspark = DSparkSpeculativeEngine.from_checkpoint(
                         self.checkpoint_dir,
@@ -1629,7 +1662,21 @@ class DeepSeekV41Flash1214Runner:
         )
 
         codec_tag = self.resolved_sub4_codec or f"{self.sub4_bits}b"
-        fwht_tag = "_fwht64" if self.use_fwht64 else ""
+        fwht_tag = (
+            f"_fwht64_{self.fwht64_basis}"
+            if (self.use_fwht64 and self.fwht64_basis != "rad")
+            else ("_fwht64" if self.use_fwht64 else "")
+        )
+        sub4_rad_mask = (
+            extract_codec_fwht64_mask(sub4_codec_expr)
+            if (self.use_fwht64 and sub4_codec_expr is not None)
+            else None
+        )
+        prot_rad_mask = (
+            extract_codec_fwht64_mask(protected_codec_expr)
+            if (self.use_fwht64 and protected_codec_expr is not None)
+            else sub4_rad_mask
+        )
         bulk_copacked = any(bool(getattr(c, "sub4_copacked", False)) for c in self.moe_caches.values())
         prot_copacked = any(
             bool(getattr(getattr(c, "_protected_cache", None), "sub4_copacked", False))
@@ -1649,6 +1696,7 @@ class DeepSeekV41Flash1214Runner:
                 "weight_codec": sub4_codec_expr,
                 "swiglu_limit": cfg.swiglu_limit,
                 "fwht64_act": self.use_fwht64,
+                "fwht64_rad_mask": sub4_rad_mask,
                 "kernel_name": f"ds1214_moe_grouped_w13_{codec_tag}{fwht_tag}{copack_tag}{blk_tag}",
                 **gw13_blk_kw,
                 **(sub4_tma_kw if bulk_copacked else {}),
@@ -1660,6 +1708,7 @@ class DeepSeekV41Flash1214Runner:
                 "weight_codec": sub4_codec_expr,
                 "out_mode": wm,
                 "fwht64_act": self.use_fwht64,
+                "fwht64_rad_mask": sub4_rad_mask,
                 "kernel_name": f"ds1214_moe_grouped_w2_{codec_tag}{fwht_tag}{copack_tag}_{wm}",
                 **gw2_blk_kw,
                 **(sub4_tma_kw if bulk_copacked else {}),
@@ -1684,6 +1733,7 @@ class DeepSeekV41Flash1214Runner:
                 "weight_codec": protected_codec_expr,
                 "swiglu_limit": cfg.swiglu_limit,
                 "fwht64_act": self.use_fwht64,
+                "fwht64_rad_mask": prot_rad_mask,
                 "kernel_name": f"ds1214_moe_grouped_w13_prot_{self.layer0_mode}{fwht_tag}{prot_copack_tag}{blk_tag}",
                 **gw13_blk_kw,
                 **(sub4_tma_kw if prot_copacked else {}),
@@ -1695,6 +1745,7 @@ class DeepSeekV41Flash1214Runner:
                 "weight_codec": protected_codec_expr,
                 "out_mode": wm,
                 "fwht64_act": self.use_fwht64,
+                "fwht64_rad_mask": prot_rad_mask,
                 "kernel_name": f"ds1214_moe_grouped_w2_prot_{self.layer0_mode}{fwht_tag}{prot_copack_tag}_{wm}",
                 **gw2_blk_kw,
                 **(sub4_tma_kw if prot_copacked else {}),
@@ -4865,8 +4916,23 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--sub4-bits", type=int, choices=(2, 3), default=2)
     p.add_argument("--sub4-codec", type=str, choices=_ALL_SUB4_CODECS, default=None)
     p.add_argument("--fwht64", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--fwht64-basis", type=str, choices=_VALID_FWHT64_BASES, default="rad")
     p.add_argument("--layer0-mode", type=str, choices=("mxfp4_native", "lut3b", "same"), default="mxfp4_native")
     p.add_argument("--sub4-sparse-k", type=int, default=2)
+    p.add_argument("--salience-path", type=str, default=None)
+    p.add_argument("--salience-power", type=float, default=DEFAULT_SALIENCE_POWER)
+    p.add_argument(
+        "--salience-clamp",
+        type=str,
+        default=f"{DEFAULT_SALIENCE_CLAMP[0]:g},{DEFAULT_SALIENCE_CLAMP[1]:g}",
+    )
+    p.add_argument(
+        "--salience-w2-mode",
+        type=str,
+        choices=_VALID_SALIENCE_W2_MODES,
+        default=DEFAULT_SALIENCE_W2_MODE,
+    )
+    p.add_argument("--salience-w2-prior-tokens", type=float, default=DEFAULT_SALIENCE_W2_PRIOR_TOKENS)
     p.add_argument(
         "--sub4-copacked",
         action=argparse.BooleanOptionalAction,
@@ -4933,9 +4999,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         sub4_bits=args.sub4_bits,
         sub4_codec=args.sub4_codec,
         use_fwht64=args.fwht64,
+        fwht64_basis=args.fwht64_basis,
         layer0_mode=args.layer0_mode,
         sub4_sparse_k=args.sub4_sparse_k,
         sub4_copacked=args.sub4_copacked,
+        salience_path=args.salience_path,
+        salience_power=args.salience_power,
+        salience_clamp=parse_salience_clamp(args.salience_clamp),
+        salience_w2_mode=args.salience_w2_mode,
+        salience_w2_prior_tokens=args.salience_w2_prior_tokens,
         use_blk64_wires=args.blk64_wires,
         use_fusion_pass=args.fusion_pass,
         use_tma_ws=args.tma_ws,

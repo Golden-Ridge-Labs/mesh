@@ -40,13 +40,16 @@ if str(_COMPILER_DIR) not in sys.path:
 
 import torch
 
-from mesh_compiler.basis_gauge_types import RAD_FWHT64_BASIS
+from mesh_compiler.basis_gauge_types import BENT_FWHT64_BASIS, RAD_FWHT64_BASIS
 from mesh_compiler.eager_guard import allow_compiler_frontend
 from mesh_compiler.sm120_moe_offload import (
     _MASK64,
+    _VALID_FWHT64_BASES,
     _get_fwht64_matrix,
     fwht64_rademacher_gpu,
     load_moe_salience_table,
+    normalize_fwht64_basis,
+    resolve_fwht64_basis,
 )
 
 DEFAULT_CHECKPOINT_DIR = Path("/mnt/data/DeepSeek-V4.1-Flash-1214")
@@ -502,6 +505,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Collect salience in the raw (unrotated) activation basis.",
     )
     p.add_argument(
+        "--fwht64-basis",
+        type=str,
+        choices=list(_VALID_FWHT64_BASES),
+        default="rad",
+        help="FWHT64 sign mask basis when --fwht64 is enabled: 'rad' (legacy) or 'bent' (flat Walsh spectrum) (default: rad).",
+    )
+    p.add_argument(
         "--device",
         type=int,
         default=0,
@@ -535,7 +545,8 @@ def _main_impl(argv: Sequence[str] | None = None) -> int:
     if prior_tokens < 0.0:
         raise ValueError(f"--prior-tokens must be >= 0, got {prior_tokens}")
     use_fwht64 = bool(args.fwht64)
-    rad_mask = (int(RAD_FWHT64_BASIS.rad_sign_mask) & _MASK64) if use_fwht64 else 0
+    fwht64_basis = normalize_fwht64_basis(args.fwht64_basis)
+    rad_mask = (int(resolve_fwht64_basis(fwht64_basis).rad_sign_mask) & _MASK64) if use_fwht64 else 0
 
     ckpt_dir = args.checkpoint_dir.expanduser().resolve()
     inf_dir = ckpt_dir / "inference"
@@ -866,6 +877,7 @@ def _main_impl(argv: Sequence[str] | None = None) -> int:
     metadata = {
         "format": "sm120_moe_salience_v1",
         "fwht64": "true" if use_fwht64 else "false",
+        "fwht64_basis": fwht64_basis if use_fwht64 else "none",
         "rad_mask": f"0x{rad_mask:016x}",
         "split": split,
         "dataset": str(args.dataset),
